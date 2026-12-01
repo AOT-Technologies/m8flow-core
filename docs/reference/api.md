@@ -323,7 +323,16 @@ resolver again. Standard BPMN `dataInputAssociation` and
 when present, each direction transfers only associated values. The call
 activity input/output names must each match exactly one called-process
 `dataInput`/`dataOutput` name. Supported associations have one source and one
-target; assignments and transformations are rejected as unsupported.
+target. Parent endpoints may be process properties, data-object references, or
+process-level `dataInput` items as input sources and `dataOutput` items as
+output targets, provided they belong to the corresponding process I/O sets.
+Process I/O values use their BPMN IDs as workflow data keys. Data-store
+references, assignments, and transformations are rejected as unsupported.
+Set-to-set references are
+validated on the call activity and on called-process I/O specs used by mapped
+directions; links must agree when both ends declare them. Selecting among
+multiple alternative input or output sets is not supported when that direction
+has explicit mappings.
 
 For compatibility, a direction with no standard associations keeps the
 existing implicit Spiff behavior. That behavior may use the called process's

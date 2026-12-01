@@ -185,6 +185,7 @@ def _parse_call_mappings(
         outputs = _index_io_items(io_spec, "dataOutput", call)
         input_sets = _index_sets(io_spec, "inputSet", "dataInputRefs", inputs, call)
         output_sets = _index_sets(io_spec, "outputSet", "dataOutputRefs", outputs, call)
+        _validate_set_links(io_spec, input_sets, output_sets, call)
         associations = call.findall(BPMN + "dataInputAssociation")
         input_mappings = [
             _parse_association(
@@ -209,8 +210,33 @@ def _parse_call_mappings(
             )
             for association in output_associations
         ]
-        _ensure_unique([mapping["target"] for mapping in input_mappings], call)
-        _ensure_unique([mapping["source"] for mapping in output_mappings], call)
+        _ensure_unique(
+            [mapping["target"] for mapping in input_mappings],
+            call,
+            item_type="call-activity data input",
+        )
+        _ensure_unique(
+            [mapping["source"] for mapping in output_mappings],
+            call,
+            item_type="call-activity data output",
+        )
+        _ensure_unique(
+            [mapping["target"] for mapping in output_mappings],
+            call,
+            item_type="parent data target",
+        )
+        if input_mappings and len(input_sets) > 1:
+            _invalid(
+                call,
+                "uses multiple inputSets; selecting among alternative input sets "
+                "is unsupported",
+            )
+        if output_mappings and len(output_sets) > 1:
+            _invalid(
+                call,
+                "uses multiple outputSets; selecting among alternative output sets "
+                "is unsupported",
+            )
         for mapping in input_mappings:
             if not any(mapping["target"] in refs for refs in input_sets.values()):
                 _invalid(call, f"input {mapping['target']!r} is not in an inputSet")
@@ -235,7 +261,11 @@ def _parse_call_mappings(
                 "child_input": child_input,
             }
         )
-    _ensure_unique([mapping["child_input"] for mapping in resolved_inputs], call)
+    _ensure_unique(
+        [mapping["child_input"] for mapping in resolved_inputs],
+        call,
+        item_type="called-process data input",
+    )
     child_outputs = (
         _process_io_items(child_process, "output") if output_mappings else []
     )
@@ -252,7 +282,11 @@ def _parse_call_mappings(
                 "target_kind": mapping["target_kind"],
             }
         )
-    _ensure_unique([mapping["child_output"] for mapping in resolved_outputs], call)
+    _ensure_unique(
+        [mapping["child_output"] for mapping in resolved_outputs],
+        call,
+        item_type="called-process data output",
+    )
     return (
         resolved_inputs if input_mappings else None,
         resolved_outputs if output_mappings else None,
@@ -271,6 +305,11 @@ def _index_io_items(io_spec: Any, tag: str, call: Any) -> dict[str, Any]:
     return result
 
 
+def _internal_set_id(set_tag: str, index: int) -> str:
+    """Return an internal key that cannot be a BPMN XML ID."""
+    return f"\x00{set_tag}:{index}"
+
+
 def _index_sets(
     io_spec: Any,
     set_tag: str,
@@ -280,7 +319,7 @@ def _index_sets(
 ) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
     for item_set in io_spec.findall(BPMN + set_tag):
-        set_id = item_set.get("id") or f"{set_tag}:{len(result)}"
+        set_id = item_set.get("id") or _internal_set_id(set_tag, len(result))
         if set_id in result:
             _invalid(call, f"has duplicate {set_tag} {set_id!r}")
         refs: set[str] = set()
@@ -303,10 +342,95 @@ def _index_sets(
     return result
 
 
+def _validate_set_links(
+    io_spec: Any,
+    input_sets: dict[str, set[str]],
+    output_sets: dict[str, set[str]],
+    call: Any | None = None,
+    process: Any | None = None,
+) -> None:
+    context = (
+        f"Call activity {call.get('id')!r} has invalid data associations"
+        if call is not None
+        else f"Called process {process.get('id')!r} has invalid I/O specification"
+    )
+
+    def fail(detail: str) -> None:
+        if call is not None:
+            _invalid(call, detail)
+        raise CallActivityResolutionError(f"{context}: {detail}")
+
+    declared_input_ids = {
+        item_set.get("id")
+        for item_set in io_spec.findall(BPMN + "inputSet")
+        if item_set.get("id")
+    }
+    declared_output_ids = {
+        item_set.get("id")
+        for item_set in io_spec.findall(BPMN + "outputSet")
+        if item_set.get("id")
+    }
+    input_links: dict[str, set[str] | None] = {}
+    output_links: dict[str, set[str] | None] = {}
+    for index, input_set in enumerate(io_spec.findall(BPMN + "inputSet")):
+        input_id = input_set.get("id") or _internal_set_id("inputSet", index)
+        refs = input_set.findall(BPMN + "outputSetRefs")
+        linked_outputs: set[str] = set()
+        for ref in refs:
+            referenced_ids = (ref.text or "").split()
+            if not referenced_ids:
+                fail(f"inputSet {input_id!r} has an empty outputSetRefs")
+            for output_id in referenced_ids:
+                if output_id not in declared_output_ids:
+                    fail(
+                        f"inputSet {input_id!r} references unknown outputSet "
+                        f"{output_id!r}"
+                    )
+                linked_outputs.add(output_id)
+        input_links[input_id] = linked_outputs if refs else None
+    for index, output_set in enumerate(io_spec.findall(BPMN + "outputSet")):
+        output_id = output_set.get("id") or _internal_set_id("outputSet", index)
+        refs = output_set.findall(BPMN + "inputSetRefs")
+        linked_inputs: set[str] = set()
+        for ref in refs:
+            referenced_ids = (ref.text or "").split()
+            if not referenced_ids:
+                fail(f"outputSet {output_id!r} has an empty inputSetRefs")
+            for input_id in referenced_ids:
+                if input_id not in declared_input_ids:
+                    fail(
+                        f"outputSet {output_id!r} references unknown inputSet "
+                        f"{input_id!r}"
+                    )
+                linked_inputs.add(input_id)
+        output_links[output_id] = linked_inputs if refs else None
+
+    for input_id, linked_outputs in input_links.items():
+        if linked_outputs is None:
+            continue
+        for output_id in linked_outputs:
+            reverse_links = output_links[output_id]
+            if reverse_links is not None and input_id not in reverse_links:
+                fail(
+                    f"inputSet {input_id!r} and outputSet {output_id!r} have "
+                    "conflicting I/O set links"
+                )
+    for output_id, linked_inputs in output_links.items():
+        if linked_inputs is None:
+            continue
+        for input_id in linked_inputs:
+            reverse_links = input_links[input_id]
+            if reverse_links is not None and output_id not in reverse_links:
+                fail(
+                    f"inputSet {input_id!r} and outputSet {output_id!r} have "
+                    "conflicting I/O set links"
+                )
+
+
 def _parse_association(
     association: Any,
     local_items: dict[str, Any],
-    external_items: dict[str, dict[str, str] | None],
+    external_items: dict[str, dict[str, Any] | None],
     external_field: str,
     local_field: str,
     call: Any,
@@ -348,6 +472,37 @@ def _parse_association(
         _invalid(call, "uses an unsupported data-store reference")
     external_symbol = external_items[external_ref]
     assert external_symbol is not None
+    external_kind = external_symbol["kind"]
+    if external_field == "source":
+        if external_kind == "process_data_output":
+            _invalid(
+                call,
+                f"cannot use parent process dataOutput {external_ref!r} as a "
+                "dataInputAssociation source",
+            )
+        if (
+            external_kind == "process_data_input"
+            and not external_symbol["in_input_set"]
+        ):
+            _invalid(
+                call,
+                f"parent process dataInput {external_ref!r} is not in an inputSet",
+            )
+    else:
+        if external_kind == "process_data_input":
+            _invalid(
+                call,
+                f"cannot use parent process dataInput {external_ref!r} as a "
+                "dataOutputAssociation target",
+            )
+        if (
+            external_kind == "process_data_output"
+            and not external_symbol["in_output_set"]
+        ):
+            _invalid(
+                call,
+                f"parent process dataOutput {external_ref!r} is not in an outputSet",
+            )
     return {
         external_field: external_symbol["key"],
         f"{external_field}_kind": external_symbol["kind"],
@@ -355,33 +510,92 @@ def _parse_association(
     }
 
 
-def _symbols(process: Any) -> dict[str, dict[str, str] | None]:
-    result: dict[str, dict[str, str] | None] = {}
-    data_objects = {
-        node.get("id")
-        for node in process.findall(BPMN + "dataObject")
-        if node.get("id")
-    }
-    for node in process:
-        if not isinstance(node.tag, str) or not node.tag.startswith(BPMN):
-            continue
-        kind = node.tag[len(BPMN) :]
-        if kind == "property" and node.get("id"):
-            result[node.get("id")] = {"key": node.get("id"), "kind": "property"}
-        elif kind == "dataObjectReference" and node.get("id"):
-            data_object_id = node.get("dataObjectRef")
-            if data_object_id not in data_objects:
-                raise CallActivityResolutionError(
-                    f"Parent process {process.get('id')!r} data object reference "
-                    f"{node.get('id')!r} is unresolved"
-                )
-            result[node.get("id")] = {
-                "key": data_object_id,
-                "kind": "data_object",
+def _symbols(process: Any) -> dict[str, dict[str, Any] | None]:
+    result: dict[str, dict[str, Any] | None] = {}
+    scope = process
+    while scope is not None:
+        data_objects = {
+            node.get("id")
+            for node in scope.findall(BPMN + "dataObject")
+            if node.get("id")
+        }
+        for node in scope:
+            if not isinstance(node.tag, str) or not node.tag.startswith(BPMN):
+                continue
+            kind = node.tag[len(BPMN) :]
+            if kind == "property" and node.get("id"):
+                result[node.get("id")] = {"key": node.get("id"), "kind": "property"}
+            elif kind == "dataObjectReference" and node.get("id"):
+                data_object_id = node.get("dataObjectRef")
+                if data_object_id not in data_objects:
+                    raise CallActivityResolutionError(
+                        f"Parent process {scope.get('id')!r} data object reference "
+                        f"{node.get('id')!r} is unresolved"
+                    )
+                result[node.get("id")] = {
+                    "key": data_object_id,
+                    "kind": "data_object",
+                }
+            elif kind == "dataStoreReference" and node.get("id"):
+                result[node.get("id")] = None
+        io_spec = scope.find(BPMN + "ioSpecification")
+        if io_spec is not None:
+            data_inputs = {
+                item.get("id")
+                for item in io_spec.findall(BPMN + "dataInput")
+                if item.get("id")
             }
-        elif kind == "dataStoreReference" and node.get("id"):
-            result[node.get("id")] = None
+            data_outputs = {
+                item.get("id")
+                for item in io_spec.findall(BPMN + "dataOutput")
+                if item.get("id")
+            }
+            input_set_refs = _parent_io_set_references(
+                scope, io_spec, "inputSet", "dataInputRefs", data_inputs
+            )
+            output_set_refs = _parent_io_set_references(
+                scope, io_spec, "outputSet", "dataOutputRefs", data_outputs
+            )
+            for item_id in data_inputs:
+                # Process I/O values are exposed in workflow data under their
+                # BPMN IDs, like Spiff's TaskDataReferences.
+                result[item_id] = {
+                    "key": item_id,
+                    "kind": "process_data_input",
+                    "in_input_set": item_id in input_set_refs,
+                }
+            for item_id in data_outputs:
+                result[item_id] = {
+                    "key": item_id,
+                    "kind": "process_data_output",
+                    "in_output_set": item_id in output_set_refs,
+                }
+        get_parent = getattr(scope, "getparent", None)
+        scope = get_parent() if get_parent is not None else None
     return result
+
+
+def _parent_io_set_references(
+    process: Any,
+    io_spec: Any,
+    set_tag: str,
+    refs_tag: str,
+    item_ids: set[str],
+) -> set[str]:
+    set_nodes = io_spec.findall(BPMN + set_tag)
+    if not set_nodes:
+        return set()
+    referenced: set[str] = set()
+    for item_set in set_nodes:
+        for reference in item_set.findall(BPMN + refs_tag):
+            for item_id in (reference.text or "").split():
+                if item_id not in item_ids:
+                    raise CallActivityResolutionError(
+                        f"Parent process {process.get('id')!r} {set_tag} "
+                        f"references unknown data item {item_id!r}"
+                    )
+                referenced.add(item_id)
+    return referenced
 
 
 def _process_io_items(process: Any, direction: str) -> list[dict[str, str]]:
@@ -417,8 +631,13 @@ def _validate_process_sets(
         raise CallActivityResolutionError(
             f"Called process {process.get('id')!r} ioSpecification has no {set_tag}"
         )
+    if len(item_sets) > 1:
+        raise CallActivityResolutionError(
+            f"Called process {process.get('id')!r} uses multiple {set_tag}s; "
+            "selecting among alternative I/O sets is unsupported"
+        )
     for index, item_set in enumerate(item_sets):
-        set_id = item_set.get("id") or f"{set_tag}:{index}"
+        set_id = item_set.get("id") or _internal_set_id(set_tag, index)
         if set_id in set_ids:
             raise CallActivityResolutionError(
                 f"Called process {process.get('id')!r} has duplicate "
@@ -433,12 +652,30 @@ def _validate_process_sets(
                         f"references unknown data item {item_id!r}"
                     )
                 referenced.add(item_id)
+    input_sets = _index_process_set_ids(process, io_spec, "inputSet")
+    output_sets = _index_process_set_ids(process, io_spec, "outputSet")
+    _validate_set_links(io_spec, input_sets, output_sets, process=process)
     unlisted = item_ids.difference(referenced)
     if unlisted:
         raise CallActivityResolutionError(
             f"Called process {process.get('id')!r} {set_tag} does not reference "
             f"data item(s) {', '.join(sorted(unlisted))}"
         )
+
+
+def _index_process_set_ids(
+    process: Any, io_spec: Any, set_tag: str
+) -> dict[str, set[str]]:
+    sets: dict[str, set[str]] = {}
+    for index, item_set in enumerate(io_spec.findall(BPMN + set_tag)):
+        set_id = item_set.get("id") or _internal_set_id(set_tag, index)
+        if set_id in sets:
+            raise CallActivityResolutionError(
+                f"Called process {process.get('id')!r} has duplicate "
+                f"{set_tag} {set_id!r}"
+            )
+        sets[set_id] = set()
+    return sets
 
 
 def _process_items(io_spec: Any, tag: str) -> list[dict[str, str]]:
@@ -473,9 +710,9 @@ def _match_process_io(
     return matches[0]
 
 
-def _ensure_unique(values: list[str], call: Any) -> None:
+def _ensure_unique(values: list[str], call: Any, *, item_type: str) -> None:
     if len(values) != len(set(values)):
-        _invalid(call, "maps a call-activity data item more than once")
+        _invalid(call, f"maps a {item_type} more than once")
 
 
 def _invalid(call: Any, detail: str) -> None:
