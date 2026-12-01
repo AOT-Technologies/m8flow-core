@@ -181,6 +181,58 @@ def test_explicit_deployment_digest_preserves_source_and_is_idempotent(session, 
     assert len(list(session.scalars(select(BpmnProcessDefinitionModel)))) == 2
 
 
+def test_dmn_only_release_preserves_each_collaboration_definition(session):
+    user_id = _tenant(session)
+    original_dmn = (Path(__file__).parent / "fixtures/check_eligibility.dmn").read_text(
+        encoding="utf-8"
+    )
+    updated_dmn = original_dmn.replace("500", "750")
+    assert updated_dmn != original_dmn
+    original = _deploy(
+        session,
+        user_id,
+        process_xml_digest="release-one",
+        source_dmn_xml=original_dmn,
+    )
+    original_id = original.id
+    updated = _deploy(
+        session,
+        user_id,
+        process_xml_digest="release-two",
+        source_dmn_xml=updated_dmn,
+    )
+    updated_id = updated.id
+    assert original_id != updated_id
+
+    for definition_id, digest, dmn in (
+        (original_id, "release-one", original_dmn),
+        (updated_id, "release-two", updated_dmn),
+    ):
+        session.expire_all()
+        stored = session.get(BpmnProcessDefinitionModel, definition_id)
+        assert stored is not None
+        assert stored.source_bpmn_xml == SOURCE
+        assert stored.source_dmn_xml == dmn
+        assert stored.process_xml_digest == digest
+        assert stored.process_model_identifier == "order-model"
+        assert stored.collaboration_metadata["id"] == "OrderCollaboration"
+        assert (
+            _deploy(session, user_id, process_xml_digest=digest, source_dmn_xml=dmn).id
+            == definition_id
+        )
+
+    session.expire_all()
+    definitions = session.scalars(
+        select(BpmnProcessDefinitionModel).order_by(BpmnProcessDefinitionModel.id)
+    ).all()
+    assert [
+        (definition.id, definition.source_dmn_xml) for definition in definitions
+    ] == [
+        (original_id, original_dmn),
+        (updated_id, updated_dmn),
+    ]
+
+
 @pytest.mark.parametrize("conflict", ["bpmn", "model", "dmn", "single-process"])
 def test_explicit_collaboration_digest_rejects_conflicting_imports(session, conflict):
     user_id = _tenant(session)
