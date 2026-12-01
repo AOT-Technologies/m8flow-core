@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 from SpiffWorkflow.bpmn.parser.task_parsers import CallActivityParser
 from SpiffWorkflow.bpmn.parser.ValidationException import ValidationException
@@ -469,10 +469,9 @@ def _parse_association(
         _invalid(
             call, f"association references unknown parent data item {external_ref!r}"
         )
-    if external_items[external_ref] is None:
-        _invalid(call, "uses an unsupported data-store reference")
     external_symbol = external_items[external_ref]
-    assert external_symbol is not None
+    if external_symbol is None:
+        _invalid(call, "uses an unsupported data-store reference")
     external_kind = external_symbol["kind"]
     if external_field == "source":
         if external_kind == "process_data_output":
@@ -716,7 +715,7 @@ def _ensure_unique(values: list[str], call: Any, *, item_type: str) -> None:
         _invalid(call, f"maps a {item_type} more than once")
 
 
-def _invalid(call: Any, detail: str) -> None:
+def _invalid(call: Any, detail: str) -> NoReturn:
     raise CallActivityResolutionError(
         f"Call activity {call.get('id')!r} has invalid data associations: {detail}"
     )
