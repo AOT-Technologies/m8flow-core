@@ -40,6 +40,27 @@ CHILD_BPMN = (FIXTURES / "call-activity-child.bpmn").read_text(encoding="utf-8")
 MAPPED_CHILD_BPMN = (FIXTURES / "call-activity-mapped-child.bpmn").read_text(
     encoding="utf-8"
 )
+MAPPED_PARENT_BPMN = (FIXTURES / "call-activity-mapped-parent.bpmn").read_text(
+    encoding="utf-8"
+)
+MAPPED_SCRIPT_CHILD_BPMN = (
+    FIXTURES / "call-activity-mapped-child-script.bpmn"
+).read_text(encoding="utf-8")
+MAPPED_WAITING_CHILD_BPMN = (
+    FIXTURES / "call-activity-mapped-child-waiting.bpmn"
+).read_text(encoding="utf-8")
+MAPPED_INPUT_ASSOCIATION = (
+    "      <bpmn:dataInputAssociation>"
+    "<bpmn:sourceRef>customerName</bpmn:sourceRef>"
+    "<bpmn:targetRef>call_patient_name</bpmn:targetRef>"
+    "</bpmn:dataInputAssociation>\n"
+)
+MAPPED_OUTPUT_ASSOCIATION = (
+    "      <bpmn:dataOutputAssociation>"
+    "<bpmn:sourceRef>call_patient_id</bpmn:sourceRef>"
+    "<bpmn:targetRef>customerId</bpmn:targetRef>"
+    "</bpmn:dataOutputAssociation>\n"
+)
 FAILING_CHILD_BPMN = (FIXTURES / "call-activity-failing-child.bpmn").read_text(
     encoding="utf-8"
 )
@@ -73,6 +94,7 @@ def _start(
     user: UserModel,
     resolver,
     submission_metadata: dict[str, str] | None = None,
+    bpmn_xml: str = PARENT_BPMN,
 ):
     definition = api.execute_command(
         session,
@@ -80,7 +102,7 @@ def _start(
             tenant_id=tenant.id,
             bpmn_identifier="parent-model",
             user_id=user.id,
-            source_bpmn_xml=PARENT_BPMN,
+            source_bpmn_xml=bpmn_xml,
         ),
     )
     instance = api.execute_command(
@@ -219,6 +241,239 @@ def test_call_activity_passes_inputs_and_returns_child_outputs(
     serialized = json.loads(instance.workflow_state_json)
     assert "hello mapped" in json.dumps(serialized)
     assert serialized["data"]["child_output"] == "hello mapped"
+
+
+def test_call_activity_explicit_mappings_rename_and_isolate_both_directions(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition(
+            "child_process", MAPPED_SCRIPT_CHILD_BPMN
+        ),
+        submission_metadata={
+            "customerName": "Ada",
+            "unrelatedParent": "parent only",
+            "unrelatedChild": "keep parent value",
+        },
+        bpmn_xml=MAPPED_PARENT_BPMN,
+    )
+
+    assert instance.status == api.ProcessInstanceStatus.complete
+    data = json.loads(instance.workflow_state_json)["data"]
+    assert data["customerId"] == "Ada_id"
+    assert data["unrelatedParent"] == "parent only"
+    assert data["unrelatedChild"] == "keep parent value"
+    assert "child_patient_name" not in data
+    assert "child_patient_id" not in data
+
+
+def test_call_activity_explicit_input_keeps_legacy_implicit_output(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    parent_without_output = MAPPED_PARENT_BPMN.replace(MAPPED_OUTPUT_ASSOCIATION, "")
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition(
+            "child_process", MAPPED_SCRIPT_CHILD_BPMN
+        ),
+        submission_metadata={"customerName": "Ada", "unrelatedParent": "parent"},
+        bpmn_xml=parent_without_output,
+    )
+
+    data = json.loads(instance.workflow_state_json)["data"]
+    assert data["child_patient_id"] == "Ada_id"
+    assert "customerId" not in data
+    assert "unrelatedChild" not in data
+
+
+def test_call_activity_explicit_output_keeps_legacy_implicit_input(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    parent_without_input = MAPPED_PARENT_BPMN.replace(MAPPED_INPUT_ASSOCIATION, "")
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition(
+            "child_process", MAPPED_SCRIPT_CHILD_BPMN
+        ),
+        submission_metadata={
+            "child_patient_name": "Grace",
+            "unrelatedParent": "parent",
+        },
+        bpmn_xml=parent_without_input,
+    )
+
+    data = json.loads(instance.workflow_state_json)["data"]
+    assert data["customerId"] == "Grace_id"
+    assert "child_patient_id" not in data
+    assert "unrelatedChild" not in data
+
+
+def test_call_activity_mapping_survives_child_wait_and_parent_reload(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition(
+            "child_process", MAPPED_WAITING_CHILD_BPMN
+        ),
+        submission_metadata={"customerName": "Katherine"},
+        bpmn_xml=MAPPED_PARENT_BPMN,
+    )
+    assert instance.status == api.ProcessInstanceStatus.user_input_required
+    [task] = api.execute_query(
+        session,
+        api.GetPendingTasksQuery(tenant_id=tenant.id, user_id=user.id),
+    )
+    api.execute_command(
+        session,
+        api.ClaimTaskCommand(
+            tenant_id=tenant.id,
+            work_item_id=task.id,
+            user_id=user.id,
+        ),
+    )
+    api.execute_command(
+        session,
+        api.CompleteTaskCommand(
+            tenant_id=tenant.id,
+            work_item_id=task.id,
+            user_id=user.id,
+        ),
+    )
+
+    refreshed = api.execute_query(
+        session,
+        api.GetProcessInstanceQuery(
+            tenant_id=tenant.id,
+            process_instance_id=instance.id,
+        ),
+    )
+    assert refreshed.status == api.ProcessInstanceStatus.complete
+    data = json.loads(refreshed.workflow_state_json)["data"]
+    assert data["customerId"] == "Katherine_approved"
+    assert "child_patient_name" not in data
+    assert "child_patient_id" not in data
+
+
+def test_call_activity_error_propagation_does_not_apply_child_outputs(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    parent_with_error_boundary = MAPPED_PARENT_BPMN.replace(
+        "  <bpmn:process id=",
+        '  <bpmn:error id="call_failure" errorCode="BOOM" />\n  <bpmn:process id=',
+        1,
+    ).replace(
+        '    <bpmn:endEvent id="parent_end" />',
+        (
+            '    <bpmn:boundaryEvent id="call_error" '
+            'attachedToRef="call_child" cancelActivity="true">\n'
+            '      <bpmn:errorEventDefinition errorRef="call_failure" />\n'
+            "    </bpmn:boundaryEvent>\n"
+            '    <bpmn:endEvent id="parent_end" />\n'
+            '    <bpmn:sequenceFlow id="parent_error_flow" '
+            'sourceRef="call_error" targetRef="parent_end" />'
+        ),
+        1,
+    )
+    failing_child = MAPPED_SCRIPT_CHILD_BPMN.replace(
+        'child_patient_id = child_patient_name + "_id"; unrelatedChild = "private"',
+        'child_patient_id = "must not escape"; raise BpmnError("BOOM")',
+    )
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition("child_process", failing_child),
+        submission_metadata={"customerName": "Ada", "customerId": "existing"},
+        bpmn_xml=parent_with_error_boundary,
+    )
+
+    assert instance.status == api.ProcessInstanceStatus.complete
+    data = json.loads(instance.workflow_state_json)["data"]
+    assert data["customerId"] == "existing"
+
+
+@pytest.mark.parametrize(
+    ("parent_xml", "message"),
+    [
+        (
+            MAPPED_PARENT_BPMN.replace(
+                '    <bpmn:property id="customerName" name="customerName" />\n',
+                "",
+            ),
+            "unknown parent data item",
+        ),
+        (
+            MAPPED_PARENT_BPMN.replace(
+                "<bpmn:targetRef>call_patient_name</bpmn:targetRef>",
+                "<bpmn:targetRef>missing_input</bpmn:targetRef>",
+            ),
+            "unknown call-activity item",
+        ),
+        (
+            MAPPED_PARENT_BPMN.replace(
+                "<bpmn:dataInputRefs>call_patient_name</bpmn:dataInputRefs>",
+                "<bpmn:dataInputRefs>missing_input</bpmn:dataInputRefs>",
+            ),
+            "inputSet references unknown item",
+        ),
+        (
+            MAPPED_PARENT_BPMN.replace(
+                "<bpmn:dataInputAssociation><bpmn:sourceRef>customerName</bpmn:sourceRef><bpmn:targetRef>call_patient_name</bpmn:targetRef></bpmn:dataInputAssociation>",
+                "<bpmn:dataInputAssociation><bpmn:sourceRef>customerName</bpmn:sourceRef><bpmn:targetRef>call_patient_name</bpmn:targetRef><bpmn:assignment><bpmn:from>customerName</bpmn:from><bpmn:to>patientName</bpmn:to></bpmn:assignment></bpmn:dataInputAssociation>",
+            ),
+            "unsupported assignment or transformation",
+        ),
+    ],
+)
+def test_call_activity_invalid_associations_fail_clearly(
+    session: Session, parent_xml: str, message: str
+) -> None:
+    tenant, user = _seed(session)
+    with pytest.raises(CallActivityResolutionError, match=message):
+        _start(
+            session,
+            tenant,
+            user,
+            lambda _context: api.CallActivityDefinition(
+                "child_process", MAPPED_SCRIPT_CHILD_BPMN
+            ),
+            submission_metadata={"customerName": "Ada"},
+            bpmn_xml=parent_xml,
+        )
+
+
+def test_call_activity_rejects_invalid_called_process_io_set_reference() -> None:
+    child_with_bad_set = MAPPED_SCRIPT_CHILD_BPMN.replace(
+        "<bpmn:dataInputRefs>child_patient_name</bpmn:dataInputRefs>",
+        "<bpmn:dataInputRefs>missing_child_input</bpmn:dataInputRefs>",
+    )
+    with pytest.raises(CallActivityResolutionError, match="Called process.*unknown"):
+        _build_workflow(
+            bpmn_xml=MAPPED_PARENT_BPMN,
+            dmn_xml=None,
+            bpmn_process_id="parent_process",
+            call_activity_resolver=lambda _context: api.CallActivityDefinition(
+                "child_process", child_with_bad_set
+            ),
+            call_activity_context=api.CallActivityContext(
+                "call-tenant", "", None, None
+            ),
+        )
 
 
 @pytest.mark.parametrize(
