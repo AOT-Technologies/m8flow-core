@@ -18,6 +18,11 @@ and what each version part means.
 
 ### Fixed
 
+- Collaboration imports now accept caller-owned `process_xml_digest` values,
+  allowing hosts to deploy independent models and releases with identical BPMN
+  source. Imports still default to the source SHA-256 and reject conflicting
+  source or model ownership when a deployment identity is reused.
+
 - Historical migration stamps are adopted only after validating column types,
   nullability, check and unique constraints, foreign-key behavior, and required
   lookup indexes, including column order and full-table coverage. Invalid schemas
