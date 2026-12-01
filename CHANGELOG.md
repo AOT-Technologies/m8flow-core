@@ -23,6 +23,14 @@ and what each version part means.
   source. Imports still default to the source SHA-256 and reject conflicting
   source or model ownership when a deployment identity is reused.
 
+- Historical migration stamps are adopted only after validating column types,
+  nullability, check and unique constraints, foreign-key behavior, and required
+  lookup indexes, including column order and full-table coverage. Invalid schemas
+  retain their original stamps and data. Unexpected columns and CHECK,
+  foreign-key, or uniqueness restrictions are rejected, including partial and
+  expression unique indexes. Equivalent constraint names and primary-key
+  uniqueness remain valid; additional non-unique indexes are allowed.
+
 - Signal subscriptions now include signal definitions nested in event-based
   gateways, allowing local and queued publications to reach their catch events.
   Long signal names keep hashed subscription keys within the database column
@@ -61,7 +69,7 @@ and what each version part means.
 - Alembic revision `m8f_instance_process_tenant` prevents instances from
   referencing a BPMN process owned by another tenant.
 - Task code can raise a BPMN error that an error boundary event catches, for
-  models migrated from Camunda 7 (M8F-675). Scripts call
+  models migrated from Camunda 7. Scripts call
   `raise BpmnError("CODE")`. Connectors raise
   `ServiceTaskExecutionError(..., error_code="CODE")`, and the connector proxy
   client sets `error_code` from the proxy's reply, such as `HttpError404`. The
@@ -73,6 +81,11 @@ and what each version part means.
   `nrOfCompletedInstances`, and a `completionCondition` can use them.
 
 ### Changed
+
+- Message and compensation migration revisions now use `message_correlation`
+  and `compensation_journal`. Updated migration tooling translates legacy
+  stamps transactionally without replaying DDL; update host migration tooling
+  alongside core before adopting these names. Schema operations are unchanged.
 
 - CI runs the Python 3.13 and 3.14, macOS, and Windows test matrix on pull
   requests as well as on `main`.
@@ -101,21 +114,21 @@ and what each version part means.
 
 - A `loopCardinality` multi-instance loop no longer fails with `NameError` when
   its output collection already exists (a SpiffWorkflow 3.2.0 bug).
-- Error and escalation events now go to the nearest matching catcher (M8F-665).
+- Error and escalation events now go to the nearest matching catcher.
   The walk starts in the thrower's scope and moves out one scope at a time. In
   each scope its event subprocesses come first, then boundary events on the
   activity that hosts the scope. Before, SpiffWorkflow broadcast the event to
   every matching catcher in the process, so with matching boundaries at two
   levels the outer one won.
 - Event subprocesses with an error or escalation start event now run only when
-  a matching event is thrown (M8F-665). SpiffWorkflow parsed those start events
+  a matching event is thrown. SpiffWorkflow parsed those start events
   as none starts, so the handler ran every time its scope started and caught
   nothing. The handler starts from the thrower's data. An interrupting one,
   the BPMN default, cancels the rest of its scope, including waiting user
   tasks; one with `isInterrupting="false"` runs beside the main path.
 - An escalation that nothing catches is ignored and the flow continues, and an
   error end event that nothing catches ends its path like a plain end event.
-  Neither puts the instance into an error state (M8F-665).
+  Neither puts the instance into an error state.
 
 ### Security
 
@@ -171,7 +184,7 @@ removed name.
   `get_process_instance_compensations`, `CompensationRecordModel`,
   `CompensationStatus`, and `CompensationExecutionError`. Connectors get a
   stable idempotency key, and failed undo handlers can be retried. Alembic
-  revision `m8f_671_compensation` adds the three compensation journal tables.
+  revision `compensation_journal` adds the three compensation journal tables.
   See [Run compensation handlers](docs/how-to/run-compensation.md).
 - The `work_item` table and `WorkItemModel` for human-task claim state, with
   claims that are safe under concurrency.
