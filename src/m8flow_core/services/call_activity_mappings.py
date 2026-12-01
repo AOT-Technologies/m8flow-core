@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any
+from typing import Any, cast
 
 from SpiffWorkflow.bpmn.parser.task_parsers import CallActivityParser
 from SpiffWorkflow.bpmn.parser.ValidationException import ValidationException
@@ -108,7 +108,7 @@ class MappedCallActivityConverter(SubWorkflowTaskConverter):
     def from_dict(self, dct: dict[str, Any]) -> MappedCallActivity:
         input_mappings = dct.pop("m8f_input_mappings", None)
         output_mappings = dct.pop("m8f_output_mappings", None)
-        spec = super().from_dict(dct)
+        spec = cast(MappedCallActivity, super().from_dict(dct))
         spec.m8f_input_mappings = input_mappings
         spec.m8f_output_mappings = output_mappings
         return spec
@@ -131,7 +131,7 @@ class MappedCallActivityParser(CallActivityParser):
 
     def parse_node(self) -> MappedCallActivity:
         try:
-            task = super().parse_node()
+            task = cast(MappedCallActivity, super().parse_node())
         except ValidationException as exc:
             cause = exc.__context__
             while cause is not None:
@@ -149,7 +149,7 @@ class MappedCallActivityParser(CallActivityParser):
         return task
 
     def create_task(self) -> MappedCallActivity:
-        task = super().create_task()
+        task = cast(MappedCallActivity, super().create_task())
         parent = self.process_parser.node
         child_parser = self.process_parser.parser.get_process_parser(task.spec)
         if child_parser is None:
@@ -349,11 +349,12 @@ def _validate_set_links(
     call: Any | None = None,
     process: Any | None = None,
 ) -> None:
-    context = (
-        f"Call activity {call.get('id')!r} has invalid data associations"
-        if call is not None
-        else f"Called process {process.get('id')!r} has invalid I/O specification"
-    )
+    if call is not None:
+        context = f"Call activity {call.get('id')!r} has invalid data associations"
+    elif process is not None:
+        context = f"Called process {process.get('id')!r} has invalid I/O specification"
+    else:
+        context = "I/O specification has invalid set references"
 
     def fail(detail: str) -> None:
         if call is not None:
@@ -405,20 +406,20 @@ def _validate_set_links(
                 linked_inputs.add(input_id)
         output_links[output_id] = linked_inputs if refs else None
 
-    for input_id, linked_outputs in input_links.items():
-        if linked_outputs is None:
+    for input_id, linked_outputs_for_input in input_links.items():
+        if linked_outputs_for_input is None:
             continue
-        for output_id in linked_outputs:
+        for output_id in linked_outputs_for_input:
             reverse_links = output_links[output_id]
             if reverse_links is not None and input_id not in reverse_links:
                 fail(
                     f"inputSet {input_id!r} and outputSet {output_id!r} have "
                     "conflicting I/O set links"
                 )
-    for output_id, linked_inputs in output_links.items():
-        if linked_inputs is None:
+    for output_id, linked_inputs_for_output in output_links.items():
+        if linked_inputs_for_output is None:
             continue
-        for input_id in linked_inputs:
+        for input_id in linked_inputs_for_output:
             reverse_links = input_links[input_id]
             if reverse_links is not None and output_id not in reverse_links:
                 fail(
