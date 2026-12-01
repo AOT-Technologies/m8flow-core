@@ -203,3 +203,13 @@ failure to retain that recovery point. External side effects before an uncertain
 commit can repeat and need connector idempotency. Existing single-poller and
 single-instance-writer constraints still apply. There is no multi-worker
 coordination or automatic retry/backoff policy for compensation.
+
+
+## Persistent Data Store boundaries
+
+Data Stores require an explicitly registered provider. The core ships the BPMN
+adapter and serialization, but no default database implementation or store
+administration API. Documents accept strict JSON values only. There are no
+record-level operations or automatic conflict retries. Deleting process models
+or instances does not delete a host's shared store documents. New snapshots
+containing stores require a core build with the Data Store serializer.

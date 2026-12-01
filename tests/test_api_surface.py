@@ -11,6 +11,15 @@ from m8flow_core import api
 # contract change and should be paired with an entry in ``docs/reference/api.md``.
 EXPECTED_PUBLIC_API = frozenset(
     {
+        "DataStoreContext",
+        "DataStoreSnapshot",
+        "DataStoreProvider",
+        "DataStoreProviderFactory",
+        "DataStoreConflictError",
+        "DataStoreExecutionError",
+        "data_store_provider_scope",
+        "set_default_data_store_provider_factory",
+        "validate_data_store_bpmn",
         "CorrelateMessageCommand",
         "MessageDeliveryReceiptModel",
         "AmbiguousMessageCorrelationError",

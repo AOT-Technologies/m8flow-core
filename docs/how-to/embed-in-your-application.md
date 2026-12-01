@@ -280,3 +280,24 @@ reach other instances and Signal Starts. Restrict runner access to trusted host
 code and validate the tenant before dispatch. Use one runner per tenant and
 commit the runner transaction. See [Publish signals](publish-signals.md) for
 external publication, idempotency, payloads, retries, and suspension behavior.
+
+
+## Supply persistent Data Stores
+
+Implement `api.DataStoreProvider.read(context)` and
+`write(context, value, expected_version)`. Read an absent `(context.tenant_id,
+context.store_key)` as `api.DataStoreSnapshot({}, 0)`. Atomically insert or update
+that tenant-qualified key only when the revision matches, returning the new
+snapshot; raise `api.DataStoreConflictError` otherwise. Use `context.session`,
+not a global session, and never commit inside the provider. Store outputs are
+strict JSON documents and execute within the workflow transaction.
+
+Register your factory at application startup:
+
+```python
+api.set_default_data_store_provider_factory(DatabaseDataStoreProvider)
+```
+
+A model using `dataStore id="ds"` loads its document into the `ds` script
+variable through an input association and persists it through an output
+association. See `examples/persistent_data_store.bpmn` and the API reference.

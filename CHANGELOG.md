@@ -16,6 +16,12 @@ and what each version part means.
 
 ## [Unreleased]
 
+### Added
+
+- Public persistent Data Store provider contract, tenant/session binding, BPMN
+  associations, snapshot serialization, atomic outputs, and stale-write errors.
+
+
 ### Fixed
 
 - Historical migration stamps are adopted only after validating column types,

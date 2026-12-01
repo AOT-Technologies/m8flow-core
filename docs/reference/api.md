@@ -855,3 +855,38 @@ Catch and commit a handler failure to retain it for retry; rollback discards
 that transaction's compensation progress. This differs from the autonomous
 failure recovery used by non-compensation service-task workflows. See
 [Run compensation handlers](../how-to/run-compensation.md).
+
+
+## Persistent BPMN Data Stores
+
+Register a `DataStoreProvider` with
+`set_default_data_store_provider_factory(factory)` or temporarily select one
+with `data_store_provider_scope(provider)`. The factory returns an implementation
+of `read(context) -> DataStoreSnapshot` and
+`write(context, value, expected_version) -> DataStoreSnapshot`.
+`DataStoreProviderFactory` names that callable type.
+
+`DataStoreContext` is a frozen, slotted dataclass with fields, in order:
+`tenant_id`, `store_key`, `session`, `process_instance_id=None`,
+`process_definition_id=None`, `task_guid=None`. The session is the actual
+executing SQLAlchemy session; the core supplies the owning tenant rather than
+reading a tenant from script data. `DataStoreSnapshot` is frozen and slotted,
+with fields `value` (a JSON document) and `version` (an integer). Missing stores
+return `{}` at revision `0`; a write returns the incremented revision. Providers
+must enforce expected revisions atomically, and must not commit or roll back
+the caller's transaction. Multiple outputs from a task share a savepoint.
+
+The BPMN dataStore ID identifies both the tenant-wide store and the script
+variable. Input associations load it; output associations persist it. Output-only
+tasks observe a revision before executing. Observations survive workflow
+serialization, while provider instances and sessions are rebound on execution.
+
+`validate_data_store_bpmn(source)` validates declarations and references without
+calling provider read/write methods. A provider must be registered before
+importing a definition with stores. Store keys match
+`[A-Za-z_][A-Za-z0-9_.-]{0,254}`. Names are display labels, not implementation
+class names. Non-JSON values raise `DataStoreExecutionError` (`BpmnCoreError`).
+Stale writes raise `DataStoreConflictError` (`InvalidStateError`). No values are
+included in these errors. Callers may commit the failed workflow state, then
+explicitly retry with `RetryProcessInstanceCommand`; retry reloads store inputs
+and revisions. Rollback undoes workflow and store changes together.

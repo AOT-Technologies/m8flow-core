@@ -487,3 +487,22 @@ def test_work_item_user_added_by_column_is_stable() -> None:
 
     assert column.nullable is True
     assert column.type.length == 20
+
+
+def test_data_store_public_context_and_snapshot_contract():
+    from m8flow_core import api
+
+    assert [field.name for field in fields(api.DataStoreContext)] == [
+        "tenant_id",
+        "store_key",
+        "session",
+        "process_instance_id",
+        "process_definition_id",
+        "task_guid",
+    ]
+    assert [field.name for field in fields(api.DataStoreSnapshot)] == [
+        "value",
+        "version",
+    ]
+    assert issubclass(api.DataStoreConflictError, api.InvalidStateError)
+    assert issubclass(api.DataStoreExecutionError, api.BpmnCoreError)
