@@ -18,6 +18,11 @@ from m8flow_core.errors import ValidationError
 BPMN = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
 SPIFF = "{http://spiffworkflow.org/bpmn/schema/1.0/core}"
 _XPATH = "http://www.w3.org/1999/XPath"
+_CATCH_TAGS = {
+    BPMN + "intermediateCatchEvent",
+    BPMN + "boundaryEvent",
+    BPMN + "startEvent",
+}
 _FIELD_PATH = re.compile(r"(?:\./)?[A-Za-z_][\w.-]*(?:/[A-Za-z_][\w.-]*)*", re.ASCII)
 
 
@@ -153,9 +158,27 @@ def compile_message_catches(
     }
     for event in events:
         catch = event.getparent()
-        if catch is None or catch.tag != BPMN + "intermediateCatchEvent":
+        if catch is None or catch.tag not in _CATCH_TAGS:
             raise ValidationError(
-                "Only inline Intermediate Message Catch Events are supported"
+                "Message events are supported only as Intermediate Catch Events, "
+                "Boundary Events and event subprocess Start Events"
+            )
+        container = catch.getparent()
+        is_esp_start = catch.tag == BPMN + "startEvent"
+        if is_esp_start and (
+            container is None
+            or container.tag != BPMN + "subProcess"
+            or container.get("triggeredByEvent") not in {"true", "1"}
+        ):
+            raise ValidationError(
+                "Message Start Events are supported only in event subprocesses"
+            )
+        if catch.tag == BPMN + "boundaryEvent" and not any(
+            sibling.get("id") == _ref(catch, catch.get("attachedToRef"))
+            for sibling in container
+        ):
+            raise ValidationError(
+                "A Message Boundary Event must be attached to an activity in its scope"
             )
         event_elements = [
             child
@@ -174,7 +197,8 @@ def compile_message_catches(
             raise ValidationError(
                 "A Message Catch Event must have a single event definition"
             )
-        scope = catch.getparent()
+        # An event subprocess start belongs to the scope that contains it.
+        scope = container.getparent() if is_esp_start else container
         while scope is not None and scope.tag == BPMN + "subProcess":
             if scope.get("triggeredByEvent") in {"true", "1"}:
                 raise ValidationError(

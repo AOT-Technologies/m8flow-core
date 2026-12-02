@@ -22,6 +22,7 @@ _THROWS = {_BPMN + tag for tag in ("intermediateThrowEvent", "endEvent")}
 _CATCHES = {
     _BPMN + "startEvent": "start",
     _BPMN + "intermediateCatchEvent": "catch",
+    _BPMN + "boundaryEvent": "boundary",
 }
 _ISO_DURATION = re.compile(r"P(?=[\dT])(?:[\d.,]+[YMWDHS]|T)+")
 
@@ -114,10 +115,7 @@ def read_collaboration(source: bytes) -> dict[str, Any] | None:
             _BPMN + "correlationSubscription"
         )
         is not None
-        and process.find(
-            f".//{_BPMN}intermediateCatchEvent/{_BPMN}messageEventDefinition"
-        )
-        is not None
+        and process.find(f".//{_BPMN}messageEventDefinition") is not None
     ):
         # A single process can model an external sender as a black-box pool.
         # The single-process import path validates its external correlation.
@@ -187,9 +185,9 @@ def read_collaboration(source: bytes) -> dict[str, Any] | None:
         if (
             source_process in executable_ids
             and target_process in executable_ids
-            and throw.getparent().tag == catch.getparent().tag == _BPMN + "process"
+            and throw.getparent().tag == _BPMN + "process"
+            and (target_kind := _catch_kind(catch)) is not None
             and throw.tag in _THROWS
-            and catch.tag in _CATCHES
             and throw_def is not None
             and catch_def is not None
         ):
@@ -204,9 +202,7 @@ def read_collaboration(source: bytes) -> dict[str, Any] | None:
                     f"Message Flow {flow_id!r} requires matching message references "
                     "on its events"
                 )
-            metadata.update(
-                target_kind=_CATCHES[catch.tag], routed_message_ref=throw_message
-            )
+            metadata.update(target_kind=target_kind, routed_message_ref=throw_message)
         flows.append(metadata)
 
     return {
@@ -215,6 +211,21 @@ def read_collaboration(source: bytes) -> dict[str, Any] | None:
         "executable_process_ids": executable_ids,
         "message_flows": flows,
     }
+
+
+def _catch_kind(node: Any) -> str | None:
+    """Routing kind of a catch at the top level of a participant process."""
+    container = node.getparent()
+    if container.tag == _BPMN + "process":
+        return _CATCHES.get(node.tag)
+    if (
+        node.tag == _BPMN + "startEvent"
+        and container.tag == _BPMN + "subProcess"
+        and container.get("triggeredByEvent") in {"true", "1"}
+        and container.getparent().tag == _BPMN + "process"
+    ):
+        return "event_subprocess"
+    return None
 
 
 def _message_event_definition(node: Any) -> Any:

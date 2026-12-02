@@ -37,8 +37,20 @@ from m8flow_core.services.authorization import (
     _get_or_create,
     require_command_authorization,
 )
-from m8flow_core.services.message_registry import _canonical_json, _digest, _key_digest
+from m8flow_core.services.message_registry import (
+    _canonical_json,
+    _digest,
+    _key_digest,
+    event_subprocess_subscription_id,
+    message_event_starts,
+    scope_data,
+    seed_handler_data,
+)
 from m8flow_core.services.message_runtime import RuntimeMessageDefinition
+from m8flow_core.services.signal_runtime import (
+    rearm_boundary,
+    trigger_event_subprocess,
+)
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 
 _ELIGIBLE_STATUSES = ("running", "waiting", "user_input_required")
@@ -235,23 +247,55 @@ def _deliver(
         ),
     )
     task = workflow.event_manager.tasks.get(UUID(task_guid))
-    event = getattr(getattr(task, "task_spec", None), "event_definition", None)
+    event_start = None
+    if task is None:
+        event_start = next(
+            (
+                (scope, name, start)
+                for scope, name, start in message_event_starts(workflow)
+                if event_subprocess_subscription_id(scope, start) == task_guid
+            ),
+            None,
+        )
+    if event_start is not None:
+        scope, _, start_spec = event_start
+        event = start_spec.event_definition
+        data = scope_data(scope)
+    else:
+        event = getattr(getattr(task, "task_spec", None), "event_definition", None)
+        data = task.data if task is not None else {}
     digest = (
         _key_digest(command.payload, event.property_paths)
         if isinstance(event, RuntimeMessageDefinition)
         else None
     )
     if (
-        task is None
-        or task.state != TaskState.WAITING
+        (event_start is None and (task is None or task.state != TaskState.WAITING))
         or not isinstance(event, RuntimeMessageDefinition)
         or event.name != command.message_name
         or digest is None
-        or _key_digest(task.data, event.binding_paths) != digest
+        or _key_digest(data, event.binding_paths) != digest
     ):
         raise NotFoundError("The matching message subscription is no longer waiting")
+    if event_start is not None:
+        scope, name, start_spec = event_start
+        task = trigger_event_subprocess(
+            workflow,
+            scope,
+            name,
+            start_spec,
+            start_spec.extensions.get("m8f_interrupting", True),
+        )
+        if task is None:
+            raise NotFoundError(
+                "The matching message subscription is no longer waiting"
+            )
+        # The handler starts from the scope's current data, including values
+        # entered after the instance started.
+        seed_handler_data(task, data)
     task.task_spec.catch(task, BpmnEvent(event, payload=command.payload))
     task.task_spec._update(task)
+    rearm_boundary(task)
     try:
         runtime._run_workflow_with_service_task_failure_handling(
             session,
