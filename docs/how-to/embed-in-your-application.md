@@ -303,8 +303,11 @@ Implement `api.DataStoreProvider.read(context)` and
 context.store_key)` as `api.DataStoreSnapshot({}, 0)`. Atomically insert or update
 that tenant-qualified key only when the revision matches, returning the new
 snapshot; raise `api.DataStoreConflictError` otherwise. Use `context.session`,
-not a global session, and never commit inside the provider. Store outputs are
-strict JSON documents and execute within the workflow transaction.
+not a global session, and never commit inside the provider. Store reads and
+outputs must be strict JSON documents; read revisions must be non-negative
+integers, excluding booleans. Invalid provider reads raise
+`api.DataStoreExecutionError` before task scripts execute. Writes execute within
+the workflow transaction, with all outputs from one task sharing a savepoint.
 
 Register your factory at application startup:
 

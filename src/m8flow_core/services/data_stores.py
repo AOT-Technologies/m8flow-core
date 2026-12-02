@@ -13,7 +13,6 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -108,7 +107,7 @@ def json_document(value: Any) -> Any:
         return json.loads(json.dumps(value, allow_nan=False))
     except (TypeError, ValueError, RecursionError, OverflowError) as exc:
         raise DataStoreExecutionError(
-            "Data Store output must be a JSON-compatible document"
+            "Data Store value must be a JSON-compatible document"
         ) from exc
 
 
@@ -176,9 +175,14 @@ class PersistentDataStore(BpmnDataStoreSpecification):
             return
         try:
             snapshot = _provider().read(self._context(task))
+            if type(snapshot.version) is not int or snapshot.version < 0:
+                raise DataStoreExecutionError(
+                    "Data Store revision must be a non-negative integer"
+                )
+            value = json_document(snapshot.value)
             observed[self.bpmn_id] = snapshot.version
             if load:
-                task.data[self.bpmn_id] = deepcopy(snapshot.value)
+                task.data[self.bpmn_id] = value
         except (DataStoreExecutionError, DataStoreConflictError):
             raise
         except Exception as exc:

@@ -880,7 +880,10 @@ of `read(context) -> DataStoreSnapshot` and
 `process_definition_id=None`, `task_guid=None`. The session is the actual
 executing SQLAlchemy session; the core supplies the owning tenant rather than
 reading a tenant from script data. `DataStoreSnapshot` is frozen and slotted,
-with fields `value` (a JSON document) and `version` (an integer). Missing stores
+with fields `value` (a strict JSON document) and `version` (a non-negative
+integer, excluding booleans). Provider reads are validated before recording a
+revision or loading task data, including output-only observations. Malformed
+values or revisions raise `DataStoreExecutionError`. Missing stores
 return `{}` at revision `0`; a write returns the incremented revision. Providers
 must enforce expected revisions atomically, and must not commit or roll back
 the caller's transaction. Multiple outputs from a task share a savepoint.

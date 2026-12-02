@@ -8,6 +8,8 @@ from copy import deepcopy
 
 import pytest
 from SpiffWorkflow.util.task import TaskState
+from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, select
+from sqlalchemy.orm import Session
 
 from m8flow_core import api
 from m8flow_core.services.data_stores import json_document
@@ -135,6 +137,183 @@ def test_restore_preserves_stale_revision_and_has_no_database_side_effects(sessi
 def test_non_json_documents_rejected(value):
     with pytest.raises(api.DataStoreExecutionError):
         json_document(value)
+
+
+@pytest.mark.parametrize("output_only", [False, True])
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        api.DataStoreSnapshot((1, 2), 0),
+        api.DataStoreSnapshot(float("nan"), 0),
+        api.DataStoreSnapshot({"nested": [float("inf")]}, 0),
+        api.DataStoreSnapshot({"nested": {1: "secret"}}, 0),
+        api.DataStoreSnapshot(object(), 0),
+        *[
+            api.DataStoreSnapshot({"secret": "value"}, version)
+            for version in (True, False, "1", 1.0, None, -1)
+        ],
+        None,
+    ],
+)
+def test_malformed_provider_reads_fail_before_task_execution(
+    session, snapshot, output_only
+):
+    class MalformedProvider(Provider):
+        def read(self, context):
+            return snapshot
+
+    provider = MalformedProvider()
+    with api.data_store_provider_scope(provider):
+        workflow = build(session, output_only=output_only)
+        workflow.spec.task_specs["task"].prescript = "prescript_ran = True"
+        workflow.spec.task_specs["task"].script = "script_ran = True"
+        with pytest.raises(api.DataStoreExecutionError) as error:
+            workflow.run_all(halt_on_manual=True)
+    task = workflow.get_tasks(state=TaskState.ERROR)[0]
+    assert task.task_spec.name == "task"
+    assert "ds" not in task.data
+    assert "ds" not in task.internal_data.get("m8f_data_store_versions", {})
+    assert "prescript_ran" not in task.data
+    assert "script_ran" not in task.data
+    assert provider.values == {}
+    assert "secret" not in str(error.value)
+
+
+class DatabaseProvider:
+    """Update seeded documents through the execution session's transaction."""
+
+    def __init__(self, table):
+        self.table = table
+        self.attempts = []
+        self.written = []
+
+    def read(self, context):
+        row = context.session.execute(
+            select(self.table.c.value, self.table.c.version).where(
+                self.table.c.tenant_id == context.tenant_id,
+                self.table.c.store_key == context.store_key,
+            )
+        ).one_or_none()
+        return (
+            api.DataStoreSnapshot({}, 0) if row is None else api.DataStoreSnapshot(*row)
+        )
+
+    def write(self, context, value, expected_version):
+        self.attempts.append(context.store_key)
+        result = context.session.execute(
+            self.table.update()
+            .where(
+                self.table.c.tenant_id == context.tenant_id,
+                self.table.c.store_key == context.store_key,
+                self.table.c.version == expected_version,
+            )
+            .values(value=value, version=expected_version + 1)
+        )
+        if result.rowcount != 1:
+            raise api.DataStoreConflictError("stale update")
+        self.written.append(context.store_key)
+        return self.read(context)
+
+
+@pytest.fixture()
+def database_provider(engine):
+    metadata = MetaData()
+    table = Table(
+        "test_store_document",
+        metadata,
+        Column("tenant_id", String(255), primary_key=True),
+        Column("store_key", String(255), primary_key=True),
+        Column("value", JSON, nullable=False),
+        Column("version", Integer, nullable=False),
+    )
+    metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(
+            table.insert(),
+            [
+                {"tenant_id": "tenant", "store_key": key, "value": {}, "version": 1}
+                for key in ("ds", "other")
+            ]
+            + [
+                {
+                    "tenant_id": "another-tenant",
+                    "store_key": "ds",
+                    "value": {"untouched": True},
+                    "version": 7,
+                }
+            ],
+        )
+    try:
+        yield DatabaseProvider(table)
+    finally:
+        metadata.drop_all(engine)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_multiple_store_outputs_share_database_savepoint(
+    session, engine, database_provider, conflict
+):
+    provider = database_provider
+    table = provider.table
+    with api.data_store_provider_scope(provider):
+        workflow = build(session, manual=True, extra_output=True)
+        workflow.run_all(halt_on_manual=True)
+        task = workflow.get_tasks(state=TaskState.READY, manual=True)[0]
+        assert task.internal_data["m8f_data_store_versions"] == {"ds": 1, "other": 1}
+        task.data.update(ds={"count": 1}, other={"count": 2})
+        if conflict:
+            session.execute(
+                table.update()
+                .where(table.c.tenant_id == "tenant", table.c.store_key == "other")
+                .values(value={"competing": True}, version=2)
+            )
+        session.execute(
+            table.insert().values(
+                tenant_id="tenant",
+                store_key="unrelated",
+                value={"keep": True},
+                version=1,
+            )
+        )
+        if conflict:
+            with pytest.raises(api.DataStoreConflictError):
+                task.complete()
+            assert task.state == TaskState.ERROR
+            assert provider.written == ["ds"]
+            assert task.internal_data["m8f_data_store_versions"] == {
+                "ds": 1,
+                "other": 1,
+            }
+            assert not task.internal_data.get("m8f_data_store_outputs_written")
+        else:
+            task.complete()
+            workflow.run_all(halt_on_manual=True)
+            assert workflow.completed
+            assert provider.written == ["ds", "other"]
+            assert task.internal_data["m8f_data_store_versions"] == {
+                "ds": 2,
+                "other": 2,
+            }
+            assert task.internal_data["m8f_data_store_outputs_written"]
+    assert provider.attempts == ["ds", "other"]
+    expected = {
+        "ds": api.DataStoreSnapshot({}, 1)
+        if conflict
+        else api.DataStoreSnapshot({"count": 1}, 2),
+        "other": api.DataStoreSnapshot({"competing": True}, 2)
+        if conflict
+        else api.DataStoreSnapshot({"count": 2}, 2),
+        "unrelated": api.DataStoreSnapshot({"keep": True}, 1),
+    }
+    for key, snapshot in expected.items():
+        assert provider.read(api.DataStoreContext("tenant", key, session)) == snapshot
+    session.commit()
+    with Session(engine) as verification_session:
+        for key, snapshot in expected.items():
+            context = api.DataStoreContext("tenant", key, verification_session)
+            assert provider.read(context) == snapshot
+        context = api.DataStoreContext("another-tenant", "ds", verification_session)
+        assert provider.read(context) == api.DataStoreSnapshot({"untouched": True}, 7)
 
 
 @pytest.mark.parametrize(

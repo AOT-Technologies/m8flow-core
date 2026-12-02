@@ -24,6 +24,9 @@ and what each version part means.
 
 ### Fixed
 
+- Data Store provider reads now reject non-JSON documents and invalid revisions
+  before recording observations or exposing values to task scripts.
+
 - Collaboration imports now accept caller-owned `process_xml_digest` values,
   allowing hosts to deploy independent models and releases with identical BPMN
   source. Imports still default to the source SHA-256 and reject conflicting
