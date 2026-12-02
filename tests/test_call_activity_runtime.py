@@ -797,14 +797,16 @@ def test_call_activity_fanout_mapping_survives_child_wait_and_parent_reload(
     tenant, user = _seed(session)
     parent_with_fanout = MAPPED_PARENT_BPMN.replace(
         '    <bpmn:property id="customerId" name="customerId" />',
-        '    <bpmn:property id="customerId" name="customerId" />' + "`n" +
-        '    <bpmn:property id="auditId" name="auditId" />',
+        '    <bpmn:property id="customerId" name="customerId" />'
+        + "`n"
+        + '    <bpmn:property id="auditId" name="auditId" />',
     ).replace(
         MAPPED_OUTPUT_ASSOCIATION,
-        MAPPED_OUTPUT_ASSOCIATION + "      <bpmn:dataOutputAssociation>" +
-        "<bpmn:sourceRef>call_patient_id</bpmn:sourceRef>" +
-        "<bpmn:targetRef>auditId</bpmn:targetRef>" +
-        "</bpmn:dataOutputAssociation>`n",
+        MAPPED_OUTPUT_ASSOCIATION
+        + "      <bpmn:dataOutputAssociation>"
+        + "<bpmn:sourceRef>call_patient_id</bpmn:sourceRef>"
+        + "<bpmn:targetRef>auditId</bpmn:targetRef>"
+        + "</bpmn:dataOutputAssociation>`n",
     )
     _, instance = _start(
         session,
@@ -860,6 +862,7 @@ def test_call_activity_fanout_mapping_survives_child_wait_and_parent_reload(
     assert data["auditId"] == "Katherine_approved"
     assert "child_patient_name" not in data
     assert "child_patient_id" not in data
+
 
 def test_nested_call_maps_data_object_across_child_wait_and_parent_reload(
     session: Session,
