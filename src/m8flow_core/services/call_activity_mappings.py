@@ -10,8 +10,8 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, NoReturn, cast
 
-from SpiffWorkflow.bpmn.parser.task_parsers import CallActivityParser
 from SpiffWorkflow.bpmn.parser.ValidationException import ValidationException
+from SpiffWorkflow.spiff.parser.task_spec import CallActivityParser
 from SpiffWorkflow.spiff.serializer.task_spec import SubWorkflowTaskConverter
 from SpiffWorkflow.spiff.specs.defaults import CallActivity as SpiffCallActivity
 
@@ -216,11 +216,6 @@ def _parse_call_mappings(
             item_type="call-activity data input",
         )
         _ensure_unique(
-            [mapping["source"] for mapping in output_mappings],
-            call,
-            item_type="call-activity data output",
-        )
-        _ensure_unique(
             [mapping["target"] for mapping in output_mappings],
             call,
             item_type="parent data target",
@@ -282,11 +277,6 @@ def _parse_call_mappings(
                 "target_kind": mapping["target_kind"],
             }
         )
-    _ensure_unique(
-        [mapping["child_output"] for mapping in resolved_outputs],
-        call,
-        item_type="called-process data output",
-    )
     return (
         resolved_inputs if input_mappings else None,
         resolved_outputs if output_mappings else None,

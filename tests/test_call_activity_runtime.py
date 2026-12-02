@@ -23,7 +23,15 @@ from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.call_activity_mappings import _parse_call_mappings
-from m8flow_core.services.workflow_engine import _build_workflow
+from m8flow_core.services.multi_instance_runtime import (
+    RuntimeParallelMultiInstanceTask,
+    RuntimeSequentialMultiInstanceTask,
+)
+from m8flow_core.services.workflow_engine import (
+    _WORKFLOW_SERIALIZER,
+    _build_workflow,
+    _restore_workflow,
+)
 
 
 class _FailingConnector:
@@ -68,6 +76,38 @@ MAPPED_OUTPUT_ASSOCIATION = (
 FAILING_CHILD_BPMN = (FIXTURES / "call-activity-failing-child.bpmn").read_text(
     encoding="utf-8"
 )
+CALL_ACTIVITY_LOOP_CHILD_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="child_process" isExecutable="true">
+    <bpmn:startEvent id="child_start" />
+    <bpmn:scriptTask id="record_iteration">
+      <bpmn:script>iteration_result = loopCounter</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:endEvent id="child_end" />
+    <bpmn:sequenceFlow id="child_flow_1"
+      sourceRef="child_start" targetRef="record_iteration" />
+    <bpmn:sequenceFlow id="child_flow_2"
+      sourceRef="record_iteration" targetRef="child_end" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
+
+CALL_ACTIVITY_COLLECTION_CHILD_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="child_process" isExecutable="true">
+    <bpmn:startEvent id="child_start" />
+    <bpmn:scriptTask id="record_item">
+      <bpmn:script>seen_item = loop_item</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:endEvent id="child_end" />
+    <bpmn:sequenceFlow id="collection_flow_1"
+      sourceRef="child_start" targetRef="record_item" />
+    <bpmn:sequenceFlow id="collection_flow_2"
+      sourceRef="record_item" targetRef="child_end" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
 
 
 def _parent_with_process_io_bpmn() -> str:
@@ -224,6 +264,190 @@ def test_call_activity_loads_child_after_selecting_implicit_root() -> None:
 
     assert workflow.spec.name == "parent_process"
     assert set(workflow.subprocess_specs) == {"child_process"}
+
+
+def test_call_activity_preserves_spiff_pre_and_post_scripts() -> None:
+    bpmn_xml = PARENT_BPMN.replace(
+        'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"',
+        'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+        'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"',
+    ).replace(
+        '<bpmn:callActivity id="call_child" name="Call child" '
+        'calledElement="child_process" />',
+        '<bpmn:callActivity id="call_child" name="Call child" '
+        'calledElement="child_process"><bpmn:extensionElements>'
+        '<spiffworkflow:preScript>pre_value = "before"</spiffworkflow:preScript>'
+        '<spiffworkflow:postScript>post_value = "after"</spiffworkflow:postScript>'
+        "</bpmn:extensionElements></bpmn:callActivity>",
+    )
+    workflow = _build_workflow(
+        bpmn_xml=bpmn_xml,
+        dmn_xml=None,
+        bpmn_process_id="parent_process",
+        call_activity_resolver=lambda _context: api.CallActivityDefinition(
+            "child_process", CHILD_BPMN
+        ),
+        call_activity_context=api.CallActivityContext(
+            "call-tenant", "child_process", None, None
+        ),
+    )
+
+    call_activity = workflow.spec.task_specs["call_child"]
+    assert call_activity.prescript == 'pre_value = "before"'
+    assert call_activity.postscript == 'post_value = "after"'
+
+
+def test_call_activity_scripts_execute_and_keep_implicit_data_flow(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    bpmn_xml = PARENT_BPMN.replace(
+        'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"',
+        'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+        'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"',
+    ).replace(
+        '<bpmn:callActivity id="call_child" name="Call child" '
+        'calledElement="child_process" />',
+        '<bpmn:callActivity id="call_child" name="Call child" '
+        'calledElement="child_process"><bpmn:extensionElements>'
+        '<spiffworkflow:preScript>pre_value = "before"</spiffworkflow:preScript>'
+        '<spiffworkflow:postScript>post_value = pre_value + "_after"'
+        "</spiffworkflow:postScript></bpmn:extensionElements></bpmn:callActivity>",
+    )
+
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition(
+            "child_process", MAPPED_SCRIPT_CHILD_BPMN
+        ),
+        submission_metadata={"child_patient_name": "Ada"},
+        bpmn_xml=bpmn_xml,
+    )
+
+    assert instance.status == api.ProcessInstanceStatus.complete
+    data = json.loads(instance.workflow_state_json)["data"]
+    assert data["pre_value"] == "before"
+    assert data["post_value"] == "before_after"
+    assert data["child_patient_id"] == "Ada_id"
+
+
+@pytest.mark.parametrize(
+    ("is_sequential", "expected_loop_type"),
+    [
+        ("true", RuntimeSequentialMultiInstanceTask),
+        ("false", RuntimeParallelMultiInstanceTask),
+    ],
+)
+def test_call_activity_multi_instance_specs_are_serializable(
+    is_sequential: str,
+    expected_loop_type: type[RuntimeSequentialMultiInstanceTask]
+    | type[RuntimeParallelMultiInstanceTask],
+) -> None:
+    bpmn_xml = PARENT_BPMN.replace(
+        '<bpmn:callActivity id="call_child" name="Call child" '
+        'calledElement="child_process" />',
+        '<bpmn:callActivity id="call_child" name="Call child" '
+        'calledElement="child_process"><bpmn:multiInstanceLoopCharacteristics '
+        f'isSequential="{is_sequential}"><bpmn:loopCardinality>2'
+        "</bpmn:loopCardinality></bpmn:multiInstanceLoopCharacteristics>"
+        "</bpmn:callActivity>",
+    )
+    workflow = _build_workflow(
+        bpmn_xml=bpmn_xml,
+        dmn_xml=None,
+        bpmn_process_id="parent_process",
+        call_activity_resolver=lambda _context: api.CallActivityDefinition(
+            "child_process", CALL_ACTIVITY_LOOP_CHILD_BPMN
+        ),
+        call_activity_context=api.CallActivityContext(
+            "call-tenant", "child_process", None, None
+        ),
+    )
+
+    serialized = _WORKFLOW_SERIALIZER.serialize_json(workflow)
+    restored = _restore_workflow(serialized)
+
+    loop_spec = restored.spec.task_specs["call_child"]
+    assert isinstance(loop_spec, expected_loop_type)
+    assert _WORKFLOW_SERIALIZER.serialize_json(restored)
+
+    restored.run_all(halt_on_manual=True)
+    assert restored.completed
+    assert restored.data["iteration_result"] in {0, 1}
+    [loop_task] = [
+        task for task in restored.get_tasks() if task.task_spec.name == "call_child"
+    ]
+    assert len(loop_task.internal_data["merged"]) == 2
+
+    completed_snapshot = _WORKFLOW_SERIALIZER.serialize_json(restored)
+    completed_restored = _restore_workflow(completed_snapshot)
+    assert completed_restored.completed
+    assert (
+        completed_restored.data["iteration_result"] == restored.data["iteration_result"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_sequential", "expected_loop_type"),
+    [
+        ("true", RuntimeSequentialMultiInstanceTask),
+        ("false", RuntimeParallelMultiInstanceTask),
+    ],
+)
+def test_call_activity_collection_loop_input_survives_reload_and_executes(
+    is_sequential: str,
+    expected_loop_type: type[RuntimeSequentialMultiInstanceTask]
+    | type[RuntimeParallelMultiInstanceTask],
+) -> None:
+    bpmn_xml = PARENT_BPMN.replace(
+        '<bpmn:callActivity id="call_child" name="Call child" '
+        'calledElement="child_process" />',
+        '<bpmn:callActivity id="call_child" name="Call child" '
+        'calledElement="child_process"><bpmn:multiInstanceLoopCharacteristics '
+        f'isSequential="{is_sequential}"><bpmn:loopDataInputRef>items'
+        '</bpmn:loopDataInputRef><bpmn:inputDataItem id="loop_item" '
+        'name="item"/></bpmn:multiInstanceLoopCharacteristics>'
+        "</bpmn:callActivity>",
+    )
+    bpmn_xml = bpmn_xml.replace(
+        '<bpmn:callActivity id="call_child" name="Call child" ',
+        '<bpmn:scriptTask id="prepare_items">'
+        '<bpmn:script>items = ["first", "second"]</bpmn:script>'
+        '</bpmn:scriptTask><bpmn:callActivity id="call_child" name="Call child" ',
+        1,
+    ).replace(
+        '<bpmn:sequenceFlow id="parent_flow_1" sourceRef="parent_start" '
+        'targetRef="call_child" />',
+        '<bpmn:sequenceFlow id="parent_flow_1" sourceRef="parent_start" '
+        'targetRef="prepare_items" />'
+        '<bpmn:sequenceFlow id="prepare_call" sourceRef="prepare_items" '
+        'targetRef="call_child" />',
+        1,
+    )
+    workflow = _build_workflow(
+        bpmn_xml=bpmn_xml,
+        dmn_xml=None,
+        bpmn_process_id="parent_process",
+        call_activity_resolver=lambda _context: api.CallActivityDefinition(
+            "child_process", CALL_ACTIVITY_COLLECTION_CHILD_BPMN
+        ),
+        call_activity_context=api.CallActivityContext(
+            "call-tenant", "child_process", None, None
+        ),
+    )
+
+    restored = _restore_workflow(_WORKFLOW_SERIALIZER.serialize_json(workflow))
+    assert isinstance(restored.spec.task_specs["call_child"], expected_loop_type)
+    restored.run_all(halt_on_manual=True)
+
+    assert restored.completed
+    assert restored.data["seen_item"] in {"first", "second"}
+    [loop_task] = [
+        task for task in restored.get_tasks() if task.task_spec.name == "call_child"
+    ]
+    assert len(loop_task.internal_data["merged"]) == 2
 
 
 def test_child_task_id_does_not_overwrite_parent_task_definition(
@@ -567,6 +791,76 @@ def test_call_activity_mapping_survives_child_wait_and_parent_reload(
     assert "child_patient_id" not in data
 
 
+def test_call_activity_fanout_mapping_survives_child_wait_and_parent_reload(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    parent_with_fanout = MAPPED_PARENT_BPMN.replace(
+        '    <bpmn:property id="customerId" name="customerId" />',
+        '    <bpmn:property id="customerId" name="customerId" />' + "`n" +
+        '    <bpmn:property id="auditId" name="auditId" />',
+    ).replace(
+        MAPPED_OUTPUT_ASSOCIATION,
+        MAPPED_OUTPUT_ASSOCIATION + "      <bpmn:dataOutputAssociation>" +
+        "<bpmn:sourceRef>call_patient_id</bpmn:sourceRef>" +
+        "<bpmn:targetRef>auditId</bpmn:targetRef>" +
+        "</bpmn:dataOutputAssociation>`n",
+    )
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition(
+            "child_process", MAPPED_WAITING_CHILD_BPMN
+        ),
+        submission_metadata={"customerName": "Katherine"},
+        bpmn_xml=parent_with_fanout,
+    )
+    assert instance.status == api.ProcessInstanceStatus.user_input_required
+
+    # Reload the parent from persisted workflow state before completing the child.
+    reloaded = api.execute_query(
+        session,
+        api.GetProcessInstanceQuery(
+            tenant_id=tenant.id,
+            process_instance_id=instance.id,
+        ),
+    )
+    [task] = api.execute_query(
+        session,
+        api.GetPendingTasksQuery(tenant_id=tenant.id, user_id=user.id),
+    )
+    api.execute_command(
+        session,
+        api.ClaimTaskCommand(
+            tenant_id=tenant.id,
+            work_item_id=task.id,
+            user_id=user.id,
+        ),
+    )
+    api.execute_command(
+        session,
+        api.CompleteTaskCommand(
+            tenant_id=tenant.id,
+            work_item_id=task.id,
+            user_id=user.id,
+        ),
+    )
+
+    refreshed = api.execute_query(
+        session,
+        api.GetProcessInstanceQuery(
+            tenant_id=tenant.id,
+            process_instance_id=reloaded.id,
+        ),
+    )
+    assert refreshed.status == api.ProcessInstanceStatus.complete
+    data = json.loads(refreshed.workflow_state_json)["data"]
+    assert data["customerId"] == "Katherine_approved"
+    assert data["auditId"] == "Katherine_approved"
+    assert "child_patient_name" not in data
+    assert "child_patient_id" not in data
+
 def test_nested_call_maps_data_object_across_child_wait_and_parent_reload(
     session: Session,
 ) -> None:
@@ -789,6 +1083,127 @@ def test_call_activity_invalid_associations_fail_clearly(
             submission_metadata={"customerName": "Ada"},
             bpmn_xml=parent_xml,
         )
+
+
+def test_call_activity_fans_out_child_output_to_distinct_parent_targets(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    parent_with_fanout = MAPPED_PARENT_BPMN.replace(
+        '    <bpmn:property id="customerId" name="customerId" />',
+        '    <bpmn:property id="customerId" name="customerId" />\n'
+        '    <bpmn:property id="auditId" name="auditId" />',
+    ).replace(
+        MAPPED_OUTPUT_ASSOCIATION,
+        MAPPED_OUTPUT_ASSOCIATION + "      <bpmn:dataOutputAssociation>"
+        "<bpmn:sourceRef>call_patient_id</bpmn:sourceRef>"
+        "<bpmn:targetRef>auditId</bpmn:targetRef>"
+        "</bpmn:dataOutputAssociation>\n",
+    )
+
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition(
+            "child_process", MAPPED_SCRIPT_CHILD_BPMN
+        ),
+        submission_metadata={
+            "customerName": "Ada",
+            "unrelatedChild": "parent value",
+        },
+        bpmn_xml=parent_with_fanout,
+    )
+
+    assert instance.status == api.ProcessInstanceStatus.complete
+    data = json.loads(instance.workflow_state_json)["data"]
+    assert data["customerId"] == "Ada_id"
+    assert data["auditId"] == "Ada_id"
+    assert data["unrelatedChild"] == "parent value"
+
+
+def test_call_activity_fans_out_to_a_parent_data_object_reference(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    parent_with_fanout = MAPPED_PARENT_BPMN.replace(
+        '    <bpmn:property id="customerId" name="customerId" />',
+        '    <bpmn:property id="customerId" name="customerId" />\n'
+        '    <bpmn:dataObject id="audit_data" />\n'
+        '    <bpmn:dataObjectReference id="audit_data_ref" '
+        'dataObjectRef="audit_data" />',
+    ).replace(
+        MAPPED_OUTPUT_ASSOCIATION,
+        MAPPED_OUTPUT_ASSOCIATION + "      <bpmn:dataOutputAssociation>"
+        "<bpmn:sourceRef>call_patient_id</bpmn:sourceRef>"
+        "<bpmn:targetRef>audit_data_ref</bpmn:targetRef>"
+        "</bpmn:dataOutputAssociation>\n",
+    )
+
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition(
+            "child_process", MAPPED_SCRIPT_CHILD_BPMN
+        ),
+        submission_metadata={"customerName": "Ada"},
+        bpmn_xml=parent_with_fanout,
+    )
+
+    assert instance.status == api.ProcessInstanceStatus.complete
+    data = json.loads(instance.workflow_state_json)["data"]
+    assert data["customerId"] == "Ada_id"
+    assert data["data_objects"]["audit_data"] == "Ada_id"
+
+
+def test_call_activity_fans_out_to_multiple_parent_process_outputs(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    parent_with_fanout = (
+        _parent_with_process_io_bpmn()
+        .replace(
+            '<bpmn:dataOutput id="parent_output" name="customerId" />',
+            '<bpmn:dataOutput id="parent_output" name="customerId" />\n'
+            '<bpmn:dataOutput id="audit_output" name="auditId" />',
+        )
+        .replace(
+            "<bpmn:dataOutputRefs>parent_output</bpmn:dataOutputRefs>",
+            "<bpmn:dataOutputRefs>parent_output</bpmn:dataOutputRefs>\n"
+            "<bpmn:dataOutputRefs>audit_output</bpmn:dataOutputRefs>",
+        )
+        .replace(
+            MAPPED_OUTPUT_ASSOCIATION.replace(
+                "<bpmn:targetRef>customerId</bpmn:targetRef>",
+                "<bpmn:targetRef>parent_output</bpmn:targetRef>",
+            ),
+            MAPPED_OUTPUT_ASSOCIATION.replace(
+                "<bpmn:targetRef>customerId</bpmn:targetRef>",
+                "<bpmn:targetRef>parent_output</bpmn:targetRef>",
+            )
+            + "      <bpmn:dataOutputAssociation>"
+            "<bpmn:sourceRef>call_patient_id</bpmn:sourceRef>"
+            "<bpmn:targetRef>audit_output</bpmn:targetRef>"
+            "</bpmn:dataOutputAssociation>\n",
+        )
+    )
+
+    _, instance = _start(
+        session,
+        tenant,
+        user,
+        lambda _context: api.CallActivityDefinition(
+            "child_process", MAPPED_SCRIPT_CHILD_BPMN
+        ),
+        submission_metadata={"parent_input": "Ada"},
+        bpmn_xml=parent_with_fanout,
+    )
+
+    assert instance.status == api.ProcessInstanceStatus.complete
+    data = json.loads(instance.workflow_state_json)["data"]
+    assert data["parent_output"] == "Ada_id"
+    assert data["audit_output"] == "Ada_id"
 
 
 def test_call_activity_rejects_multiple_outputs_to_same_parent_target() -> None:
