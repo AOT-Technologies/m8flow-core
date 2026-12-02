@@ -77,12 +77,36 @@ def scope_interrupted(workflow: BpmnWorkflow, scope: Any) -> bool:
     return False
 
 
+def scope_completing(scope: Any) -> bool:
+    """True once the scope's own flow has ended and only running handlers remain.
+
+    The scope's end join then waits for those handlers (BPMN 2.0 "Completing").
+    """
+    join = f"{scope.spec.name}.EndJoin"
+    return join in scope.spec.task_specs and bool(
+        scope.get_tasks(spec_name=join, state=TaskState.WAITING)
+    )
+
+
+def scope_accepts_event_subprocess(workflow: BpmnWorkflow, scope: Any) -> bool:
+    """Whether a new event subprocess may still start in ``scope``.
+
+    BPMN 2.0 section 13.4.4: not after an interrupting handler has started, and not
+    while the scope is completing.
+    """
+    return (
+        not scope.completed
+        and not scope_interrupted(workflow, scope)
+        and not scope_completing(scope)
+    )
+
+
 def message_event_starts(workflow: BpmnWorkflow) -> list[tuple[Any, str, Any]]:
     """Message event subprocess starts that can still fire, with their scopes."""
     return [
         (scope, name, start)
         for scope in scopes(workflow)
-        if not scope.completed and not scope_interrupted(workflow, scope)
+        if scope_accepts_event_subprocess(workflow, scope)
         for name, start in event_starts(workflow, scope, RuntimeMessageDefinition)
     ]
 

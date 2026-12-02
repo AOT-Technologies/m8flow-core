@@ -51,7 +51,8 @@ and what each version part means.
   interrupting and non-interrupting, receive messages through
   `CorrelateMessageCommand` and as collaboration Message Flow targets.
   Subscriptions survive suspend/resume and restarts. Event subprocess handlers
-  start from the scope's current data.
+  start from the scope's current data, and no new handler starts once an
+  interrupting handler runs or the parent scope is completing.
 - BPMN Transaction cancellation stops active work and timers, runs recorded
   compensation handlers, and follows the attached cancel boundary event once.
   `validate_compensation_bpmn` lets hosts check supported forms before saving.

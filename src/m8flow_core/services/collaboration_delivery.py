@@ -25,8 +25,8 @@ from m8flow_core.models.process_instance_event import ProcessLifecycleEventType
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.services.collaboration_events import CollaborationCatchDefinition
 from m8flow_core.services.message_registry import (
+    scope_accepts_event_subprocess,
     scope_data,
-    scope_interrupted,
     seed_handler_data,
 )
 from m8flow_core.services.process_instances import record_process_instance_event
@@ -178,7 +178,7 @@ def _deliver_to_waiting_instance(
                     workflow, workflow, CollaborationCatchDefinition
                 )
                 if start.name == route["target_ref"]
-                and not scope_interrupted(workflow, workflow)
+                and scope_accepts_event_subprocess(workflow, workflow)
             ]
         else:
             catch_type = (

@@ -131,3 +131,35 @@ def test_suspended_receiver_gets_the_message_after_resume(session, variant):
     api.execute_command(session, api.ResumeProcessInstanceCommand(**ids))
     assert api.run_due_scheduler_jobs(session, now=NOW + timedelta(seconds=5)) == 1
     assert _jobs(session) == []
+
+
+def test_no_new_event_subprocess_while_the_receiver_is_completing(session):
+    """BPMN 2.0 section 13.4.4: a completing parent starts no new event subprocesses."""
+    user_id = _tenant(session)
+    xml = collaboration(
+        '<bpmn:subProcess id="Handler" triggeredByEvent="true">'
+        '<bpmn:startEvent id="Catch" isInterrupting="false">'
+        f"{DEFINITION}</bpmn:startEvent>"
+        '<bpmn:userTask id="Handle"/><bpmn:endEvent id="Handled"/>'
+        '<bpmn:sequenceFlow id="ToHandle" sourceRef="Catch" targetRef="Handle"/>'
+        '<bpmn:sequenceFlow id="ToHandled" sourceRef="Handle" targetRef="Handled"/>'
+        "</bpmn:subProcess>"
+    )
+    definition = _deploy(session, user_id, source=xml)
+    receiver = _start(session, definition, user_id, "Receiver")
+    send(session, definition, user_id)
+    assert api.run_due_scheduler_jobs(session, now=NOW) == 1
+    # Finish the main flow while the handler still runs: the receiver is completing.
+    work = next(
+        item
+        for item in api.get_pending_tasks(session, tenant_id="orders", user_id=user_id)
+        if item.process_instance_id == receiver.id and item.task_name == "Work"
+    )
+    api.execute_command(session, api.ClaimTaskCommand("orders", work.id, user_id))
+    api.execute_command(session, api.CompleteTaskCommand("orders", work.id, user_id))
+    assert receiver.status == "user_input_required"
+    send(session, definition, user_id)
+    assert api.run_due_scheduler_jobs(session, now=NOW + timedelta(seconds=5)) == 0
+    assert _jobs(session)[0].payload_json["delivery_status"] == "waiting_for_recipient"
+    _complete(session, receiver, user_id)
+    assert receiver.status == "complete"

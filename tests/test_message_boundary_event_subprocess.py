@@ -215,3 +215,42 @@ def test_event_subprocess_handler_sees_data_entered_after_start(
     receipt = api.execute_command(session, message(actor, "north", 17, "north"))
     assert receipt.outcome == "delivered"
     assert instance.status == ("complete" if interrupting else "user_input_required")
+
+
+def test_no_new_event_subprocess_while_the_scope_is_completing(session, actor):
+    """BPMN 2.0 section 13.4.4: a completing parent starts no new event subprocesses."""
+    xml = model(
+        MAIN + '<subProcess id="payment_handler" triggeredByEvent="true">'
+        '<startEvent id="payment_catch" isInterrupting="false">'
+        f"{DEFINITION}</startEvent>"
+        '<userTask id="handle"/><endEvent id="paid"/>'
+        '<sequenceFlow id="to_handle" sourceRef="payment_catch" targetRef="handle"/>'
+        '<sequenceFlow id="to_paid" sourceRef="handle" targetRef="paid"/>'
+        "</subProcess>"
+    )
+    instance = start(session, actor, deploy(session, actor, xml), 17)
+    assert (
+        api.execute_command(session, message(actor, "first", 17)).outcome == "delivered"
+    )
+
+    def complete(name):
+        item = next(
+            item
+            for item in api.get_pending_tasks(
+                session, tenant_id=actor[0], user_id=actor[1]
+            )
+            if item.task_name == name
+        )
+        api.execute_command(session, api.ClaimTaskCommand(actor[0], item.id, actor[1]))
+        api.execute_command(
+            session, api.CompleteTaskCommand(actor[0], item.id, actor[1])
+        )
+
+    # The main flow ends while the handler still runs: the process is completing.
+    complete("work")
+    assert instance.status == "user_input_required"
+    assert subscriptions(session, instance.id) == []
+    with pytest.raises(api.NotFoundError):
+        api.execute_command(session, message(actor, "while-completing", 17))
+    complete("handle")
+    assert instance.status == "complete"
