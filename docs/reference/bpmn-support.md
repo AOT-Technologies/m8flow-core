@@ -63,8 +63,15 @@ The following elements are supported:
 | Error boundary event, for errors raised by task code | A script runs `raise BpmnError("CODE")`, or `raise BpmnError("CODE", "message")`, like Camunda's `BpmnError`. A connector raises `ServiceTaskExecutionError(..., error_code="CODE")`; the connector proxy client sets `error_code` from the proxy's reply, such as `HttpError404`. The nearest waiting error boundary with that code, or with no code, catches the error, cancels the task, and continues on the boundary path, passing up from a sub-process or multi-instance activity if needed. Only a boundary attached to the failing activity, or to an activity it runs inside, can catch; a boundary on an activity in another parallel branch never does. The `spiffworkflow:variableName` extension on the `bpmn:error` receives `{"code", "message"}`. With no matching boundary, the task fails as before. Any other Python exception is never caught as a BPMN error. |
 | Call activity | Resolves `calledElement` through the host-supplied tenant-aware resolver. The child runs in the parent snapshot and parent execution resumes on child completion. See the [resolver contract](api.md#initializeprocessinstancefromdefinitioncommand). |
 | Multi-instance activity | Sequential or parallel, once per item of the collection in `loopDataInputRef` (bound to `inputDataItem`) or `loopCardinality` times. Each iteration sees `loopCounter` (zero-based), `nrOfInstances`, `nrOfActiveInstances` and `nrOfCompletedInstances`; those names and the input and output items stay in the iteration. `loopDataOutputRef` collects each `outputDataItem` in input order, and a later activation starts a new collection. `completionCondition` is evaluated after each iteration and, in a parallel loop, cancels the iterations still running. |
-| Non-interrupting timer event subprocess | A `subProcess` with `triggeredByEvent="true"` and a timer start event with `isInterrupting="false"`. The scheduler fires it inside the running instance, and the main path keeps going. Needs SpiffWorkflow 3.2.0 or later. Human tasks inside it don't become work items yet. |
+| Timer event subprocess | A `subProcess` with `triggeredByEvent="true"` and a timer start event (`timeDate` or `timeDuration`, counted from when its scope starts). The scheduler fires it inside the running instance. An interrupting one (`isInterrupting` is `true` by default) cancels the rest of its scope; one with `isInterrupting="false"` runs beside the main path, once per scope. Needs SpiffWorkflow 3.2.0 or later. |
+| Conditional event subprocess | A start event with a `conditionalEventDefinition`. The condition is a Python expression over the scope's current data, checked after every step; it starts the handler each time it changes from false to true while the scope runs. A variable that isn't set yet counts as false. Interrupting and non-interrupting. |
+| Multiple and Parallel Multiple event subprocess | A start event with several definitions: signals, at most one timer and at most one condition. A Multiple start fires on the first of them; with `parallelMultiple="true"` it fires once all of them have occurred, and what it has seen so far is kept with the instance. Interrupting and non-interrupting. A non-interrupting one is armed again after each start, but its timer fires once per scope. |
 | Error and escalation events | Error end events and escalation throw and end events, caught by boundary events or by event subprocesses with an error or escalation start event. The nearest matching catcher in the enclosing scopes handles the event; a catcher with no code catches any event of its type. An interrupting event subprocess cancels the rest of its scope; one with `isInterrupting="false"` runs beside the main path. An uncaught escalation is ignored, and an uncaught error end event ends its path. Errors raised by task code are caught only by error boundaries, as described for them above. |
+
+Every event subprocess runs with its scope's current data, including form values
+submitted after the scope started. Once the scope's own flow has finished, no new
+event subprocess starts: waiting ones are withdrawn and the scope completes after
+any that are already running (BPMN 2.0, section 13.4.4).
 
 Signals need a host-run delivery loop for recipients outside the throwing
 instance. See [Publish and deliver BPMN signals](../how-to/publish-signals.md).
@@ -125,11 +132,12 @@ The following elements and behaviors aren't covered:
 - Message routing beyond the supported collaboration event pairs
 - External message delivery to starts, boundary events, and event subprocesses
 - Signal starts for collaboration participants
-- Event subprocesses, other than the documented timer, signal, error and
-  escalation forms
+- Event subprocesses, other than the documented timer, conditional, signal,
+  Multiple, Parallel Multiple, error and escalation forms
 - Error event subprocesses catching errors raised by task code
 - Non-interrupting boundary events other than signals
-- Compound Multiple/Parallel Multiple events and event-based gateways
+- Multiple/Parallel Multiple events outside event subprocess starts, and
+  event-based gateways
 - Asynchronous service tasks that complete through a callback
 
 [Limitations](limitations.md#advanced-bpmn-coverage) describes each of them.
