@@ -128,6 +128,14 @@ the same registry with internally generated execution identities and record
 local delivery immediately. Other instances and Signal Starts require the
 runner; publication does not execute them inline.
 
+Exclusive event-based gateways support signal catches racing a timer or a
+modeled collaboration message catch. The first event consumed by the runtime
+selects one branch, even if another event is already due. Losing signal
+subscriptions are retired and the gateway timer job is removed. Late events
+cannot reopen that gateway activation. Publication time does not arbitrate
+queued deliveries against timers. External message correlation after an
+event-based gateway remains unsupported.
+
 The runner serializes overlapping calls for a tenant through the caller's
 transaction before selecting a bounded batch of due candidates. All
 subscriptions for one occurrence in one recipient instance form an atomic group,

@@ -113,6 +113,105 @@ def _jobs(session):
     )
 
 
+def _signal_gateway_source():
+    source = SOURCE.replace(
+        '<bpmn:message id="NewOrder"',
+        '<bpmn:signal id="notice" name="Notice"/><bpmn:message id="NewOrder"',
+        1,
+    ).replace(
+        'sourceRef="PrepareFulfilment" targetRef="FulfilmentCatch"',
+        'sourceRef="PrepareFulfilment" targetRef="wait_race"',
+    )
+    source = source.replace(
+        '<bpmn:intermediateCatchEvent id="FulfilmentCatch">',
+        '<bpmn:eventBasedGateway id="wait_race"/>'
+        '<bpmn:sequenceFlow id="race_message" sourceRef="wait_race" '
+        'targetRef="FulfilmentCatch"/>'
+        '<bpmn:sequenceFlow id="race_signal" sourceRef="wait_race" '
+        'targetRef="signal_catch"/>'
+        '<bpmn:intermediateCatchEvent id="signal_catch">'
+        '<bpmn:signalEventDefinition signalRef="notice"/>'
+        "</bpmn:intermediateCatchEvent>"
+        '<bpmn:sequenceFlow id="signal_outcome" sourceRef="signal_catch" '
+        'targetRef="signal_won"/><bpmn:userTask id="signal_won"/>'
+        '<bpmn:sequenceFlow id="signal_end_flow" sourceRef="signal_won" '
+        'targetRef="signal_end"/><bpmn:endEvent id="signal_end"/>'
+        '<bpmn:userTask id="message_won"/>'
+        '<bpmn:sequenceFlow id="message_end" sourceRef="message_won" '
+        'targetRef="FulfilmentComplete"/>'
+        '<bpmn:intermediateCatchEvent id="FulfilmentCatch">',
+    )
+    return source.replace(
+        'sourceRef="FulfilmentCatch" targetRef="FulfilmentComplete"',
+        'sourceRef="FulfilmentCatch" targetRef="message_won"',
+    )
+
+
+@pytest.mark.parametrize("winner", ["signal", "message"])
+def test_signal_gateway_races_modeled_message_across_sessions(session, winner):
+    from m8flow_core.models import SignalSubscriptionModel
+    from m8flow_core.services.workflow_runtime import _restore_workflow
+
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=_signal_gateway_source())
+    receiver = _start(session, definition, user_id, "Fulfilment")
+    sender = _start(session, definition, user_id, "Order")
+    _complete(session, receiver, user_id)
+    _complete(session, sender, user_id)
+    receiver_id = receiver.id
+    api.publish_signal(
+        session,
+        tenant_id="orders",
+        signal_name="Notice",
+        user_id=user_id,
+        occurrence_id="race",
+        published_at=NOW,
+    )
+    session.commit()
+    with Session(session.get_bind()) as fresh:
+        if winner == "message":
+            assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+        else:
+            assert [
+                r.status
+                for r in api.run_signal_deliveries(fresh, tenant_id="orders", now=NOW)
+            ] == ["delivered"]
+        fresh.commit()
+    with Session(session.get_bind()) as fresh:
+        instance = fresh.get(ProcessInstanceModel, receiver_id)
+        expected = f"{winner}_won"
+        pending = api.get_pending_tasks(fresh, tenant_id="orders", user_id=user_id)
+        assert {item.task_name for item in pending} == {expected}
+        assert (
+            fresh.scalar(
+                select(SignalSubscriptionModel).where(
+                    SignalSubscriptionModel.process_instance_id == receiver_id,
+                    SignalSubscriptionModel.active.is_(True),
+                )
+            )
+            is None
+        )
+        if winner == "message":
+            assert [
+                r.status
+                for r in api.run_signal_deliveries(fresh, tenant_id="orders", now=NOW)
+            ] == ["skipped"]
+        else:
+            assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 0
+            assert (
+                _jobs(fresh)[0].payload_json["delivery_status"]
+                == "waiting_for_recipient"
+            )
+        fresh.refresh(instance)
+        workflow = _restore_workflow(instance.workflow_state_json)
+        from SpiffWorkflow.util.task import TaskState
+
+        assert [
+            t.task_spec.name for t in workflow.get_tasks(state=TaskState.READY)
+        ] == [expected]
+        fresh.commit()
+
+
 def _instances(session):
     return list(
         session.scalars(select(ProcessInstanceModel).order_by(ProcessInstanceModel.id))

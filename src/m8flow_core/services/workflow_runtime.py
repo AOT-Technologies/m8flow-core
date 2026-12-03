@@ -90,6 +90,7 @@ from m8flow_core.services.compensation_runtime import (
     runtime_task,
     runtime_tasks,
 )
+from m8flow_core.services.event_gateway_runtime import timer_event_definition
 from m8flow_core.services.lane_assignment import (
     assign_work_item_potential_owners,
 )
@@ -111,7 +112,7 @@ from m8flow_core.services.scheduler_jobs import (
     upsert_scheduler_job,
 )
 from m8flow_core.services.signal_runtime import (
-    RuntimeSignalDefinition,
+    _runtime_signal_definitions,
 )
 from m8flow_core.services.tenant_users import (
     ensure_user_belongs_to_tenant,
@@ -616,8 +617,13 @@ def _activate_collaboration_start(
     task.run()
 
 
-def _catch_collaboration_message(task: Any) -> None:
-    task.task_spec.catch(task, BpmnEvent(task.task_spec.event_definition, payload={}))
+def _catch_collaboration_message(task: Any, event_definition: Any = None) -> None:
+    definition = (
+        task.task_spec.event_definition
+        if event_definition is None
+        else event_definition
+    )
+    task.task_spec.catch(task, BpmnEvent(definition, payload={}))
     task.task_spec._update(task)
 
 
@@ -1176,9 +1182,7 @@ def _refresh_waiting_process_instance_workflow(
     )
     if coordinator(workflow):
         for task in runtime_tasks(workflow, state=TaskState.WAITING):
-            if isinstance(
-                getattr(task.task_spec, "event_definition", None), TimerEventDefinition
-            ):
+            if timer_event_definition(task) is not None:
                 value = _waiting_timer_event_value(task)
                 if _timer_event_run_at_in_seconds(value) <= timestamp.timestamp():
                     task.internal_data["event_value"] = _forced_due_timer_event_value(
@@ -1284,9 +1288,7 @@ def _failure_state_may_use_independent_session(
         and not coordinator(workflow)
         and not has_managed_messages(workflow)
         and not any(
-            isinstance(
-                getattr(task_spec, "event_definition", None), RuntimeSignalDefinition
-            )
+            _runtime_signal_definitions(getattr(task_spec, "event_definition", None))
             for spec in [workflow.spec, *workflow.subprocess_specs.values()]
             for task_spec in spec.task_specs.values()
         )
@@ -2801,8 +2803,8 @@ def _collect_waiting_timer_payloads(
     timer_payloads: list[dict[str, Any]] = []
     states = TaskState.WAITING | TaskState.READY if include_ready else TaskState.WAITING
     for task in runtime_tasks(workflow, state=states):
-        event_definition = getattr(task.task_spec, "event_definition", None)
-        if not isinstance(event_definition, TimerEventDefinition):
+        event_definition = timer_event_definition(task)
+        if event_definition is None:
             continue
         # Only the top-level process's start events start new instances. An
         # event subprocess's timer start runs inside a live instance, so it is

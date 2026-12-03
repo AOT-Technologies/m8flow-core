@@ -25,6 +25,12 @@ path = "docs/images/**"
 SPDX-FileCopyrightText = "2026 AOT Technologies"
 SPDX-License-Identifier = "Apache-2.0"
 
+# Importable example template archives and their form assets.
+[[annotations]]
+path = "examples/template_packages/**"
+SPDX-FileCopyrightText = "2026 AOT Technologies"
+SPDX-License-Identifier = "Apache-2.0"
+
 # Migrations released in 1.0.0. Released migrations are never edited, so they
 # carry no inline header.
 [[annotations]]

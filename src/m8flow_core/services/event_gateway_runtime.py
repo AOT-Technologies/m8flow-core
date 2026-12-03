@@ -1,0 +1,73 @@
+#
+# SPDX-FileCopyrightText: 2026 AOT Technologies
+# SPDX-License-Identifier: Apache-2.0
+#
+
+"""Instance-local exclusive event gateway behavior and timer discovery."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
+from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
+from SpiffWorkflow.bpmn.specs.event_definitions.timer import TimerEventDefinition
+from SpiffWorkflow.util.task import TaskState
+
+
+class RuntimeEventBasedGateway(EventBasedGateway):
+    def catch(self, my_task: Any, event: Any) -> None:
+        if my_task.state == TaskState.WAITING and not my_task.internal_data.get(
+            "seen_events"
+        ):
+            # Routed collaboration messages deliberately reject broadcasts.
+            # Their trusted delivery path supplies the exact nested definition.
+            if any(
+                event.event_definition is definition
+                for definition in self.event_definition.event_definitions
+            ):
+                my_task.internal_data["seen_events"] = [event]
+            else:
+                super().catch(my_task, event)
+
+    def _update_hook(self, my_task: Any) -> Any:
+        # Once an event is consumed, checking a now-due timer must not add a
+        # second winner to Spiff's MultipleEventDefinition.
+        if my_task.internal_data.get("seen_events"):
+            return True
+        return super()._update_hook(my_task)
+
+    def _run_hook(self, my_task: Any) -> Any:
+        # Also handle previously serialized gateways with several seen events.
+        my_task.internal_data["seen_events"] = my_task.internal_data.get(
+            "seen_events", []
+        )[:1]
+        return super()._run_hook(my_task)
+
+
+def configure_event_gateway_serializer(registry: Any) -> None:
+    EventConverter(RuntimeEventBasedGateway, registry, typename="EventBasedGateway")
+
+
+def adapt_event_gateway_specs(root_spec: Any, subprocess_specs: Any) -> None:
+    for spec in [root_spec, *subprocess_specs.values()]:
+        for task_spec in spec.task_specs.values():
+            if type(task_spec) is EventBasedGateway:
+                task_spec.__class__ = RuntimeEventBasedGateway
+
+
+def timer_event_definition(task: Any) -> Any:
+    """Return the timer on a wait, including a gateway's moved timer event."""
+    definition = getattr(task.task_spec, "event_definition", None)
+    if isinstance(definition, TimerEventDefinition):
+        return definition
+    if isinstance(task.task_spec, EventBasedGateway) and definition is not None:
+        return next(
+            (
+                event
+                for event in definition.event_definitions
+                if isinstance(event, TimerEventDefinition)
+            ),
+            None,
+        )
+    return None

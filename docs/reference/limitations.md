@@ -171,6 +171,12 @@ The following BPMN features aren't tested in the library:
   errors thrown by the model, such as by an error end event, but not these.
 - **Other non-interrupting events**, beyond the tested timer and signal forms.
 
+Exclusive event-based gateways cover signal races with a timer or a modeled
+collaboration message. External message correlation behind these gateways,
+parallel/instantiating gateways, and compound Multiple/Parallel Multiple events
+remain outside the supported contract. Queued event publication timestamps do
+not override runtime consumption order.
+
 ## Operations and observability
 
 Missing:

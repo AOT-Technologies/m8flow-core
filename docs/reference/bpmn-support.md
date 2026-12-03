@@ -56,6 +56,7 @@ The following elements are supported:
 | Service task | Runs through a registered connector, synchronously. Uses the `spiffworkflow:serviceTaskOperator` extension. See [Call external services](../how-to/call-external-services.md). |
 | Exclusive gateway | Split and merge |
 | Parallel gateway | Split and join |
+| Exclusive event-based gateway | Signal/signal, signal/timer, and signal/modeled collaboration-message races; first event consumed wins and competing outcomes are cancelled. External message correlation behind the gateway remains unsupported. |
 | Lane and lane set | Drive task assignment, together with `lane_owners` and `initiator_lanes` |
 | Timer start event | `timeDate`, or a finite recurring `timeCycle` such as `R3/PT20S`. Each firing creates a new process instance. |
 | Timer intermediate catch event | The instance waits until the scheduler fires the timer |
@@ -129,7 +130,8 @@ The following elements and behaviors aren't covered:
   escalation forms
 - Error event subprocesses catching errors raised by task code
 - Non-interrupting boundary events other than signals
-- Compound Multiple/Parallel Multiple events and event-based gateways
+- Compound Multiple/Parallel Multiple events and parallel or instantiating
+  event-based gateways
 - Asynchronous service tasks that complete through a callback
 
 [Limitations](limitations.md#advanced-bpmn-coverage) describes each of them.
