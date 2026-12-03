@@ -111,6 +111,14 @@ def json_document(value: Any) -> Any:
         ) from exc
 
 
+def _revision(version: int) -> int:
+    if type(version) is not int or version < 0:
+        raise DataStoreExecutionError(
+            "Data Store revision must be a non-negative integer"
+        )
+    return version
+
+
 def validate_data_store_bpmn(source: str | bytes) -> None:
     """Validate declarations and references without accessing persistence."""
     try:
@@ -175,12 +183,9 @@ class PersistentDataStore(BpmnDataStoreSpecification):
             return
         try:
             snapshot = _provider().read(self._context(task))
-            if type(snapshot.version) is not int or snapshot.version < 0:
-                raise DataStoreExecutionError(
-                    "Data Store revision must be a non-negative integer"
-                )
+            version = _revision(snapshot.version)
             value = json_document(snapshot.value)
-            observed[self.bpmn_id] = snapshot.version
+            observed[self.bpmn_id] = version
             if load:
                 task.data[self.bpmn_id] = value
         except (DataStoreExecutionError, DataStoreConflictError):
@@ -233,7 +238,7 @@ class PersistentDataStore(BpmnDataStoreSpecification):
                     result = provider.write(
                         store._context(my_task), values[key], observed[key]
                     )
-                    versions[key] = result.version
+                    versions[key] = _revision(result.version)
         except (DataStoreExecutionError, DataStoreConflictError):
             raise
         except Exception as exc:

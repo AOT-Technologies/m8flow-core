@@ -249,6 +249,89 @@ def database_provider(engine):
         metadata.drop_all(engine)
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        *[
+            api.DataStoreSnapshot({"secret": "value"}, version)
+            for version in (True, False, -1, "secret", 1.0, None, float("nan"))
+        ],
+        None,
+    ],
+)
+def test_malformed_write_response_rolls_back_all_outputs(
+    session, engine, database_provider, monkeypatch, response
+):
+    provider = database_provider
+    original_write = provider.write
+
+    def malformed_write(context, value, expected_version):
+        result = original_write(context, value, expected_version)
+        return response if context.store_key == "other" else result
+
+    monkeypatch.setattr(provider, "write", malformed_write)
+    with api.data_store_provider_scope(provider):
+        workflow = build(session, manual=True, extra_output=True)
+        workflow.run_all(halt_on_manual=True)
+        task = workflow.get_tasks(state=TaskState.READY, manual=True)[0]
+        task.data.update(ds={"count": 1}, other={"count": 2})
+        session.execute(
+            provider.table.insert().values(
+                tenant_id="tenant",
+                store_key="unrelated",
+                value={"keep": True},
+                version=1,
+            )
+        )
+        with pytest.raises(api.DataStoreExecutionError) as error:
+            task.complete()
+    assert "secret" not in str(error.value)
+    assert task.state == TaskState.ERROR
+    assert provider.written == ["ds", "other"]
+    assert task.internal_data["m8f_data_store_versions"] == {"ds": 1, "other": 1}
+    assert not task.internal_data.get("m8f_data_store_outputs_written")
+    state = _serialize_runtime_workflow(workflow)
+    restored = _restore_workflow(
+        state,
+        data_store_session=session,
+        service_task_context=api.ServiceTaskContext("tenant", 12, 34),
+    )
+    restored_task = restored.get_tasks(state=TaskState.ERROR)[0]
+    assert restored_task.internal_data["m8f_data_store_versions"] == {
+        "ds": 1,
+        "other": 1,
+    }
+    assert not restored_task.internal_data.get("m8f_data_store_outputs_written")
+    session.commit()
+    with Session(engine) as verification_session:
+        for key in ("ds", "other"):
+            context = api.DataStoreContext("tenant", key, verification_session)
+            assert provider.read(context) == api.DataStoreSnapshot({}, 1)
+        context = api.DataStoreContext("tenant", "unrelated", verification_session)
+        assert provider.read(context) == api.DataStoreSnapshot({"keep": True}, 1)
+        context = api.DataStoreContext("another-tenant", "ds", verification_session)
+        assert provider.read(context) == api.DataStoreSnapshot({"untouched": True}, 7)
+
+
+@pytest.mark.parametrize("version", [0, 2])
+def test_write_response_accepts_non_negative_integer_revision(session, version):
+    class RevisionProvider(Provider):
+        def write(self, context, value, expected_version):
+            result = super().write(context, value, expected_version)
+            return api.DataStoreSnapshot(result.value, version)
+
+    with api.data_store_provider_scope(RevisionProvider()):
+        workflow = build(session, manual=True)
+        workflow.run_all(halt_on_manual=True)
+        task = workflow.get_tasks(state=TaskState.READY, manual=True)[0]
+        task.data["ds"] = {"count": 1}
+        task.complete()
+        workflow.run_all(halt_on_manual=True)
+    assert workflow.completed
+    assert task.internal_data["m8f_data_store_versions"] == {"ds": version}
+    assert task.internal_data["m8f_data_store_outputs_written"]
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 def test_multiple_store_outputs_share_database_savepoint(
     session, engine, database_provider, conflict
