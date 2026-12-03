@@ -183,6 +183,17 @@ def read_collaboration(source: bytes) -> dict[str, Any] | None:
         throw_def = _message_event_definition(throw)
         catch_def = _message_event_definition(catch)
         if (
+            target_process in executable_ids
+            and catch.tag in _CATCHES
+            and catch_def is not None
+            and _catch_kind(catch) is None
+        ):
+            # Routing reaches only top-level catches; a nested one would never fire.
+            raise ValidationError(
+                f"Message Flow {flow_id!r} must target a message catch at the top "
+                "level of its participant process or top-level event subprocess"
+            )
+        if (
             source_process in executable_ids
             and target_process in executable_ids
             and throw.getparent().tag == _BPMN + "process"

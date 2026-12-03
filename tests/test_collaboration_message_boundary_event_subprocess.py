@@ -163,3 +163,24 @@ def test_no_new_event_subprocess_while_the_receiver_is_completing(session):
     assert _jobs(session)[0].payload_json["delivery_status"] == "waiting_for_recipient"
     _complete(session, receiver, user_id)
     assert receiver.status == "complete"
+
+
+NESTED = {
+    "boundary-in-subprocess": (
+        '<bpmn:subProcess id="Stage"><bpmn:userTask id="Review"/>'
+        f'<bpmn:boundaryEvent id="Catch" attachedToRef="Review">{DEFINITION}'
+        "</bpmn:boundaryEvent>" + HANDLER + "</bpmn:subProcess>"
+    ),
+    "event-subprocess-in-subprocess": (
+        '<bpmn:subProcess id="Stage">'
+        '<bpmn:subProcess id="Handler" triggeredByEvent="true">'
+        f'<bpmn:startEvent id="Catch">{DEFINITION}</bpmn:startEvent>{HANDLER}'
+        "</bpmn:subProcess></bpmn:subProcess>"
+    ),
+}
+
+
+@pytest.mark.parametrize("variant", NESTED)
+def test_rejects_message_flow_to_nested_catch(session, variant):
+    with pytest.raises(api.ValidationError, match="top level of its participant"):
+        _deploy(session, _tenant(session), source=collaboration(NESTED[variant]))
