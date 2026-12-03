@@ -12,6 +12,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from SpiffWorkflow.bpmn.parser.util import full_tag
+from SpiffWorkflow.bpmn.parser.ValidationException import (
+    ValidationException as SpiffValidationException,
+)
 from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
 from SpiffWorkflow.bpmn.script_engine.python_environment import TaskDataEnvironment
 from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
@@ -32,6 +35,11 @@ from m8flow_core.services.call_activities import (
     CallActivityContext,
     CallActivityDefinition,
     CallActivityResolver,
+)
+from m8flow_core.services.call_activity_mappings import (
+    MappedCallActivity,
+    MappedCallActivityConverter,
+    MappedCallActivityParser,
 )
 from m8flow_core.services.collaboration_events import (
     CollaborationCatchDefinition,
@@ -85,6 +93,7 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
             CompensationEnd: CompensationEventConverter,
             TransactionCancelEnd: EventConverter,
             RuntimeMessageDefinition: RuntimeMessageConverter,
+            MappedCallActivity: MappedCallActivityConverter,
         }
     ),
     version=_WORKFLOW_STATE_SERIALIZER_VERSION,
@@ -117,6 +126,10 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         full_tag("startEvent"): (
             EventSubprocessStartEventParser,
             CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[full_tag("startEvent")][1],
+        ),
+        full_tag("callActivity"): (
+            MappedCallActivityParser,
+            MappedCallActivity,
         ),
     }
 
@@ -294,7 +307,15 @@ def _build_workflow(
             _coerce_xml_bytes(dmn_xml),
             filename="runtime-workflow.dmn",
         )
-    spec = parser.get_spec(selected_process_id)
+    try:
+        spec = parser.get_spec(selected_process_id)
+    except SpiffValidationException as exc:
+        cause: BaseException | None = exc.__context__
+        while cause is not None:
+            if isinstance(cause, CallActivityResolutionError):
+                raise cause from exc
+            cause = cause.__cause__ or cause.__context__
+        raise
     subprocess_specs = parser.get_subprocess_specs(selected_process_id)
     if collaboration:
         _bind_collaboration_events(spec, selected_process_id, collaboration)

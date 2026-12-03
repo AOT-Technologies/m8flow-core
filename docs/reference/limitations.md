@@ -151,6 +151,10 @@ Missing:
 
 Call activities are supported through the host-supplied resolver described in
 the [API reference](api.md#initializeprocessinstancefromdefinitioncommand).
+Standard single-source call-activity data associations are supported. A
+direction without associations retains transitional implicit variable transfer;
+strict no-mapping behavior is deferred. Association assignments and
+transformations, plus Camunda call-activity extensions, are not supported.
 Sequential and parallel multi-instance activities, including user tasks, are
 covered too; see [BPMN support](bpmn-support.md#supported-elements).
 The following BPMN features aren't tested in the library:

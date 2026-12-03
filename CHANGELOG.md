@@ -44,6 +44,10 @@ and what each version part means.
 
 ### Added
 
+- Standard BPMN call-activity input and output data associations with isolated
+  directional mappings, persisted across child waits. Directions without
+  associations retain the transitional implicit variable behavior; migration
+  to strict no-mapping semantics is deferred.
 - External correlation for Intermediate Message Catch Events through
   `CorrelateMessageCommand`. BPMN bindings and retrieval paths form composite
   keys. Delivery receipts are durable and idempotent within each tenant.
