@@ -120,3 +120,139 @@ def test_import_rejects_malformed_dmn(session: Session) -> None:
                 source_dmn_xml="<bad dmn",
             ),
         )
+
+
+_CONDITION = (
+    "<bpmn:conditionalEventDefinition>"
+    '<bpmn:condition xsi:type="bpmn:tFormalExpression">'
+    "stock_level &lt; reorder_level</bpmn:condition>"
+    "</bpmn:conditionalEventDefinition>"
+)
+_TIMER_CYCLE = (
+    '<bpmn:timerEventDefinition><bpmn:timeCycle xsi:type="bpmn:tFormalExpression">'
+    '"R/PT24H"</bpmn:timeCycle></bpmn:timerEventDefinition>'
+)
+
+
+def _process(starts: str, process_id: str = "Process_reorder") -> str:
+    """A process whose start events all lead to one user task, then an end."""
+    task, end = f"{process_id}_task", f"{process_id}_end"
+    start_ids = [
+        start_id
+        for start_id in ("StartEvent_manual", "StartEvent_condition")
+        if f'id="{start_id}"' in starts
+    ]
+    flows = "".join(
+        f'<bpmn:sequenceFlow id="{process_id}_{start_id}" '
+        f'sourceRef="{start_id}" targetRef="{task}" />'
+        for start_id in start_ids
+    )
+    return (
+        f'<bpmn:process id="{process_id}" isExecutable="true">{starts}'
+        f'<bpmn:userTask id="{task}" />'
+        f'<bpmn:sequenceFlow id="{process_id}_done" '
+        f'sourceRef="{task}" targetRef="{end}" />'
+        f'<bpmn:endEvent id="{end}" />{flows}</bpmn:process>'
+    )
+
+
+def _definitions(body: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'id="Definitions_reorder" targetNamespace="http://example.com/bpmn">'
+        f"{body}</bpmn:definitions>"
+    )
+
+
+_CONDITIONAL_START = (
+    f'<bpmn:startEvent id="StartEvent_condition">{_CONDITION}</bpmn:startEvent>'
+)
+
+
+@pytest.mark.parametrize(
+    "bpmn_xml",
+    [
+        pytest.param(_definitions(_process(_CONDITIONAL_START)), id="single"),
+        pytest.param(
+            _definitions(
+                _process(
+                    '<bpmn:startEvent id="StartEvent_manual" />' + _CONDITIONAL_START
+                )
+            ),
+            id="alongside-none-start",
+        ),
+        pytest.param(
+            _definitions(
+                _process(
+                    '<bpmn:startEvent id="StartEvent_condition">'
+                    f"{_TIMER_CYCLE}{_CONDITION}</bpmn:startEvent>"
+                )
+            ),
+            id="multiple-start",
+        ),
+        pytest.param(
+            _definitions(
+                '<bpmn:collaboration id="Collaboration_supply">'
+                '<bpmn:participant id="Participant_retailer" '
+                'processRef="Process_retailer" />'
+                '<bpmn:participant id="Participant_supplier" '
+                'processRef="Process_supplier" />'
+                "</bpmn:collaboration>"
+                + _process(
+                    '<bpmn:startEvent id="StartEvent_manual" />', "Process_retailer"
+                )
+                + _process(_CONDITIONAL_START, "Process_supplier")
+            ),
+            id="collaboration-participant",
+        ),
+    ],
+)
+def test_import_rejects_conditional_start_on_a_process(
+    session: Session, bpmn_xml: str
+) -> None:
+    _tenant, user = _make_tenant(session)
+
+    with pytest.raises(
+        api.ValidationError,
+        match="StartEvent_condition.*Conditional start events on a process",
+    ):
+        api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=TENANT_ID,
+                bpmn_identifier="conditional-start",
+                user_id=user.id,
+                source_bpmn_xml=bpmn_xml,
+            ),
+        )
+
+
+def test_import_keeps_conditional_event_subprocess_start(session: Session) -> None:
+    _tenant, user = _make_tenant(session)
+    handler = (
+        '<bpmn:subProcess id="SubProcess_alert" triggeredByEvent="true">'
+        '<bpmn:startEvent id="StartEvent_condition" isInterrupting="false">'
+        f"{_CONDITION}</bpmn:startEvent>"
+        '<bpmn:sequenceFlow id="Flow_alert" sourceRef="StartEvent_condition" '
+        'targetRef="EndEvent_alert" />'
+        '<bpmn:endEvent id="EndEvent_alert" /></bpmn:subProcess>'
+    )
+    bpmn_xml = _definitions(
+        _process('<bpmn:startEvent id="StartEvent_manual" />').replace(
+            "</bpmn:process>", handler + "</bpmn:process>"
+        )
+    )
+
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=TENANT_ID,
+            bpmn_identifier="conditional-event-subprocess",
+            user_id=user.id,
+            source_bpmn_xml=bpmn_xml,
+        ),
+    )
+
+    assert definition.id is not None

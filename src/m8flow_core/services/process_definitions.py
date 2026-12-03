@@ -28,6 +28,7 @@ from m8flow_core.services.authorization import (
     require_command_authorization,
 )
 from m8flow_core.services.collaborations import (
+    _BPMN,
     collaboration_parser_source,
     lock_collaboration_definition,
     read_collaboration,
@@ -91,6 +92,7 @@ def import_bpmn_process_definition(
         dmn_xml_text=source_dmn_xml_text,
         participant_ids=participant_ids,
     )
+    _reject_conditional_process_starts(source_bytes)
     if collaboration is None and len(process_ids) != 1:
         raise ValidationError(
             "A BPMN file must contain one executable process or a collaboration"
@@ -302,6 +304,27 @@ def _ensure_bpmn_version_snapshot(
             )
         )
         session.flush()
+
+
+def _reject_conditional_process_starts(bpmn_xml: bytes) -> None:
+    """Reject a conditional start event placed directly in a process.
+
+    BPMN 2.0 starts such a process when a condition on its environment becomes
+    true. Nothing watches that condition, so no instance would ever start, and a
+    manual start fails because the condition is evaluated against an empty
+    instance. Conditional starts of event subprocesses are not affected.
+    """
+    root = ElementTree.fromstring(bpmn_xml)
+    for process in root.iter(f"{_BPMN}process"):
+        for start in process.findall(f"{_BPMN}startEvent"):
+            if start.find(f"{_BPMN}conditionalEventDefinition") is not None:
+                raise ValidationError(
+                    f"Start event '{start.get('id')}' of process '{process.get('id')}' "
+                    "has a conditional trigger. Conditional start events on a process "
+                    "are not supported: nothing watches the condition, so no instance "
+                    "would start. Use a none, message, signal or timer start and check "
+                    "the condition with a gateway."
+                )
 
 
 def _validate_bpmn_source(
