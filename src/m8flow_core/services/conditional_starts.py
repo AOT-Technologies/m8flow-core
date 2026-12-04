@@ -24,11 +24,11 @@ from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from defusedxml import ElementTree
 from SpiffWorkflow.bpmn.specs.event_definitions.timer import TimerEventDefinition
-from sqlalchemy import delete, select
+from sqlalchemy import CursorResult, delete, select
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import BpmnCoreError, ValidationError
@@ -894,7 +894,7 @@ def _path(value: object, path: str) -> Any:
         try:
             value = json.loads(value)
         except ValueError:
-            pass
+            pass  # Not JSON: a plain text reading is used as it is.
     for part in [part for part in path.split(".") if part]:
         if isinstance(value, list) and part.isdigit():
             value = value[int(part)]
@@ -1014,11 +1014,14 @@ def prune_process_model_fact_log(
     session: Session, *, tenant_id: str, older_than: datetime
 ) -> int:
     """Delete fact log rows recorded before ``older_than``."""
-    result = session.execute(
-        delete(ProcessModelFactLogModel).where(
-            ProcessModelFactLogModel.m8f_tenant_id == tenant_id,
-            ProcessModelFactLogModel.recorded_at < _timestamp(older_than),
-        )
+    result = cast(
+        CursorResult[Any],
+        session.execute(
+            delete(ProcessModelFactLogModel).where(
+                ProcessModelFactLogModel.m8f_tenant_id == tenant_id,
+                ProcessModelFactLogModel.recorded_at < _timestamp(older_than),
+            )
+        ),
     )
     return int(result.rowcount or 0)
 
