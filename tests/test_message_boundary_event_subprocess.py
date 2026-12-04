@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from m8flow_core import api
 from m8flow_core.models import MessageSubscriptionModel, ProcessInstanceModel
+from m8flow_core.services.workflow_engine import _restore_workflow
 from test_message_correlation import BPMN, message, start
 from test_signal_publication import deploy, seed_actor
 
@@ -254,3 +255,61 @@ def test_no_new_event_subprocess_while_the_scope_is_completing(session, actor):
         api.execute_command(session, message(actor, "while-completing", 17))
     complete("handle")
     assert instance.status == "complete"
+
+
+def _complete(session, actor, name, **payload):
+    item = next(
+        item
+        for item in api.get_pending_tasks(session, tenant_id=actor[0], user_id=actor[1])
+        if item.task_name == name
+    )
+    api.execute_command(session, api.ClaimTaskCommand(actor[0], item.id, actor[1]))
+    api.execute_command(
+        session,
+        api.CompleteTaskCommand(
+            actor[0], item.id, actor[1], task_payload=payload or None
+        ),
+    )
+
+
+def test_event_subprocess_with_mixed_start_modes_is_rejected(session, actor):
+    """Spiff allows one start per event subprocess: no sibling can interrupt."""
+    xml = model(
+        MAIN + '<subProcess id="payment_handler" triggeredByEvent="true">'
+        '<startEvent id="payment_catch" isInterrupting="false">'
+        f"{DEFINITION}</startEvent>"
+        '<startEvent id="other_catch"/>'
+        '<endEvent id="paid"/>'
+        '<sequenceFlow id="to_paid" sourceRef="payment_catch" targetRef="paid"/>'
+        '<sequenceFlow id="other_to_paid" sourceRef="other_catch" targetRef="paid"/>'
+        "</subProcess>"
+    )
+    with pytest.raises(Exception, match="Exactly one start event"):
+        start(session, actor, deploy(session, actor, xml), 17)
+
+
+def test_event_subprocess_handler_leaves_other_branches_data_alone(session, actor):
+    """Seeding the handler must not overwrite branch-local values elsewhere."""
+    xml = model(
+        '<startEvent id="start"/>'
+        '<scriptTask id="set_local"><script>region = "local"</script></scriptTask>'
+        '<userTask id="work"/><endEvent id="end"/>'
+        '<sequenceFlow id="f1" sourceRef="start" targetRef="set_local"/>'
+        '<sequenceFlow id="f2" sourceRef="set_local" targetRef="work"/>'
+        '<sequenceFlow id="f3" sourceRef="work" targetRef="end"/>'
+        '<subProcess id="payment_handler" triggeredByEvent="true">'
+        '<startEvent id="payment_catch" isInterrupting="false">'
+        f"{DEFINITION}</startEvent>"
+        '<userTask id="handle"/><endEvent id="paid"/>'
+        '<sequenceFlow id="to_handle" sourceRef="payment_catch" targetRef="handle"/>'
+        '<sequenceFlow id="to_paid" sourceRef="handle" targetRef="paid"/>'
+        "</subProcess>"
+    )
+    instance = start(session, actor, deploy(session, actor, xml), 17)
+    receipt = api.execute_command(session, message(actor, "pay", 17))
+    assert receipt.outcome == "delivered"
+    workflow = _restore_workflow(instance.workflow_state_json)
+    (work,) = workflow.get_tasks(spec_name="work")
+    (handle,) = workflow.get_tasks(spec_name="handle")
+    assert work.data["region"] == "local"
+    assert handle.data["region"] == "west"

@@ -61,7 +61,11 @@ def event_subprocess_subscription_id(scope: Any, start_spec: Any) -> str:
 
 
 def scope_interrupted(workflow: BpmnWorkflow, scope: Any) -> bool:
-    """True once an interrupting event subprocess has started in ``scope``."""
+    """True once an interrupting event subprocess has started in ``scope``.
+
+    Checking every start of the handler is exact: Spiff's parser requires
+    exactly one start event per event subprocess, so it is the triggered one.
+    """
     for task in scope.task_tree.children:
         spec = workflow.subprocess_specs.get(task.task_spec.name)
         if (
@@ -121,7 +125,8 @@ def seed_handler_data(start_task: Any, data: Mapping[str, Any]) -> None:
 
     Spiff copies the data the scope had when the instance started, and its
     tasks re-inherit from their parents, so every task of the new handler
-    workflow gets the current values.
+    workflow gets the current values. ``start_task.workflow`` is the handler's
+    own sub-workflow, so tasks in other branches keep their data.
     """
     for task in start_task.workflow.get_tasks():
         task.data.update(data)
