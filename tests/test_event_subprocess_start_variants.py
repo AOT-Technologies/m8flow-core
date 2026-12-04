@@ -16,6 +16,7 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -351,6 +352,19 @@ def test_conditional_start_with_an_unset_variable_waits(run) -> None:
     r = run(model(conditional("cancel == 'yes'"), interrupting=True))
 
     assert r.instance().status == "user_input_required"
+    assert r.handled() == 0
+
+
+def test_conditional_start_with_a_failing_condition_is_reported(run) -> None:
+    r = run(model(conditional("float(total) / 0 > 1"), interrupting=True))
+
+    # Unset ``total`` is "not yet"; a runtime failure is raised, as a failing
+    # script would be, instead of reading as false and waiting forever.
+    assert r.instance().status == "user_input_required"
+    with pytest.raises(WorkflowTaskException, match="division by zero") as caught:
+        r.complete("Step1", total="5")
+
+    assert caught.value.task.task_spec.name == "HandlerStart"
     assert r.handled() == 0
 
 
