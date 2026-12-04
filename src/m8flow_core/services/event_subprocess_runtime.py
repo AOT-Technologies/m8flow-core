@@ -31,6 +31,7 @@ from copy import deepcopy
 from types import MethodType
 from typing import Any
 
+from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.specs.event_definitions.base import EventDefinition
 from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
     ConditionalEventDefinition,
@@ -293,16 +294,26 @@ def _condition(definition: Any) -> ConditionalEventDefinition | None:
 
 
 def _evaluate(
-    scope: Any, condition: ConditionalEventDefinition
+    start: Any, scope: Any, condition: ConditionalEventDefinition
 ) -> dict[str, Any] | None:
-    """The scope's current data when ``condition`` holds in it, else None."""
+    """The scope's current data when ``condition`` holds in it, else None.
+
+    An unset variable means "not yet". Any other failure is raised on ``start``
+    so the instance errors instead of waiting forever.
+    """
     current = _current_data(scope)
     try:
         holds = scope.script_engine.environment.evaluate(
             condition.expression, deepcopy(current)
         )
-    except Exception:  # noqa: BLE001 - an unset variable is just "not yet"
+    except NameError:
         return None
+    except Exception as exc:
+        raise WorkflowTaskException(
+            f"Error evaluating condition {condition.expression!r}: {exc}",
+            task=start,
+            exception=exc,
+        ) from exc
     return current if holds else None
 
 
@@ -343,7 +354,7 @@ def advance_event_subprocesses(workflow: Any) -> bool:
             or host.state != TaskState.STARTED
         ):
             continue
-        data = _evaluate(host.workflow, condition)
+        data = _evaluate(start, host.workflow, condition)
         was_true = start.internal_data.get(_CONDITION_STATE, False)
         start.internal_data[_CONDITION_STATE] = data is not None
         if data is None or was_true:
