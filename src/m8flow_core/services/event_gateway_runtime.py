@@ -14,6 +14,49 @@ from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
 from SpiffWorkflow.bpmn.specs.event_definitions.timer import TimerEventDefinition
 from SpiffWorkflow.util.task import TaskState
 
+from m8flow_core.errors import ValidationError
+from m8flow_core.services.collaborations import _local_ref, _parse_xml
+
+_BPMN = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
+
+
+def validate_event_gateway_source(source: bytes) -> None:
+    """Reject gateway models whose timers cannot be scheduled independently."""
+    root = _parse_xml(source)
+    namespace = root.get("targetNamespace")
+    for gateway in root.iter(_BPMN + "eventBasedGateway"):
+        scope = gateway.getparent()
+        targets = {
+            _local_ref(flow, "targetRef", namespace)
+            for flow in scope.findall(_BPMN + "sequenceFlow")
+            if _local_ref(flow, "sourceRef", namespace) == gateway.get("id")
+        }
+        timers = [
+            event
+            for event in scope.findall(_BPMN + "intermediateCatchEvent")
+            if event.get("id") in targets
+            and event.find(_BPMN + "timerEventDefinition") is not None
+        ]
+        if len(timers) > 1:
+            raise _multiple_timers_error(gateway.get("id"))
+
+
+def _multiple_timers_error(gateway_name: Any) -> ValidationError:
+    return ValidationError(
+        f"Event-based gateway {gateway_name!r} supports at most one timer catch branch"
+    )
+
+
+def _gateway_timers(task_spec: Any) -> list[Any]:
+    timers = [
+        event
+        for event in task_spec.event_definition.event_definitions
+        if isinstance(event, TimerEventDefinition)
+    ]
+    if len(timers) > 1:
+        raise _multiple_timers_error(task_spec.name)
+    return timers
+
 
 class RuntimeEventBasedGateway(EventBasedGateway):
     def catch(self, my_task: Any, event: Any) -> None:
@@ -52,6 +95,8 @@ def configure_event_gateway_serializer(registry: Any) -> None:
 def adapt_event_gateway_specs(root_spec: Any, subprocess_specs: Any) -> None:
     for spec in [root_spec, *subprocess_specs.values()]:
         for task_spec in spec.task_specs.values():
+            if isinstance(task_spec, EventBasedGateway):
+                _gateway_timers(task_spec)
             if type(task_spec) is EventBasedGateway:
                 task_spec.__class__ = RuntimeEventBasedGateway
 
@@ -62,12 +107,5 @@ def timer_event_definition(task: Any) -> Any:
     if isinstance(definition, TimerEventDefinition):
         return definition
     if isinstance(task.task_spec, EventBasedGateway) and definition is not None:
-        return next(
-            (
-                event
-                for event in definition.event_definitions
-                if isinstance(event, TimerEventDefinition)
-            ),
-            None,
-        )
+        return next(iter(_gateway_timers(task.task_spec)), None)
     return None

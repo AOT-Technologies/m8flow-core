@@ -128,6 +128,10 @@ the same registry with internally generated execution identities and record
 local delivery immediately. Other instances and Signal Starts require the
 runner; publication does not execute them inline.
 
+Each event-based gateway supports at most one timer catch branch. Imports and
+initialization reject multiple timer branches with `ValidationError`, naming the
+gateway. Separate gateways may each have their own timer.
+
 Exclusive event-based gateways support signal catches racing a timer or a
 modeled collaboration message catch. The first event consumed by the runtime
 selects one branch, even if another event is already due. Losing signal

@@ -18,6 +18,11 @@ and what each version part means.
 
 ### Fixed
 
+- Reject event-based gateways with multiple timer catch branches during BPMN
+  import and initialization instead of scheduling only the first timer. Restoring
+  an unsupported gateway also fails explicitly. Each separate gateway may still
+  have its own timer.
+
 - Exclusive event-based gateways now schedule nested timers and receive modeled
   collaboration messages. Signal/timer and signal/message races consume only
   the first event, cancel competing outcomes and retire losing signal listeners

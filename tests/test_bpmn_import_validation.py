@@ -16,9 +16,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
+from m8flow_core.models.bpmn_process import BpmnProcessModel
+from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
+from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
@@ -120,3 +124,185 @@ def test_import_rejects_malformed_dmn(session: Session) -> None:
                 source_dmn_xml="<bad dmn",
             ),
         )
+
+
+def _gateway_model(*, scope: str = "process", qualified: bool = False) -> str:
+    xml = (Path(__file__).parent / "fixtures/signal_timer_gateway.bpmn").read_text(
+        encoding="utf-8"
+    )
+    second_timer = """
+    <sequenceFlow id="wait_second" sourceRef="wait" targetRef="second_catch"/>
+    <intermediateCatchEvent id="second_catch"><timerEventDefinition>
+      <timeDate>'2098-01-01T00:00:00+00:00'</timeDate>
+    </timerEventDefinition></intermediateCatchEvent>
+    <sequenceFlow id="second_end" sourceRef="second_catch" targetRef="end_second"/>
+    <endEvent id="end_second"/>
+    """
+    xml = xml.replace("</process>", second_timer + "</process>")
+    if qualified:
+        xml = xml.replace(
+            'targetNamespace="urn:m8flow:signal-timer-gateway"',
+            'targetNamespace="urn:m8flow:signal-timer-gateway" '
+            'xmlns:local="urn:m8flow:signal-timer-gateway"',
+        ).replace('sourceRef="wait"', 'sourceRef="local:wait"')
+        xml = xml.replace('targetRef="timer_catch"', 'targetRef="local:timer_catch"')
+        xml = xml.replace('targetRef="second_catch"', 'targetRef="local:second_catch"')
+    if scope == "subprocess":
+        xml = xml.replace(
+            '<process id="signal_timer_gateway" isExecutable="true">',
+            '<process id="signal_timer_gateway" isExecutable="true">'
+            '<startEvent id="outer_start"/>'
+            '<sequenceFlow id="enter_sub" sourceRef="outer_start" targetRef="sub"/>'
+            '<subProcess id="sub">',
+        ).replace(
+            "</process>",
+            '</subProcess><sequenceFlow id="leave_sub" sourceRef="sub" '
+            'targetRef="outer_end"/><endEvent id="outer_end"/></process>',
+        )
+    elif scope == "collaboration":
+        xml = xml.replace(
+            "</definitions>",
+            '<process id="other" isExecutable="true"><startEvent id="other_start"/>'
+            '<sequenceFlow id="other_flow" sourceRef="other_start" '
+            'targetRef="other_end"/><endEvent id="other_end"/></process>'
+            '<collaboration id="group"><participant id="one" '
+            'processRef="signal_timer_gateway"/><participant id="two" '
+            'processRef="other"/></collaboration></definitions>',
+        )
+    return xml
+
+
+@pytest.mark.parametrize("scope", ["process", "subprocess", "collaboration"])
+@pytest.mark.parametrize("qualified", [False, True])
+@pytest.mark.parametrize("with_signal", [False, True])
+def test_import_rejects_multiple_gateway_timers_without_storing_state(
+    session: Session, scope: str, qualified: bool, with_signal: bool
+) -> None:
+    _tenant, user = _make_tenant(session)
+    xml = _gateway_model(scope=scope, qualified=qualified)
+    if not with_signal:
+        xml = xml.replace(
+            '<signalEventDefinition signalRef="notice" />',
+            "<timerEventDefinition><timeDuration>'PT5M'</timeDuration>"
+            "</timerEventDefinition>",
+        )
+    with pytest.raises(api.ValidationError, match="gateway 'wait'.*at most one timer"):
+        api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                TENANT_ID, "timer-race", user.id, xml
+            ),
+        )
+    assert session.scalar(select(BpmnProcessDefinitionModel)) is None
+    assert session.scalar(select(SchedulerJobModel)) is None
+
+
+def test_direct_initialization_rejects_multiple_gateway_timers(
+    session: Session,
+) -> None:
+    _tenant, user = _make_tenant(session)
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            TENANT_ID, "initial", user.id, VALID_BPMN_PATH.read_text(encoding="utf-8")
+        ),
+    )
+    process = BpmnProcessModel(
+        m8f_tenant_id=TENANT_ID,
+        bpmn_process_definition_id=definition.id,
+        properties_json={},
+        json_data_hash="uninitialized",
+    )
+    session.add(process)
+    session.flush()
+    instance = api.execute_command(
+        session,
+        api.CreateProcessInstanceCommand(
+            TENANT_ID,
+            "initial",
+            "Initial",
+            user.id,
+            definition.id,
+            process.id,
+        ),
+    )
+    with pytest.raises(api.ValidationError, match="at most one timer"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceWorkflowCommand(
+                TENANT_ID, instance.id, _gateway_model()
+            ),
+        )
+    assert instance.workflow_state_json is None
+    assert session.scalar(select(SchedulerJobModel)) is None
+
+
+def test_resolved_call_activity_rejects_multiple_gateway_timers() -> None:
+    from m8flow_core.services.workflow_engine import _build_workflow
+
+    parent = (Path(__file__).parent / "fixtures/simple-call-activity.bpmn").read_text(
+        encoding="utf-8"
+    )
+    child = _gateway_model().replace('id="signal_timer_gateway"', 'id="child_process"')
+    with pytest.raises(api.CallActivityResolutionError, match="at most one timer"):
+        _build_workflow(
+            bpmn_xml=parent,
+            dmn_xml=None,
+            bpmn_process_id=None,
+            call_activity_context=api.CallActivityContext(
+                "tenant", "child_process", None, None
+            ),
+            call_activity_resolver=lambda _: api.CallActivityDefinition(
+                "child_process", child
+            ),
+        )
+
+
+@pytest.mark.parametrize("timer_count", [0, 1])
+@pytest.mark.parametrize("second_gateway", [False, True])
+def test_import_accepts_independent_timers_and_one_timer_per_gateway(
+    session: Session, timer_count: int, second_gateway: bool
+) -> None:
+    _tenant, user = _make_tenant(session)
+    # The second timer is a standalone catch after the first gateway's outcome.
+    xml = (
+        _gateway_model()
+        .replace(
+            'sourceRef="wait" targetRef="second_catch"',
+            'sourceRef="timer_won" targetRef="second_catch"',
+        )
+        .replace(
+            '<sequenceFlow id="timer_end" sourceRef="timer_won" '
+            'targetRef="end_timer" />',
+            "",
+        )
+        .replace('<endEvent id="end_timer" />', "")
+    )
+    if second_gateway:
+        xml = xml.replace(
+            'sourceRef="timer_won" targetRef="second_catch"',
+            'sourceRef="second_wait" targetRef="second_catch"',
+        ).replace(
+            "</process>",
+            '<sequenceFlow id="next_gateway" sourceRef="timer_won" '
+            'targetRef="second_wait"/><eventBasedGateway id="second_wait"/>'
+            '<sequenceFlow id="second_signal" sourceRef="second_wait" '
+            'targetRef="other_signal"/><intermediateCatchEvent id="other_signal">'
+            '<signalEventDefinition signalRef="notice"/></intermediateCatchEvent>'
+            '<sequenceFlow id="other_signal_end" sourceRef="other_signal" '
+            'targetRef="other_end"/><endEvent id="other_end"/></process>',
+        )
+    if timer_count == 0:
+        xml = xml.replace(
+            "<timeDate>'2099-01-01T00:00:00+00:00'</timeDate>",
+            "<timeDuration>'PT5M'</timeDuration>",
+        ).replace(
+            "<timerEventDefinition>\n        <timeDuration>'PT5M'</timeDuration>"
+            "\n      </timerEventDefinition>",
+            '<signalEventDefinition signalRef="notice"/>',
+        )
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(TENANT_ID, "valid", user.id, xml),
+    )
+    assert definition.id is not None

@@ -171,6 +171,10 @@ The following BPMN features aren't tested in the library:
   errors thrown by the model, such as by an error end event, but not these.
 - **Other non-interrupting events**, beyond the tested timer and signal forms.
 
+Each event-based gateway supports at most one timer catch branch; models with
+multiple timer branches on the same gateway are rejected. This limit does not
+apply across separate gateways or to independent timer catches.
+
 Exclusive event-based gateways cover signal races with a timer or a modeled
 collaboration message. External message correlation behind these gateways,
 parallel/instantiating gateways, and compound Multiple/Parallel Multiple events

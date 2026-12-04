@@ -537,3 +537,32 @@ def test_event_gateway_preserves_wire_types_and_selected_event_on_restore() -> N
     assert [
         task.task_spec.name for task in restored.get_tasks(state=TaskState.READY)
     ] == ["signal_won"]
+
+
+def test_legacy_gateway_with_multiple_timers_fails_explicitly_on_restore() -> None:
+    from copy import deepcopy
+
+    from m8flow_core.errors import ValidationError
+    from m8flow_core.services.event_gateway_runtime import timer_event_definition
+    from m8flow_core.services.workflow_engine import (
+        _WORKFLOW_SERIALIZER,
+        _build_workflow,
+        _restore_workflow,
+    )
+
+    workflow = _build_workflow(
+        bpmn_xml=(
+            Path(__file__).parent / "fixtures/signal_timer_gateway.bpmn"
+        ).read_bytes(),
+        dmn_xml=None,
+        bpmn_process_id=None,
+    )
+    workflow.do_engine_steps()
+    task = workflow.get_tasks(spec_name="wait")[0]
+    definitions = task.task_spec.event_definition.event_definitions
+    definitions.append(deepcopy(definitions[-1]))
+    serialized = _WORKFLOW_SERIALIZER.serialize_json(workflow)
+    with pytest.raises(ValidationError, match="gateway 'wait'.*at most one timer"):
+        _restore_workflow(serialized)
+    with pytest.raises(ValidationError, match="at most one timer"):
+        timer_event_definition(task)

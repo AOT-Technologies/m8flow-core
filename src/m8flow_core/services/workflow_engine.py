@@ -57,6 +57,7 @@ from m8flow_core.services.error_escalation_runtime import (
 from m8flow_core.services.event_gateway_runtime import (
     adapt_event_gateway_specs,
     configure_event_gateway_serializer,
+    validate_event_gateway_source,
 )
 from m8flow_core.services.message_model import MessageCatch, read_message_catches
 from m8flow_core.services.message_runtime import (
@@ -139,6 +140,7 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         self.message_catches: dict[tuple[str, str], MessageCatch] = {}
 
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
+        validate_event_gateway_source(bpmn_str)
         if self._manage_external_messages and b"messageEventDefinition" in bpmn_str:
             try:
                 self.message_catches.update(read_message_catches(bpmn_str))
