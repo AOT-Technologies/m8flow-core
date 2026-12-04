@@ -19,6 +19,7 @@ from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
 from SpiffWorkflow.bpmn.script_engine.python_environment import TaskDataEnvironment
 from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
 from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
+from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.dmn.specs.model import DecisionTable
 from SpiffWorkflow.spiff.serializer.config import SPIFF_CONFIG
@@ -61,6 +62,11 @@ from m8flow_core.services.error_escalation_runtime import (
     EventSubprocessStartEventParser,
     install_scoped_error_escalation_throw,
 )
+from m8flow_core.services.event_gateway_runtime import (
+    adapt_event_gateway_specs,
+    configure_event_gateway_serializer,
+    validate_event_gateway_source,
+)
 from m8flow_core.services.message_model import MessageCatch, read_message_catches
 from m8flow_core.services.message_runtime import (
     MessageCatchParser,
@@ -100,6 +106,7 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
 )
 configure_signal_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_multi_instance_serializer(_WORKFLOW_SERIALIZER.registry)
+configure_event_gateway_serializer(_WORKFLOW_SERIALIZER.registry)
 
 
 class _NoopDMNEngine:
@@ -146,6 +153,7 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         self.message_catches: dict[tuple[str, str], MessageCatch] = {}
 
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
+        validate_event_gateway_source(bpmn_str)
         if self._manage_external_messages and b"messageEventDefinition" in bpmn_str:
             try:
                 self.message_catches.update(read_message_catches(bpmn_str))
@@ -325,6 +333,7 @@ def _build_workflow(
         script_engine=_service_task_script_engine(service_task_context),
     )
     adapt_signal_definitions(spec, subprocess_specs)
+    adapt_event_gateway_specs(spec, subprocess_specs)
     adapt_multi_instance_specs(spec, subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     if parser.has_compensation:
@@ -334,6 +343,7 @@ def _build_workflow(
             handler_spec = parser.get_spec(process_id)
             handler_subs = parser.get_subprocess_specs(process_id)
             adapt_signal_definitions(handler_spec, handler_subs)
+            adapt_event_gateway_specs(handler_spec, handler_subs)
             comp.state["templates"][handler_id] = {
                 "spec": _WORKFLOW_SERIALIZER.to_dict(handler_spec),
                 "subprocess_specs": {
@@ -364,6 +374,19 @@ def _bind_collaboration_events(
         if flow["target_process_id"] == process_id:
             catch = spec.task_specs.get(flow["target_ref"])
             if catch is not None:
+                gateways = [
+                    gateway
+                    for gateway in spec.task_specs.values()
+                    if isinstance(gateway, EventBasedGateway)
+                    and catch in gateway.outputs
+                ]
+                if gateways:
+                    for gateway in gateways:
+                        index = gateway.outputs.index(catch)
+                        events = gateway.event_definition.event_definitions
+                        event = events[index]
+                        events[index] = CollaborationCatchDefinition(event.name)
+                    continue
                 catch.event_definition = CollaborationCatchDefinition(
                     catch.event_definition.name
                 )
@@ -498,6 +521,7 @@ def _restore_workflow(
     workflow = _WORKFLOW_SERIALIZER.from_dict(payload)
     workflow.script_engine = _service_task_script_engine(service_task_context)
     adapt_signal_definitions(workflow.spec, workflow.subprocess_specs)
+    adapt_event_gateway_specs(workflow.spec, workflow.subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     if compensation is not None:
         handlers = compensation.pop("handlers", {})

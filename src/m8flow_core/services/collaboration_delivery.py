@@ -8,9 +8,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
 from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import (
     IntermediateCatchEvent,
 )
+from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -160,24 +162,30 @@ def _deliver_to_waiting_instance(
         )
         if workflow.spec.name != route["target_process_id"]:
             continue
-        for task in workflow.get_tasks(
-            state=TaskState.WAITING, spec_name=route["target_ref"]
-        ):
-            if (
-                task.workflow is workflow
+        for task in workflow.get_tasks(state=TaskState.WAITING):
+            if task.workflow is not workflow:
+                continue
+            definition = getattr(task.task_spec, "event_definition", None)
+            if isinstance(task.task_spec, EventBasedGateway) and definition is not None:
+                for index, output in enumerate(task.task_spec.outputs):
+                    if output.name == route["target_ref"]:
+                        definition = definition.event_definitions[index]
+                        if isinstance(definition, MessageEventDefinition):
+                            matches.append((instance, workflow, task, definition))
+                        break
+            elif (
+                task.task_spec.name == route["target_ref"]
                 and isinstance(task.task_spec, IntermediateCatchEvent)
-                and isinstance(
-                    task.task_spec.event_definition, CollaborationCatchDefinition
-                )
+                and isinstance(definition, CollaborationCatchDefinition)
             ):
-                matches.append((instance, workflow, task))
-                if len(matches) > 1:
-                    return "ambiguous_recipient"
+                matches.append((instance, workflow, task, definition))
+            if len(matches) > 1:
+                return "ambiguous_recipient"
     if not matches:
         return "waiting_for_recipient"
 
-    instance, workflow, task = matches[0]
-    _catch_collaboration_message(task)
+    instance, workflow, task, definition = matches[0]
+    _catch_collaboration_message(task, definition)
     _advance_waiting_workflow(
         session, process_instance=instance, workflow=workflow, occurred_at=occurred_at
     )

@@ -15,6 +15,11 @@ Import BPMN collaborations with ``ImportBpmnProcessDefinitionCommand``,
 select a participant when starting an instance, and poll modeled messages
 with ``run_due_scheduler_jobs``. An explicit ``process_xml_digest`` identifies
 an immutable collaboration deployment; omitting it uses the source SHA-256.
+
+Exclusive event-based gateways support signal races with timers and modeled
+collaboration messages. The first event consumed wins; losing waits are retired.
+Queued signals are consumed by ``run_signal_deliveries`` and timers and modeled
+messages by ``run_due_scheduler_jobs``, within the caller's transaction.
 """
 
 from __future__ import annotations

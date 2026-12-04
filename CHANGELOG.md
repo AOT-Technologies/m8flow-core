@@ -18,6 +18,17 @@ and what each version part means.
 
 ### Fixed
 
+- Reject event-based gateways with multiple timer catch branches during BPMN
+  import and initialization instead of scheduling only the first timer. Restoring
+  an unsupported gateway also fails explicitly. Each separate gateway may still
+  have its own timer.
+
+- Exclusive event-based gateways now schedule nested timers and receive modeled
+  collaboration messages. Signal/timer and signal/message races consume only
+  the first event, cancel competing outcomes and retire losing signal listeners
+  and timer jobs, including after workflow restoration. External message
+  correlation after event-based gateways remains unsupported.
+
 - Collaboration imports now accept caller-owned `process_xml_digest` values,
   allowing hosts to deploy independent models and releases with identical BPMN
   source. Imports still default to the source SHA-256 and reject conflicting

@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-FileCopyrightText: 2026 AOT Technologies
+SPDX-License-Identifier: Apache-2.0 -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" id="SignalTimerRaceDefinitions" targetNamespace="urn:m8flow:signal-timer-race-template">
+  <bpmn:signal id="notice" name="SignalTimerGatewayDemoNotice" />
+  <bpmn:process id="signal_timer_race_demo" name="Signal versus 60-second timer" isExecutable="true">
+    <bpmn:documentation>Complete Publish signal before 60 seconds to win the signal branch. For the timer branch leave it open until the scheduler fires, then complete Publish signal late to verify cancellation. All tasks default to the process initiator.</bpmn:documentation>
+    <bpmn:startEvent id="start" name="Start">
+      <bpmn:outgoing>start_split</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:parallelGateway id="split" name="Start both paths">
+      <bpmn:incoming>start_split</bpmn:incoming>
+      <bpmn:outgoing>split_emit</bpmn:outgoing>
+      <bpmn:outgoing>split_wait</bpmn:outgoing>
+    </bpmn:parallelGateway>
+    <bpmn:userTask id="publish_notice" name="Publish signal">
+      <bpmn:extensionElements>
+        <spiffworkflow:properties>
+          <spiffworkflow:property name="formJsonSchemaFilename" value="publish-signal-schema.json" />
+          <spiffworkflow:property name="formUiSchemaFilename" value="publish-signal-uischema.json" />
+        </spiffworkflow:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>split_emit</bpmn:incoming>
+      <bpmn:outgoing>emit_throw</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:intermediateThrowEvent id="throw_notice" name="Publish Notice">
+      <bpmn:incoming>emit_throw</bpmn:incoming>
+      <bpmn:outgoing>throw_done</bpmn:outgoing>
+      <bpmn:signalEventDefinition signalRef="notice" />
+    </bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="emit_end" name="Publisher finished">
+      <bpmn:incoming>throw_done</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:eventBasedGateway id="wait" name="Signal or timeout?" eventGatewayType="Exclusive">
+      <bpmn:incoming>split_wait</bpmn:incoming>
+      <bpmn:outgoing>wait_signal</bpmn:outgoing>
+      <bpmn:outgoing>wait_timer</bpmn:outgoing>
+    </bpmn:eventBasedGateway>
+    <bpmn:intermediateCatchEvent id="signal_catch" name="Notice received">
+      <bpmn:incoming>wait_signal</bpmn:incoming>
+      <bpmn:outgoing>signal_outcome</bpmn:outgoing>
+      <bpmn:signalEventDefinition signalRef="notice" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:userTask id="signal_won" name="Confirm SIGNAL won">
+      <bpmn:extensionElements>
+        <spiffworkflow:properties>
+          <spiffworkflow:property name="formJsonSchemaFilename" value="signal-result-schema.json" />
+          <spiffworkflow:property name="formUiSchemaFilename" value="signal-result-uischema.json" />
+        </spiffworkflow:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>signal_outcome</bpmn:incoming>
+      <bpmn:outgoing>signal_done</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:endEvent id="signal_end" name="Signal path finished">
+      <bpmn:incoming>signal_done</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:intermediateCatchEvent id="timer_catch" name="60-second timeout">
+      <bpmn:incoming>wait_timer</bpmn:incoming>
+      <bpmn:outgoing>timer_outcome</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration>'PT1M'</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:userTask id="timer_won" name="Confirm TIMER won">
+      <bpmn:extensionElements>
+        <spiffworkflow:properties>
+          <spiffworkflow:property name="formJsonSchemaFilename" value="timer-result-schema.json" />
+          <spiffworkflow:property name="formUiSchemaFilename" value="timer-result-uischema.json" />
+        </spiffworkflow:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>timer_outcome</bpmn:incoming>
+      <bpmn:outgoing>timer_done</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:endEvent id="timer_end" name="Timer path finished">
+      <bpmn:incoming>timer_done</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="start_split" sourceRef="start" targetRef="split" />
+    <bpmn:sequenceFlow id="split_emit" sourceRef="split" targetRef="publish_notice" />
+    <bpmn:sequenceFlow id="emit_throw" sourceRef="publish_notice" targetRef="throw_notice" />
+    <bpmn:sequenceFlow id="throw_done" sourceRef="throw_notice" targetRef="emit_end" />
+    <bpmn:sequenceFlow id="split_wait" sourceRef="split" targetRef="wait" />
+    <bpmn:sequenceFlow id="wait_signal" sourceRef="wait" targetRef="signal_catch" />
+    <bpmn:sequenceFlow id="signal_outcome" sourceRef="signal_catch" targetRef="signal_won" />
+    <bpmn:sequenceFlow id="signal_done" sourceRef="signal_won" targetRef="signal_end" />
+    <bpmn:sequenceFlow id="wait_timer" sourceRef="wait" targetRef="timer_catch" />
+    <bpmn:sequenceFlow id="timer_outcome" sourceRef="timer_catch" targetRef="timer_won" />
+    <bpmn:sequenceFlow id="timer_done" sourceRef="timer_won" targetRef="timer_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="SignalTimerRaceDiagram">
+    <bpmndi:BPMNPlane id="SignalTimerRacePlane" bpmnElement="signal_timer_race_demo">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start">
+        <dc:Bounds x="70" y="210" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="62" y="252" width="60" height="22" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="split_di" bpmnElement="split">
+        <dc:Bounds x="150" y="203" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="115" y="264" width="120" height="25" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="publish_notice_di" bpmnElement="publish_notice">
+        <dc:Bounds x="280" y="110" width="180" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="throw_notice_di" bpmnElement="throw_notice">
+        <dc:Bounds x="520" y="132" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="480" y="173" width="120" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="emit_end_di" bpmnElement="emit_end">
+        <dc:Bounds x="780" y="132" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="739" y="173" width="120" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="wait_di" bpmnElement="wait">
+        <dc:Bounds x="280" y="333" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="150" y="340" width="115" height="40" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="signal_catch_di" bpmnElement="signal_catch">
+        <dc:Bounds x="410" y="292" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="374" y="249" width="110" height="25" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="signal_won_di" bpmnElement="signal_won">
+        <dc:Bounds x="520" y="270" width="180" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="signal_end_di" bpmnElement="signal_end">
+        <dc:Bounds x="780" y="292" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="735" y="334" width="130" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="timer_catch_di" bpmnElement="timer_catch">
+        <dc:Bounds x="410" y="442" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="370" y="488" width="120" height="25" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="timer_won_di" bpmnElement="timer_won">
+        <dc:Bounds x="520" y="420" width="180" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="timer_end_di" bpmnElement="timer_end">
+        <dc:Bounds x="780" y="442" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="735" y="484" width="130" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="start_split_di" bpmnElement="start_split">
+        <di:waypoint x="106" y="228" />
+        <di:waypoint x="150" y="228" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="split_emit_di" bpmnElement="split_emit">
+        <di:waypoint x="175" y="203" />
+        <di:waypoint x="175" y="150" />
+        <di:waypoint x="280" y="150" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="emit_throw_di" bpmnElement="emit_throw">
+        <di:waypoint x="460" y="150" />
+        <di:waypoint x="520" y="150" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="throw_done_di" bpmnElement="throw_done">
+        <di:waypoint x="556" y="150" />
+        <di:waypoint x="780" y="150" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="split_wait_di" bpmnElement="split_wait">
+        <di:waypoint x="200" y="228" />
+        <di:waypoint x="305" y="228" />
+        <di:waypoint x="305" y="333" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="wait_signal_di" bpmnElement="wait_signal">
+        <di:waypoint x="330" y="358" />
+        <di:waypoint x="370" y="358" />
+        <di:waypoint x="370" y="310" />
+        <di:waypoint x="410" y="310" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="signal_outcome_di" bpmnElement="signal_outcome">
+        <di:waypoint x="446" y="310" />
+        <di:waypoint x="520" y="310" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="signal_done_di" bpmnElement="signal_done">
+        <di:waypoint x="700" y="310" />
+        <di:waypoint x="780" y="310" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="wait_timer_di" bpmnElement="wait_timer">
+        <di:waypoint x="305" y="383" />
+        <di:waypoint x="305" y="460" />
+        <di:waypoint x="410" y="460" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="timer_outcome_di" bpmnElement="timer_outcome">
+        <di:waypoint x="446" y="460" />
+        <di:waypoint x="520" y="460" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="timer_done_di" bpmnElement="timer_done">
+        <di:waypoint x="700" y="460" />
+        <di:waypoint x="780" y="460" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import fields
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from SpiffWorkflow.util.task import TaskState
@@ -500,3 +501,68 @@ def test_definition_identity_remains_tenant_scoped_without_source_uniqueness() -
     }
     assert ("m8f_tenant_id", "process_xml_digest") in unique_columns
     assert not any("source_bpmn_xml" in columns for columns in unique_columns)
+
+
+def test_event_gateway_preserves_wire_types_and_selected_event_on_restore() -> None:
+    from SpiffWorkflow.bpmn.util.event import BpmnEvent
+
+    from m8flow_core.services.event_gateway_runtime import RuntimeEventBasedGateway
+    from m8flow_core.services.workflow_engine import (
+        _WORKFLOW_SERIALIZER,
+        _build_workflow,
+        _restore_workflow,
+    )
+
+    workflow = _build_workflow(
+        bpmn_xml=(
+            Path(__file__).parent / "fixtures/signal_timer_gateway.bpmn"
+        ).read_text(encoding="utf-8"),
+        dmn_xml=None,
+        bpmn_process_id=None,
+    )
+    workflow.do_engine_steps()
+    payload = _WORKFLOW_SERIALIZER.to_dict(workflow)
+    spec = payload["spec"]["task_specs"]["wait"]
+    assert spec["typename"] == "EventBasedGateway"
+    assert spec["event_definition"]["typename"] == "MultipleEventDefinition"
+    restored = _restore_workflow(_WORKFLOW_SERIALIZER.serialize_json(workflow))
+    task = restored.get_tasks(spec_name="wait")[0]
+    assert isinstance(task.task_spec, RuntimeEventBasedGateway)
+    signal = task.task_spec.event_definition.event_definitions[0]
+    task.task_spec.catch(task, BpmnEvent(signal, payload={}))
+    task.task_spec._update(task)
+    # A process restart after selection must preserve the chosen branch.
+    restored = _restore_workflow(_WORKFLOW_SERIALIZER.serialize_json(restored))
+    restored.do_engine_steps()
+    assert [
+        task.task_spec.name for task in restored.get_tasks(state=TaskState.READY)
+    ] == ["signal_won"]
+
+
+def test_legacy_gateway_with_multiple_timers_fails_explicitly_on_restore() -> None:
+    from copy import deepcopy
+
+    from m8flow_core.errors import ValidationError
+    from m8flow_core.services.event_gateway_runtime import timer_event_definition
+    from m8flow_core.services.workflow_engine import (
+        _WORKFLOW_SERIALIZER,
+        _build_workflow,
+        _restore_workflow,
+    )
+
+    workflow = _build_workflow(
+        bpmn_xml=(
+            Path(__file__).parent / "fixtures/signal_timer_gateway.bpmn"
+        ).read_bytes(),
+        dmn_xml=None,
+        bpmn_process_id=None,
+    )
+    workflow.do_engine_steps()
+    task = workflow.get_tasks(spec_name="wait")[0]
+    definitions = task.task_spec.event_definition.event_definitions
+    definitions.append(deepcopy(definitions[-1]))
+    serialized = _WORKFLOW_SERIALIZER.serialize_json(workflow)
+    with pytest.raises(ValidationError, match="gateway 'wait'.*at most one timer"):
+        _restore_workflow(serialized)
+    with pytest.raises(ValidationError, match="at most one timer"):
+        timer_event_definition(task)

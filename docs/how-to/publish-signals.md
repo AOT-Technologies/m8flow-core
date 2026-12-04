@@ -144,3 +144,18 @@ broadcast and Signal Start example. Add `--non-interactive` for scripted runs.
 Run `uv run python examples/signal_event_gateway.py` to see local and queued
 delivery to event-based gateway catches, including tenant isolation and a
 repeat poll that does not redeliver.
+
+Run `uv run python examples/signal_event_races.py --winner signal` and then
+`uv run python examples/signal_event_races.py --winner timer` to exercise a
+persisted signal/timer race. A queued signal can lose to the timer even if it
+was published first: the first event consumed by the runtime wins. Only the
+winning branch creates a human task; subsequent delivery and scheduler polls
+cannot activate the losing branch. Model at most one timer catch branch per
+event-based gateway; multiple timer branches on one gateway are rejected during
+import and initialization.
+
+For M8Flow's Templates import, use the
+[signal/timer template ZIP](../../examples/template_packages/signal-timer-event-gateway-template.zip).
+It includes diagram layout, task forms and a
+[step-by-step test guide](../../examples/template_packages/signal_timer_gateway/README.md)
+for an early signal and a timer followed by a late signal.
