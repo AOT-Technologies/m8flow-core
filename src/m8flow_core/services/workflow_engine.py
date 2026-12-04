@@ -197,6 +197,23 @@ def _script_environment() -> TaskDataEnvironment:
     return TaskDataEnvironment({"BpmnError": BpmnError})
 
 
+def _fact_setter(task: object) -> Any:
+    """Return ``set_fact(model, name, value, key=None)`` for a script task.
+
+    The write runs in the instance's transaction, through the conditional
+    start watcher, so it can start other process models.
+    """
+
+    def set_fact(model: str, name: str, value: object, key: str | None = None) -> None:
+        workflow = getattr(getattr(task, "workflow", None), "top_workflow", None)
+        writer = getattr(workflow, "_m8f_fact_writer", None)
+        if writer is None:
+            raise ValidationError("set_fact is only available in a running instance")
+        writer(model, name, value, key)
+
+    return set_fact
+
+
 class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
     """Script engine that routes Spiff service tasks through the registry."""
 
@@ -211,6 +228,21 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
         self._tenant_id = tenant_id
         self._process_instance_id = process_instance_id
         self._process_definition_id = process_definition_id
+
+    def execute(
+        self,
+        task: object,
+        script: str,
+        external_context: Mapping[str, object] | None = None,
+    ) -> object:
+        return super().execute(
+            task,
+            script,
+            external_context={
+                **dict(external_context or {}),
+                "set_fact": _fact_setter(task),
+            },
+        )
 
     def evaluate(
         self,

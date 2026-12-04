@@ -140,6 +140,17 @@ EXPECTED_PUBLIC_API = frozenset(
         "suspend_process_instance",
         "terminate_process_instance",
         "upsert_process_instance_metadata",
+        "CONDITIONAL_START_ONLY_MESSAGE",
+        "FactWriteResult",
+        "delete_fact_source",
+        "list_conditional_starts",
+        "list_fact_sources",
+        "list_process_model_fact_log",
+        "list_process_model_facts",
+        "prune_process_model_fact_log",
+        "reconcile_conditional_starts",
+        "save_fact_source",
+        "write_process_model_facts",
     }
 )
 
