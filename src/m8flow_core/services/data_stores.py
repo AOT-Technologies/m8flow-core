@@ -55,7 +55,10 @@ class DataStoreProvider(Protocol):
     def write(
         self, context: DataStoreContext, value: Any, expected_version: int
     ) -> DataStoreSnapshot:
-        """Write atomically when the revision matches, or raise a conflict."""
+        """Write atomically on a matching revision and return a greater revision.
+
+        Raise a conflict when the expected revision does not match.
+        """
 
 
 DataStoreProviderFactory = Callable[[], DataStoreProvider]
@@ -238,7 +241,13 @@ class PersistentDataStore(BpmnDataStoreSpecification):
                     result = provider.write(
                         store._context(my_task), values[key], observed[key]
                     )
-                    versions[key] = _revision(result.version)
+                    version = _revision(result.version)
+                    if version <= observed[key]:
+                        raise DataStoreExecutionError(
+                            "Data Store write revision must be greater than "
+                            "the observed revision"
+                        )
+                    versions[key] = version
         except (DataStoreExecutionError, DataStoreConflictError):
             raise
         except Exception as exc:

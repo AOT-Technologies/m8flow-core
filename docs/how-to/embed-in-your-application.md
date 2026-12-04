@@ -305,9 +305,11 @@ that tenant-qualified key only when the revision matches, returning the new
 snapshot; raise `api.DataStoreConflictError` otherwise. Use `context.session`,
 not a global session, and never commit inside the provider. Store reads and
 outputs must be strict JSON documents; read and write-response revisions must be
-non-negative integers, excluding booleans. Invalid provider reads raise
-`api.DataStoreExecutionError` before task scripts execute. Writes execute within
-the workflow transaction, with all outputs from one task sharing a savepoint.
+non-negative integers, excluding booleans. A successful write must return a revision
+strictly greater than `expected_version`; increases greater than one are allowed.
+Invalid provider reads raise `api.DataStoreExecutionError` before task scripts
+execute. Writes execute within the workflow transaction, with all outputs from
+one task sharing a savepoint.
 An invalid write response raises `api.DataStoreExecutionError`, rolls back all
 outputs from that task, and leaves its observed revisions unchanged.
 

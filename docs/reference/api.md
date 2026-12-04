@@ -883,13 +883,14 @@ reading a tenant from script data. `DataStoreSnapshot` is frozen and slotted,
 with fields `value` (a strict JSON document) and `version` (a non-negative
 integer, excluding booleans). Provider reads are validated before recording a
 revision or loading task data, including output-only observations. Write-response
-revisions are validated inside the outputs' savepoint before updating observations.
+revisions are validated inside the outputs' savepoint before updating observations
+and must be strictly greater than the corresponding observed revision.
 Malformed values or revisions raise `DataStoreExecutionError`; an invalid write
 response rolls back all outputs from that task and leaves observations unchanged.
-Missing stores return `{}` at revision `0`; a write returns the incremented
-revision. Providers
-must enforce expected revisions atomically, and must not commit or roll back
-the caller's transaction. Multiple outputs from a task share a savepoint.
+Missing stores return `{}` at revision `0`; a write returns an increased
+revision, which may advance by more than one. Providers must enforce expected
+revisions atomically, and must not commit or roll back the caller's transaction.
+Multiple outputs from a task share a savepoint.
 
 The BPMN dataStore ID identifies both the tenant-wide store and the script
 variable. Input associations load it; output associations persist it. Output-only

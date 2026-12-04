@@ -24,8 +24,9 @@ and what each version part means.
 
 ### Fixed
 
-- Data Store write responses now reject invalid revisions inside the task output
-  savepoint, rolling back all outputs before observations can be updated.
+- Data Store write responses now reject invalid, unchanged, or decreasing revisions
+  inside the task output savepoint, rolling back all outputs before observations
+  can be updated.
 
 - Data Store provider reads now reject non-JSON documents and invalid revisions
   before recording observations or exposing values to task scripts.

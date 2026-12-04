@@ -250,20 +250,29 @@ def database_provider(engine):
 
 
 @pytest.mark.parametrize(
-    "response",
+    ("observed_version", "response"),
     [
         *[
-            api.DataStoreSnapshot({"secret": "value"}, version)
+            (1, api.DataStoreSnapshot({"secret": "value"}, version))
             for version in (True, False, -1, "secret", 1.0, None, float("nan"))
         ],
-        None,
+        (1, None),
+        pytest.param(0, api.DataStoreSnapshot({}, 0), id="unchanged-zero"),
+        pytest.param(1, api.DataStoreSnapshot({}, 1), id="unchanged-positive"),
+        pytest.param(1, api.DataStoreSnapshot({}, 0), id="decreased"),
     ],
 )
 def test_malformed_write_response_rolls_back_all_outputs(
-    session, engine, database_provider, monkeypatch, response
+    session, engine, database_provider, monkeypatch, observed_version, response
 ):
     provider = database_provider
     original_write = provider.write
+    with engine.begin() as connection:
+        connection.execute(
+            provider.table.update()
+            .where(provider.table.c.tenant_id == "tenant")
+            .values(version=observed_version)
+        )
 
     def malformed_write(context, value, expected_version):
         result = original_write(context, value, expected_version)
@@ -288,7 +297,8 @@ def test_malformed_write_response_rolls_back_all_outputs(
     assert "secret" not in str(error.value)
     assert task.state == TaskState.ERROR
     assert provider.written == ["ds", "other"]
-    assert task.internal_data["m8f_data_store_versions"] == {"ds": 1, "other": 1}
+    expected_observations = {"ds": observed_version, "other": observed_version}
+    assert task.internal_data["m8f_data_store_versions"] == expected_observations
     assert not task.internal_data.get("m8f_data_store_outputs_written")
     state = _serialize_runtime_workflow(workflow)
     restored = _restore_workflow(
@@ -297,30 +307,33 @@ def test_malformed_write_response_rolls_back_all_outputs(
         service_task_context=api.ServiceTaskContext("tenant", 12, 34),
     )
     restored_task = restored.get_tasks(state=TaskState.ERROR)[0]
-    assert restored_task.internal_data["m8f_data_store_versions"] == {
-        "ds": 1,
-        "other": 1,
-    }
+    assert (
+        restored_task.internal_data["m8f_data_store_versions"] == expected_observations
+    )
     assert not restored_task.internal_data.get("m8f_data_store_outputs_written")
     session.commit()
     with Session(engine) as verification_session:
         for key in ("ds", "other"):
             context = api.DataStoreContext("tenant", key, verification_session)
-            assert provider.read(context) == api.DataStoreSnapshot({}, 1)
+            assert provider.read(context) == api.DataStoreSnapshot({}, observed_version)
         context = api.DataStoreContext("tenant", "unrelated", verification_session)
         assert provider.read(context) == api.DataStoreSnapshot({"keep": True}, 1)
         context = api.DataStoreContext("another-tenant", "ds", verification_session)
         assert provider.read(context) == api.DataStoreSnapshot({"untouched": True}, 7)
 
 
-@pytest.mark.parametrize("version", [0, 2])
-def test_write_response_accepts_non_negative_integer_revision(session, version):
+@pytest.mark.parametrize("observed_version,version", [(0, 1), (0, 2), (4, 5), (4, 9)])
+def test_write_response_accepts_increased_revision(session, observed_version, version):
     class RevisionProvider(Provider):
         def write(self, context, value, expected_version):
             result = super().write(context, value, expected_version)
-            return api.DataStoreSnapshot(result.value, version)
+            snapshot = api.DataStoreSnapshot(result.value, version)
+            self.values[context.tenant_id, context.store_key] = snapshot
+            return snapshot
 
-    with api.data_store_provider_scope(RevisionProvider()):
+    provider = RevisionProvider()
+    provider.values["tenant", "ds"] = api.DataStoreSnapshot({}, observed_version)
+    with api.data_store_provider_scope(provider):
         workflow = build(session, manual=True)
         workflow.run_all(halt_on_manual=True)
         task = workflow.get_tasks(state=TaskState.READY, manual=True)[0]
