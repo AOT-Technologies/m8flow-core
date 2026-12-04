@@ -58,12 +58,13 @@ from m8flow_core.services.compensation_runtime import (
     connector_compensation_metadata,
 )
 from m8flow_core.services.error_escalation_runtime import (
-    EventSubprocessStartEventParser,
     install_scoped_error_escalation_throw,
 )
 from m8flow_core.services.message_model import MessageCatch, read_message_catches
 from m8flow_core.services.message_runtime import (
+    MessageBoundaryParser,
     MessageCatchParser,
+    MessageStartParser,
     RuntimeMessageConverter,
     RuntimeMessageDefinition,
 )
@@ -123,8 +124,14 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
                 full_tag("intermediateCatchEvent")
             ][1],
         ),
+        full_tag("boundaryEvent"): (
+            MessageBoundaryParser,
+            CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[full_tag("boundaryEvent")][
+                1
+            ],
+        ),
         full_tag("startEvent"): (
-            EventSubprocessStartEventParser,
+            MessageStartParser,
             CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[full_tag("startEvent")][1],
         ),
         full_tag("callActivity"): (
@@ -318,7 +325,9 @@ def _build_workflow(
         raise
     subprocess_specs = parser.get_subprocess_specs(selected_process_id)
     if collaboration:
-        _bind_collaboration_events(spec, selected_process_id, collaboration)
+        _bind_collaboration_events(
+            spec, subprocess_specs, selected_process_id, collaboration
+        )
     workflow = BpmnWorkflow(
         spec,
         subprocess_specs,
@@ -345,7 +354,10 @@ def _build_workflow(
 
 
 def _bind_collaboration_events(
-    spec: Any, process_id: str, collaboration: Mapping[str, Any]
+    spec: Any,
+    subprocess_specs: Mapping[str, Any],
+    process_id: str,
+    collaboration: Mapping[str, Any],
 ) -> None:
     for flow in collaboration["message_flows"]:
         if flow["target_kind"] is None:
@@ -362,7 +374,15 @@ def _bind_collaboration_events(
                     event.process_correlations,
                 )
         if flow["target_process_id"] == process_id:
-            catch = spec.task_specs.get(flow["target_ref"])
+            # Event subprocess starts live in the event subprocess's own spec.
+            catch = next(
+                (
+                    candidate.task_specs[flow["target_ref"]]
+                    for candidate in [spec, *subprocess_specs.values()]
+                    if flow["target_ref"] in candidate.task_specs
+                ),
+                None,
+            )
             if catch is not None:
                 catch.event_definition = CollaborationCatchDefinition(
                     catch.event_definition.name

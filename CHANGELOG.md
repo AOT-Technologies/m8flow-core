@@ -51,6 +51,12 @@ and what each version part means.
 - External correlation for Intermediate Message Catch Events through
   `CorrelateMessageCommand`. BPMN bindings and retrieval paths form composite
   keys. Delivery receipts are durable and idempotent within each tenant.
+- Message Boundary Events and message event subprocess Start Events, both
+  interrupting and non-interrupting, receive messages through
+  `CorrelateMessageCommand` and as collaboration Message Flow targets.
+  Subscriptions survive suspend/resume and restarts. Event subprocess handlers
+  start from the scope's current data, and no new handler starts once an
+  interrupting handler runs or the parent scope is completing.
 - BPMN Transaction cancellation stops active work and timers, runs recorded
   compensation handlers, and follows the attached cancel boundary event once.
   `validate_compensation_bpmn` lets hosts check supported forms before saving.

@@ -12,6 +12,7 @@ import json
 import math
 from collections.abc import Mapping
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.util.task import TaskState
@@ -21,7 +22,10 @@ from sqlalchemy.orm import Session
 from m8flow_core.models.messages import MessageSubscriptionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.services.message_runtime import RuntimeMessageDefinition
+from m8flow_core.services.signal_runtime import event_starts, scope_key, scopes
 from m8flow_core.services.workflow_engine import _restore_workflow
+
+_INTERRUPTING = "m8f_interrupting"
 
 
 def _canonical_json(value: object) -> str:
@@ -44,6 +48,88 @@ def _key_digest(data: Mapping[str, Any], paths: dict[str, str]) -> str | None:
             return None
         values[prop] = value
     return _digest(values)
+
+
+def event_subprocess_subscription_id(scope: Any, start_spec: Any) -> str:
+    """Stable task GUID for a message event subprocess start in one scope.
+
+    The start has no task until the message arrives, so the subscription row
+    is keyed by its scope and start event instead.
+    """
+    name = f"m8flow:message-esp:{scope_key(scope)}:{start_spec.name}"
+    return str(uuid5(NAMESPACE_URL, name))
+
+
+def scope_interrupted(workflow: BpmnWorkflow, scope: Any) -> bool:
+    """True once an interrupting event subprocess has started in ``scope``.
+
+    Checking every start of the handler is exact: Spiff's parser requires
+    exactly one start event per event subprocess, so it is the triggered one.
+    """
+    for task in scope.task_tree.children:
+        spec = workflow.subprocess_specs.get(task.task_spec.name)
+        if (
+            task.triggered
+            and spec is not None
+            and not task.has_state(TaskState.FINISHED_MASK)
+            and any(
+                getattr(start, "extensions", {}).get(_INTERRUPTING, True)
+                for start in spec.bpmn_start_events
+            )
+        ):
+            return True
+    return False
+
+
+def scope_completing(scope: Any) -> bool:
+    """True once the scope's own flow has ended and only running handlers remain.
+
+    The scope's end join then waits for those handlers (BPMN 2.0 "Completing").
+    """
+    join = f"{scope.spec.name}.EndJoin"
+    return join in scope.spec.task_specs and bool(
+        scope.get_tasks(spec_name=join, state=TaskState.WAITING)
+    )
+
+
+def scope_accepts_event_subprocess(workflow: BpmnWorkflow, scope: Any) -> bool:
+    """Whether a new event subprocess may still start in ``scope``.
+
+    BPMN 2.0 section 13.4.4: not after an interrupting handler has started, and not
+    while the scope is completing.
+    """
+    return (
+        not scope.completed
+        and not scope_interrupted(workflow, scope)
+        and not scope_completing(scope)
+    )
+
+
+def message_event_starts(workflow: BpmnWorkflow) -> list[tuple[Any, str, Any]]:
+    """Message event subprocess starts that can still fire, with their scopes."""
+    return [
+        (scope, name, start)
+        for scope in scopes(workflow)
+        if scope_accepts_event_subprocess(workflow, scope)
+        for name, start in event_starts(workflow, scope, RuntimeMessageDefinition)
+    ]
+
+
+def scope_data(scope: Any) -> dict[str, Any]:
+    """Data an event subprocess in ``scope`` starts with."""
+    return {**scope.task_tree.data, **scope.data}
+
+
+def seed_handler_data(start_task: Any, data: Mapping[str, Any]) -> None:
+    """Start a just-triggered event subprocess from the scope's current data.
+
+    Spiff copies the data the scope had when the instance started, and its
+    tasks re-inherit from their parents, so every task of the new handler
+    workflow gets the current values. ``start_task.workflow`` is the handler's
+    own sub-workflow, so tasks in other branches keep their data.
+    """
+    for task in start_task.workflow.get_tasks():
+        task.data.update(data)
 
 
 def has_managed_messages(workflow: BpmnWorkflow) -> bool:
@@ -89,20 +175,38 @@ def sync_instance_messages(
             or task.state != TaskState.WAITING
         ):
             continue
-        digest = _key_digest(task.data, event.binding_paths)
-        if digest is not None:
-            session.add(
-                MessageSubscriptionModel(
-                    m8f_tenant_id=instance.m8f_tenant_id,
-                    process_instance_id=instance.id,
-                    process_definition_id=instance.bpmn_process_definition_id,
-                    task_guid=str(task.id),
-                    message_name=event.name,
-                    property_paths=_canonical_json(event.property_paths),
-                    correlation_digest=digest,
-                )
-            )
+        _subscribe(session, instance, str(task.id), event, task.data)
+    for scope, _, start in message_event_starts(workflow):
+        _subscribe(
+            session,
+            instance,
+            event_subprocess_subscription_id(scope, start),
+            start.event_definition,
+            scope_data(scope),
+        )
     session.flush()
+
+
+def _subscribe(
+    session: Session,
+    instance: ProcessInstanceModel,
+    task_guid: str,
+    event: RuntimeMessageDefinition,
+    data: Mapping[str, Any],
+) -> None:
+    digest = _key_digest(data, event.binding_paths)
+    if digest is not None:
+        session.add(
+            MessageSubscriptionModel(
+                m8f_tenant_id=instance.m8f_tenant_id,
+                process_instance_id=instance.id,
+                process_definition_id=instance.bpmn_process_definition_id,
+                task_guid=task_guid,
+                message_name=event.name,
+                property_paths=_canonical_json(event.property_paths),
+                correlation_digest=digest,
+            )
+        )
 
 
 def refresh_instance_messages(session: Session, instance: ProcessInstanceModel) -> None:
