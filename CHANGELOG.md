@@ -18,6 +18,14 @@ and what each version part means.
 
 ### Fixed
 
+- An interrupting timer event subprocess now cancels the rest of its scope, and
+  every timer event subprocess runs with its scope's current data instead of the
+  data the scope started with.
+- A timer event subprocess that never fired no longer keeps its scope, and so
+  the instance, waiting after the scope's own flow has finished.
+- Resuming a suspended instance restores its waiting status and its timer job,
+  so its timers fire again.
+
 - Collaboration imports now accept caller-owned `process_xml_digest` values,
   allowing hosts to deploy independent models and releases with identical BPMN
   source. Imports still default to the source SHA-256 and reject conflicting
@@ -44,6 +52,10 @@ and what each version part means.
 
 ### Added
 
+- Conditional, Multiple and Parallel Multiple event subprocess starts,
+  interrupting and non-interrupting. Conditions are checked after every step and
+  start a handler on each false-to-true change; Parallel Multiple progress is
+  stored with the instance.
 - Standard BPMN call-activity input and output data associations with isolated
   directional mappings, persisted across child waits. Directions without
   associations retain the transitional implicit variable behavior; migration
