@@ -208,6 +208,7 @@ def _execute_delivery_group(
             raise ValidationError("Signal recipient has no persisted workflow")
         workflow = runtime._restore_workflow(
             state,
+            data_store_session=session,
             service_task_context=runtime._service_task_execution_context(
                 tenant_id=tenant_id,
                 process_instance_id=instance.id,
@@ -315,6 +316,7 @@ def _start_signal_instance(
         bpmn_xml=source,
         dmn_xml=definition.source_dmn_xml,
         bpmn_process_id=process_id,
+        data_store_session=session,
         service_task_context=runtime._service_task_execution_context(
             tenant_id=subscription.m8f_tenant_id,
             process_instance_id=instance.id,

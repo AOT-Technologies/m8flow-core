@@ -16,7 +16,20 @@ and what each version part means.
 
 ## [Unreleased]
 
+### Added
+
+- Public persistent Data Store provider contract, tenant/session binding, BPMN
+  associations, snapshot serialization, atomic outputs, and stale-write errors.
+
+
 ### Fixed
+
+- Data Store write responses now reject invalid, unchanged, or decreasing revisions
+  inside the task output savepoint, rolling back all outputs before observations
+  can be updated.
+
+- Data Store provider reads now reject non-JSON documents and invalid revisions
+  before recording observations or exposing values to task scripts.
 
 - Collaboration imports now accept caller-owned `process_xml_digest` values,
   allowing hosts to deploy independent models and releases with identical BPMN

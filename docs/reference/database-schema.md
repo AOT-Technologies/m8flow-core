@@ -168,3 +168,11 @@ the complete recovery image, including private handler specifications, active
 handler trees, scopes, and journal state. Journal tables provide its queryable
 projection. Snapshot, projection, work items, and events are persisted together
 in the caller's transaction; restarting uses committed progress.
+
+
+## Host-provided Data Store persistence
+
+The Data Store extension adds no core-owned tables or migrations. The host
+implements `DataStoreProvider` and owns its document/revision schema, tenant
+foreign keys, isolation policies, and migrations. Provider reads and writes use
+the session supplied by the core; providers must preserve caller transactions.

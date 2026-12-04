@@ -228,6 +228,7 @@ def _deliver(
         raise NotFoundError("The matching message subscription is no longer waiting")
     workflow = runtime._restore_workflow(
         state,
+        data_store_session=session,
         service_task_context=runtime._service_task_execution_context(
             tenant_id=command.tenant_id,
             process_instance_id=instance.id,
