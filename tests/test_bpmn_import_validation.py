@@ -16,9 +16,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
+from m8flow_core.models.conditional_starts import ConditionalStartModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
@@ -209,22 +211,59 @@ _CONDITIONAL_START = (
         ),
     ],
 )
-def test_import_rejects_conditional_start_on_a_process(
+def test_import_records_conditional_start_on_a_process(
     session: Session, bpmn_xml: str
 ) -> None:
     _tenant, user = _make_tenant(session)
 
-    with pytest.raises(
-        api.ValidationError,
-        match="StartEvent_condition.*Conditional start events on a process",
-    ):
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=TENANT_ID,
+            bpmn_identifier="conditional-start",
+            user_id=user.id,
+            source_bpmn_xml=bpmn_xml,
+        ),
+    )
+
+    starts = session.scalars(
+        select(ConditionalStartModel).where(
+            ConditionalStartModel.definition_id == definition.id
+        )
+    ).all()
+    assert [(row.start_event_id, row.active) for row in starts] == [
+        ("StartEvent_condition", False)
+    ]
+    assert starts[0].fact_names == ["reorder_level", "stock_level"]
+
+
+@pytest.mark.parametrize(
+    ("condition", "message"),
+    [
+        ("stock_level &lt;", "invalid condition"),
+        ("len([1, 2]) &gt; 1", "reads no facts"),
+        ("", "has no condition"),
+    ],
+)
+def test_import_rejects_an_unusable_start_condition(
+    session: Session, condition: str, message: str
+) -> None:
+    _tenant, user = _make_tenant(session)
+    start = (
+        '<bpmn:startEvent id="StartEvent_condition">'
+        "<bpmn:conditionalEventDefinition>"
+        f'<bpmn:condition xsi:type="bpmn:tFormalExpression">{condition}'
+        "</bpmn:condition></bpmn:conditionalEventDefinition></bpmn:startEvent>"
+    )
+
+    with pytest.raises(api.ValidationError, match=f"StartEvent_condition.*{message}"):
         api.execute_command(
             session,
             api.ImportBpmnProcessDefinitionCommand(
                 tenant_id=TENANT_ID,
-                bpmn_identifier="conditional-start",
+                bpmn_identifier="conditional-start-invalid",
                 user_id=user.id,
-                source_bpmn_xml=bpmn_xml,
+                source_bpmn_xml=_definitions(_process(start)),
             ),
         )
 
@@ -256,3 +295,11 @@ def test_import_keeps_conditional_event_subprocess_start(session: Session) -> No
     )
 
     assert definition.id is not None
+    assert (
+        session.scalars(
+            select(ConditionalStartModel).where(
+                ConditionalStartModel.definition_id == definition.id
+            )
+        ).all()
+        == []
+    )

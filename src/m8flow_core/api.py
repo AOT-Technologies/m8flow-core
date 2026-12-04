@@ -79,6 +79,7 @@ from m8flow_core.models.process_instance_event import (
     TaskEventType,
 )
 from m8flow_core.models.signals import SignalDeliveryModel, SignalPublicationModel
+from m8flow_core.services import conditional_starts as _conditional_starts
 from m8flow_core.services.authorization import (
     MESSAGE_CORRELATE_COMMAND,
     PROCESS_DEFINITION_IMPORT_COMMAND,
@@ -105,6 +106,7 @@ from m8flow_core.services.call_activities import (
 )
 from m8flow_core.services.compensation_journal import get_process_instance_compensations
 from m8flow_core.services.compensation_parser import validate_compensation_bpmn
+from m8flow_core.services.conditional_starts import FactWriteResult
 from m8flow_core.services.connector_proxy_service_tasks import (
     ConnectorProxyServiceTaskConnector,
     build_connector_proxy_service_task_connectors,
@@ -169,6 +171,7 @@ from m8flow_core.services.tasks import (
     get_pending_tasks,
 )
 from m8flow_core.services.workflow_runtime import (
+    CONDITIONAL_START_ONLY_MESSAGE,
     advance_process_instance_workflow,
 )
 
@@ -257,7 +260,47 @@ def run_due_scheduler_jobs(
         )
 
 
+def _in_session(function: Any) -> Any:
+    """Wrap a session-first service so it also accepts a connection."""
+
+    def call(session_or_connection: Session | Connection, **kwargs: Any) -> Any:
+        with _session_scope(session_or_connection) as session:
+            return function(session, **kwargs)
+
+    call.__name__ = function.__name__
+    call.__doc__ = function.__doc__
+    return call
+
+
+write_process_model_facts = _in_session(_conditional_starts.write_process_model_facts)
+reconcile_conditional_starts = _in_session(
+    _conditional_starts.reconcile_conditional_starts
+)
+list_process_model_facts = _in_session(_conditional_starts.list_process_model_facts)
+list_process_model_fact_log = _in_session(
+    _conditional_starts.list_process_model_fact_log
+)
+list_conditional_starts = _in_session(_conditional_starts.list_conditional_starts)
+list_fact_sources = _in_session(_conditional_starts.list_fact_sources)
+save_fact_source = _in_session(_conditional_starts.save_fact_source)
+delete_fact_source = _in_session(_conditional_starts.delete_fact_source)
+prune_process_model_fact_log = _in_session(
+    _conditional_starts.prune_process_model_fact_log
+)
+
+
 __all__ = [
+    "write_process_model_facts",
+    "reconcile_conditional_starts",
+    "list_process_model_facts",
+    "list_process_model_fact_log",
+    "list_conditional_starts",
+    "list_fact_sources",
+    "save_fact_source",
+    "delete_fact_source",
+    "prune_process_model_fact_log",
+    "FactWriteResult",
+    "CONDITIONAL_START_ONLY_MESSAGE",
     "CorrelateMessageCommand",
     "MessageDeliveryReceiptModel",
     "AmbiguousMessageCorrelationError",
