@@ -56,6 +56,10 @@ and what each version part means.
   interrupting and non-interrupting. Conditions are checked after every step and
   start a handler on each false-to-true change; Parallel Multiple progress is
   stored with the instance.
+- Standard BPMN call-activity input and output data associations with isolated
+  directional mappings, persisted across child waits. Directions without
+  associations retain the transitional implicit variable behavior; migration
+  to strict no-mapping semantics is deferred.
 - External correlation for Intermediate Message Catch Events through
   `CorrelateMessageCommand`. BPMN bindings and retrieval paths form composite
   keys. Delivery receipts are durable and idempotent within each tenant.

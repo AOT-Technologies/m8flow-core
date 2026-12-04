@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="mapped_parent" targetNamespace="https://m8flow.example/bpmn">
+  <bpmn:process id="parent_process" name="Parent process" isExecutable="true">
+    <bpmn:property id="customerName" name="customerName" />
+    <bpmn:property id="customerId" name="customerId" />
+    <bpmn:startEvent id="parent_start" />
+    <bpmn:callActivity id="call_child" name="Call child" calledElement="child_process">
+      <bpmn:ioSpecification>
+        <bpmn:dataInput id="call_patient_name" name="patientName" />
+        <bpmn:dataOutput id="call_patient_id" name="patientId" />
+        <bpmn:inputSet id="call_inputs"><bpmn:dataInputRefs>call_patient_name</bpmn:dataInputRefs></bpmn:inputSet>
+        <bpmn:outputSet id="call_outputs"><bpmn:dataOutputRefs>call_patient_id</bpmn:dataOutputRefs></bpmn:outputSet>
+      </bpmn:ioSpecification>
+      <bpmn:dataInputAssociation><bpmn:sourceRef>customerName</bpmn:sourceRef><bpmn:targetRef>call_patient_name</bpmn:targetRef></bpmn:dataInputAssociation>
+      <bpmn:dataOutputAssociation><bpmn:sourceRef>call_patient_id</bpmn:sourceRef><bpmn:targetRef>customerId</bpmn:targetRef></bpmn:dataOutputAssociation>
+    </bpmn:callActivity>
+    <bpmn:endEvent id="parent_end" />
+    <bpmn:sequenceFlow id="parent_flow_1" sourceRef="parent_start" targetRef="call_child" />
+    <bpmn:sequenceFlow id="parent_flow_2" sourceRef="call_child" targetRef="parent_end" />
+  </bpmn:process>
+</bpmn:definitions>
