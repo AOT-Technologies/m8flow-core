@@ -25,6 +25,9 @@ class SchedulerJobType(StrEnum):
     timer_start = "timer_start"
     timer_start_occurrence = "timer_start_occurrence"
     collaboration_message = "collaboration_message"
+    conditional_start_occurrence = "conditional_start_occurrence"
+    conditional_start_hold = "conditional_start_hold"
+    fact_source_poll = "fact_source_poll"
 
 
 class SchedulerJobModel(M8fTenantScopedMixin, TenantScoped, Base):

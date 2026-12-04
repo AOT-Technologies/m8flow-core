@@ -962,6 +962,89 @@ def test_run_due_scheduler_jobs_reschedules_recurring_timer_start_job(
     }
 
 
+MULTIPLE_TIMER_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  id="Definitions_Multiple_Timer_Start"
+  targetNamespace="http://m8flow.example/timers">
+  <bpmn:signal id="Signal_restock" name="restock_requested" />
+  <bpmn:process id="Process_multiple_timer_start" isExecutable="true">
+    <bpmn:startEvent id="StartEvent_timer_or_signal">
+      <bpmn:timerEventDefinition>
+        <bpmn:timeCycle xsi:type="bpmn:tFormalExpression">'R3/PT5M'</bpmn:timeCycle>
+      </bpmn:timerEventDefinition>
+      <bpmn:signalEventDefinition signalRef="Signal_restock" />
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow
+      id="Flow_1"
+      sourceRef="StartEvent_timer_or_signal"
+      targetRef="Task_1"
+    />
+    <bpmn:userTask id="Task_1" name="Review Request" />
+    <bpmn:sequenceFlow id="Flow_2" sourceRef="Task_1" targetRef="EndEvent_1" />
+    <bpmn:endEvent id="EndEvent_1" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
+
+def test_multiple_start_with_a_timer_schedules_and_starts_instances(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    _import_process_definition(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        bpmn_identifier="multiple-timer-start-process",
+        bpmn_name="Multiple Timer Start Process",
+        source_bpmn_xml=MULTIPLE_TIMER_START_BPMN,
+    )
+    scheduler_job = _load_scheduler_job(
+        session, tenant_id=tenant.id, job_type="timer_start"
+    )
+    assert (
+        scheduler_job.payload_json["timer_task"]["task_spec_name"]
+        == "StartEvent_timer_or_signal"
+    )
+    scheduler_job.run_at = datetime.fromtimestamp(0, UTC)
+    scheduler_job.payload_json = {
+        **scheduler_job.payload_json,
+        "timer_task": {
+            **scheduler_job.payload_json["timer_task"],
+            "event_value": {
+                "cycles": 3,
+                "next": "1970-01-01T00:00:00+00:00",
+                "duration": 300.0,
+            },
+            "run_at_in_seconds": 0,
+        },
+    }
+    session.flush()
+
+    for _ in range(2):
+        api.run_due_scheduler_jobs(
+            session,
+            now=datetime.fromtimestamp(0, UTC),
+            worker_id="inline-multiple-timer-worker",
+            tenant_id=tenant.id,
+        )
+    session.expire_all()
+
+    process_instances = api.execute_query(
+        session,
+        api.ListProcessInstancesQuery(tenant_id=tenant.id),
+    )
+    human_tasks = list(session.scalars(select(WorkItemModel)).all())
+    assert len(process_instances) == 1
+    assert [task.task_name for task in human_tasks] == ["Task_1"]
+    rescheduled = _load_scheduler_job(
+        session, tenant_id=tenant.id, job_type="timer_start"
+    )
+    assert rescheduled.run_at.timestamp() == 300
+
+
 def test_unbounded_timer_start_cycle_keeps_rescheduling_after_multiple_fires(
     session: Session,
 ) -> None:

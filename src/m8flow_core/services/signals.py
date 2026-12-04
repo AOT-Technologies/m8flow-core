@@ -329,6 +329,8 @@ def _start_signal_instance(
         occurred_at=timestamp,
     )
     bind_signal_runtime(session, instance, workflow, timestamp)
+    # Conditions must not be evaluated by the root's first run.
+    runtime._cancel_conditional_starts(workflow, manual=False)
     # Activate only the selected top-level start; unrelated starts must not run.
     root = workflow.task_tree
     root.run()
