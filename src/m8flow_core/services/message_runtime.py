@@ -15,8 +15,11 @@ from SpiffWorkflow.spiff.serializer.event_definition import (
 )
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 
+from m8flow_core.services.error_escalation_runtime import (
+    EventSubprocessStartEventParser,
+)
 from m8flow_core.services.message_model import MessageCatch, message_catch_for_node
-from m8flow_core.services.signal_runtime import SignalCatchParser
+from m8flow_core.services.signal_runtime import SignalBoundaryParser, SignalCatchParser
 
 _PAYLOAD_KEY = "m8f_message_payload"
 
@@ -68,7 +71,9 @@ class RuntimeMessageConverter(MessageEventDefinitionConverter):
         return data
 
 
-class MessageCatchParser(SignalCatchParser):
+class _ManagedMessageParserMixin:
+    process_parser: Any
+
     def parse_message_event(self, node: Any) -> Any:
         catch = message_catch_for_node(
             self.process_parser.parser.message_catches,
@@ -76,4 +81,16 @@ class MessageCatchParser(SignalCatchParser):
         )
         if catch is not None:
             return RuntimeMessageDefinition.from_catch(catch)
-        return super().parse_message_event(node)
+        return super().parse_message_event(node)  # type: ignore[misc]
+
+
+class MessageCatchParser(_ManagedMessageParserMixin, SignalCatchParser):
+    pass
+
+
+class MessageBoundaryParser(_ManagedMessageParserMixin, SignalBoundaryParser):
+    pass
+
+
+class MessageStartParser(_ManagedMessageParserMixin, EventSubprocessStartEventParser):
+    pass
