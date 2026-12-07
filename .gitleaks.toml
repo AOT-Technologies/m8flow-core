@@ -55,3 +55,14 @@ paths = [
   '''^sample_app/\.uv-cache/''',
   '''^sample_app/\.venv/''',
 ]
+
+[[allowlists]]
+description = "BPMN correlation-key identifier in the original receive-task sample and regression tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''^tests/fixtures/receive_tasks/row47-receive-task-correlation\.bpmn$''',
+  '''^tests/test_receive_tasks\.py$''',
+]
+regexTarget = "secret"
+regexes = ['''^CorrelationKey_row47$''']
