@@ -327,13 +327,34 @@ instance = api.execute_command(session, command)
 SpiffWorkflow runs the resolved child as a nested workflow. Its snapshot is
 stored with the parent instance, including while the child waits for a human
 task, so normal task completion resumes the parent without requiring the
-resolver again. Spiff's BPMN input/output specifications control data copied
-into and out of the child; absent child input/output specifications, Spiff
-copies all task data. A child failure fails the parent workflow, and cancelling
-the call activity cancels its running child. Child human tasks belong to the
-parent instance and use the parent definition's lane assignment properties;
-separate child instance IDs and child-specific assignment properties aren't
-modeled.
+resolver again. Standard BPMN `dataInputAssociation` and
+`dataOutputAssociation` mappings on a call activity are applied independently:
+when present, each direction transfers only associated values. The call
+activity input/output names must each match exactly one called-process
+`dataInput`/`dataOutput` name. Supported associations have one source and one
+target. Parent endpoints may be process properties, data-object references, or
+process-level `dataInput` items as input sources and `dataOutput` items as
+output targets, provided they belong to the corresponding process I/O sets.
+Process I/O values use their BPMN IDs as workflow data keys. Data-store
+references, assignments, and transformations are rejected as unsupported.
+Set-to-set references are
+validated on the call activity and on called-process I/O specs used by mapped
+directions; links must agree when both ends declare them. Selecting among
+multiple alternative input or output sets is not supported when that direction
+has explicit mappings.
+
+For compatibility, a direction with no standard associations keeps the
+existing implicit Spiff behavior. That behavior may use the called process's
+input/output specifications to select values, or copy all task data when the
+corresponding specification is absent. This is transitional behavior; moving
+existing models to explicit mappings and strict no-mapping semantics is
+deferred. It does not provide full Camunda 7 call-activity compatibility, and
+Camunda extension elements such as `camunda:in`, `camunda:out`, binding, and
+version tags aren't covered. A child failure fails the parent workflow, and
+cancelling the call activity cancels its running child. Child human tasks
+belong to the parent instance and use the parent definition's lane assignment
+properties; separate child instance IDs and child-specific assignment
+properties aren't modeled.
 
 ### `InitializeProcessInstanceWorkflowCommand`
 

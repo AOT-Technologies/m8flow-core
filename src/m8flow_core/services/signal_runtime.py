@@ -137,14 +137,55 @@ def scope_key(scope: Any) -> str:
     return str(scope.parent_task_id) if scope.parent_task_id else "root"
 
 
-def event_starts(workflow: Any, scope: Any) -> list[tuple[str, Any]]:
+def event_starts(
+    workflow: Any, scope: Any, definition_type: type = SignalEventDefinition
+) -> list[tuple[str, Any]]:
     result = []
     for name in scope.spec.start.trigger_specs:
         spec = workflow.subprocess_specs[name]
         for start in spec.bpmn_start_events:
-            if isinstance(start.event_definition, SignalEventDefinition):
+            if isinstance(start.event_definition, definition_type):
                 result.append((name, start))
     return result
+
+
+def trigger_event_subprocess(
+    workflow: Any, scope: Any, name: str, start_spec: Any, interrupting: bool
+) -> Any:
+    """Start event subprocess ``name`` in ``scope``; return its waiting start task."""
+    child_id = scope.spec.start.trigger_wf(scope.task_tree, name)
+    child = workflow.subprocesses[child_id]
+    start = child.get_next_task(spec_name=start_spec.name, state=TaskState.WAITING)
+    if start is None:
+        return None
+    if interrupting:
+        # Cancel competing execution, preserving the newly created handler.
+        for task in list(scope.tasks.values()):
+            if task.id != child_id and task.state in (
+                TaskState.READY,
+                TaskState.WAITING,
+                TaskState.STARTED,
+            ):
+                task.cancel()
+        # Cancelling the main branch can remove its predicted end join.
+        # The handler must then own a continuation to that scope's end.
+        unfinished_end = scope.get_tasks(
+            spec_name=scope.spec.end.name,
+            state=TaskState.NOT_FINISHED_MASK,
+        )
+        if not unfinished_end:
+            handler = workflow.get_task_from_id(child_id)
+            handler.task_spec._predict(handler, mask=TaskState.NOT_FINISHED_MASK)
+    return start
+
+
+def rearm_boundary(task: Any) -> None:
+    """Keep a non-interrupting boundary listening after it caught an event."""
+    if isinstance(task.task_spec, BoundaryEvent) and not task.task_spec.cancel_activity:
+        listener = task.parent._add_child(task.task_spec, TaskState.WAITING)
+        listener.data.update(task.data)
+        listener.task_spec._predict(listener, mask=TaskState.NOT_FINISHED_MASK)
+        listener.task_spec._update(listener)
 
 
 def interrupting_starts(xml: str | bytes | None) -> dict[str, bool]:
@@ -181,29 +222,11 @@ def deliver_to_subscription(
         if match is None:
             return False
         name, start_spec = match
-        child_id = scope.spec.start.trigger_wf(scope.task_tree, name)
-        child = workflow.subprocesses[child_id]
-        start = child.get_next_task(spec_name=start_spec.name, state=TaskState.WAITING)
+        start = trigger_event_subprocess(
+            workflow, scope, name, start_spec, interrupts.get(start_spec.name, True)
+        )
         if start is None:
             return False
-        if interrupts.get(start_spec.name, True):
-            # Cancel competing execution, preserving the newly created handler.
-            for task in list(scope.tasks.values()):
-                if task.id != child_id and task.state in (
-                    TaskState.READY,
-                    TaskState.WAITING,
-                    TaskState.STARTED,
-                ):
-                    task.cancel()
-            # Cancelling the main branch can remove its predicted end join.
-            # The handler must then own a continuation to that scope's end.
-            unfinished_end = scope.get_tasks(
-                spec_name=scope.spec.end.name,
-                state=TaskState.NOT_FINISHED_MASK,
-            )
-            if not unfinished_end:
-                handler = workflow.get_task_from_id(child_id)
-                handler.task_spec._predict(handler, mask=TaskState.NOT_FINISHED_MASK)
         event = BpmnEvent(start.task_spec.event_definition, payload=payload)
         start.task_spec.catch(start, event)
         start.task_spec._update(start)
@@ -235,11 +258,7 @@ def deliver_to_subscription(
     event = BpmnEvent(signal_definition, payload=payload)
     task.task_spec.catch(task, event)
     task.task_spec._update(task)
-    if isinstance(task.task_spec, BoundaryEvent) and not task.task_spec.cancel_activity:
-        listener = task.parent._add_child(task.task_spec, TaskState.WAITING)
-        listener.data.update(task.data)
-        listener.task_spec._predict(listener, mask=TaskState.NOT_FINISHED_MASK)
-        listener.task_spec._update(listener)
+    rearm_boundary(task)
     return True
 
 

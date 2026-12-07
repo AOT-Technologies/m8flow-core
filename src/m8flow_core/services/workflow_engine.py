@@ -12,6 +12,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from SpiffWorkflow.bpmn.parser.util import full_tag
+from SpiffWorkflow.bpmn.parser.ValidationException import (
+    ValidationException as SpiffValidationException,
+)
 from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
 from SpiffWorkflow.bpmn.script_engine.python_environment import TaskDataEnvironment
 from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
@@ -35,6 +38,11 @@ from m8flow_core.services.call_activities import (
     CallActivityDefinition,
     CallActivityResolver,
 )
+from m8flow_core.services.call_activity_mappings import (
+    MappedCallActivity,
+    MappedCallActivityConverter,
+    MappedCallActivityParser,
+)
 from m8flow_core.services.collaboration_events import (
     CollaborationCatchDefinition,
     CollaborationThrowDefinition,
@@ -56,12 +64,13 @@ from m8flow_core.services.data_stores import (
     bind_data_store_specs,
 )
 from m8flow_core.services.error_escalation_runtime import (
-    EventSubprocessStartEventParser,
     install_scoped_error_escalation_throw,
 )
 from m8flow_core.services.message_model import MessageCatch, read_message_catches
 from m8flow_core.services.message_runtime import (
+    MessageBoundaryParser,
     MessageCatchParser,
+    MessageStartParser,
     RuntimeMessageConverter,
     RuntimeMessageDefinition,
 )
@@ -92,6 +101,7 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
             CompensationEnd: CompensationEventConverter,
             TransactionCancelEnd: EventConverter,
             RuntimeMessageDefinition: RuntimeMessageConverter,
+            MappedCallActivity: MappedCallActivityConverter,
         }
     ),
     version=_WORKFLOW_STATE_SERIALIZER_VERSION,
@@ -121,9 +131,19 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
                 full_tag("intermediateCatchEvent")
             ][1],
         ),
+        full_tag("boundaryEvent"): (
+            MessageBoundaryParser,
+            CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[full_tag("boundaryEvent")][
+                1
+            ],
+        ),
         full_tag("startEvent"): (
-            EventSubprocessStartEventParser,
+            MessageStartParser,
             CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[full_tag("startEvent")][1],
+        ),
+        full_tag("callActivity"): (
+            MappedCallActivityParser,
+            MappedCallActivity,
         ),
     }
 
@@ -302,10 +322,20 @@ def _build_workflow(
             _coerce_xml_bytes(dmn_xml),
             filename="runtime-workflow.dmn",
         )
-    spec = parser.get_spec(selected_process_id)
+    try:
+        spec = parser.get_spec(selected_process_id)
+    except SpiffValidationException as exc:
+        cause: BaseException | None = exc.__context__
+        while cause is not None:
+            if isinstance(cause, CallActivityResolutionError):
+                raise cause from exc
+            cause = cause.__cause__ or cause.__context__
+        raise
     subprocess_specs = parser.get_subprocess_specs(selected_process_id)
     if collaboration:
-        _bind_collaboration_events(spec, selected_process_id, collaboration)
+        _bind_collaboration_events(
+            spec, subprocess_specs, selected_process_id, collaboration
+        )
     bind_data_store_specs(
         [spec, *subprocess_specs.values()], data_store_session, service_task_context
     )
@@ -336,7 +366,10 @@ def _build_workflow(
 
 
 def _bind_collaboration_events(
-    spec: Any, process_id: str, collaboration: Mapping[str, Any]
+    spec: Any,
+    subprocess_specs: Mapping[str, Any],
+    process_id: str,
+    collaboration: Mapping[str, Any],
 ) -> None:
     for flow in collaboration["message_flows"]:
         if flow["target_kind"] is None:
@@ -353,7 +386,15 @@ def _bind_collaboration_events(
                     event.process_correlations,
                 )
         if flow["target_process_id"] == process_id:
-            catch = spec.task_specs.get(flow["target_ref"])
+            # Event subprocess starts live in the event subprocess's own spec.
+            catch = next(
+                (
+                    candidate.task_specs[flow["target_ref"]]
+                    for candidate in [spec, *subprocess_specs.values()]
+                    if flow["target_ref"] in candidate.task_specs
+                ),
+                None,
+            )
             if catch is not None:
                 catch.event_definition = CollaborationCatchDefinition(
                     catch.event_definition.name

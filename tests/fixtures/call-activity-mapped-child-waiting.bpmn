@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="mapped_waiting_child" targetNamespace="https://m8flow.example/bpmn">
+  <bpmn:process id="child_process" name="Mapped child" isExecutable="true">
+    <bpmn:ioSpecification>
+      <bpmn:dataInput id="child_patient_name" name="patientName" />
+      <bpmn:dataOutput id="child_patient_id" name="patientId" />
+      <bpmn:inputSet id="child_inputs"><bpmn:dataInputRefs>child_patient_name</bpmn:dataInputRefs></bpmn:inputSet>
+      <bpmn:outputSet id="child_outputs"><bpmn:dataOutputRefs>child_patient_id</bpmn:dataOutputRefs></bpmn:outputSet>
+    </bpmn:ioSpecification>
+    <bpmn:startEvent id="child_start" />
+    <bpmn:userTask id="child_wait" name="Child approval" />
+    <bpmn:scriptTask id="child_transform" name="Transform input"><bpmn:script>child_patient_id = child_patient_name + "_approved"</bpmn:script></bpmn:scriptTask>
+    <bpmn:endEvent id="child_end" />
+    <bpmn:sequenceFlow id="mapped_1" sourceRef="child_start" targetRef="child_wait" />
+    <bpmn:sequenceFlow id="mapped_2" sourceRef="child_wait" targetRef="child_transform" />
+    <bpmn:sequenceFlow id="mapped_3" sourceRef="child_transform" targetRef="child_end" />
+  </bpmn:process>
+</bpmn:definitions>
