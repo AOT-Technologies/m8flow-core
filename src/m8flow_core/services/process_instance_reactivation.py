@@ -36,6 +36,7 @@ from m8flow_core.services.process_instances import (
 )
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_runtime import (
+    refresh_resumed_instance_runtime,
     retry_errored_service_task_workflow_if_needed,
     sync_open_work_item_potential_owners,
 )
@@ -97,6 +98,7 @@ def resume_process_instance(
 
     refresh_instance_signal_subscriptions(session, process_instance, occurred_at)
     refresh_instance_messages(session, process_instance)
+    refresh_resumed_instance_runtime(session, process_instance, occurred_at)
     session.flush()
     return process_instance
 
