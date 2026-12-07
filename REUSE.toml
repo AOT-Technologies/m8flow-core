@@ -41,3 +41,9 @@ SPDX-License-Identifier = "Apache-2.0"
 path = [".python-version", "alembic/versions/.gitkeep"]
 SPDX-FileCopyrightText = "2026 AOT Technologies"
 SPDX-License-Identifier = "Apache-2.0"
+
+# Original receive-task sample forms, which use JSON without inline comments.
+[[annotations]]
+path = "tests/fixtures/receive_tasks/*.json"
+SPDX-FileCopyrightText = "2026 AOT Technologies"
+SPDX-License-Identifier = "Apache-2.0"

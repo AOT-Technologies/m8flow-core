@@ -1,0 +1,407 @@
+# SPDX-FileCopyrightText: 2026 AOT Technologies
+# SPDX-License-Identifier: Apache-2.0
+
+"""External receive-task delivery and maintenance of persisted legacy waits."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from m8flow_core import api
+from m8flow_core.message_upgrade import reindex_message_subscriptions
+from m8flow_core.models import (
+    MessageDeliveryReceiptModel,
+    MessageSubscriptionModel,
+    WorkItemModel,
+)
+from m8flow_core.services.message_model import read_message_catches
+from m8flow_core.services.workflow_engine import _restore_workflow
+from m8flow_core.services.workflow_state import _persist_workflow_recovery_state
+from test_signal_publication import deploy, seed_actor
+
+FIXTURES = Path(__file__).parent / "fixtures" / "receive_tasks"
+SIMPLE = (FIXTURES / "row47b-receive-task-simple.bpmn").read_text(encoding="utf-8")
+CORRELATED = (FIXTURES / "row47-receive-task-correlation.bpmn").read_text(
+    encoding="utf-8"
+)
+
+
+@pytest.fixture
+def actor(session):
+    return seed_actor(session, "receives")
+
+
+def start(session, actor, definition, order=None):
+    instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=actor[0],
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=actor[1],
+        ),
+    )
+    if order is not None:
+        item = session.scalar(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instance.id
+            )
+        )
+        assert item is not None
+        api.execute_command(session, api.ClaimTaskCommand(actor[0], item.id, actor[1]))
+        api.execute_command(
+            session,
+            api.CompleteTaskCommand(
+                actor[0], item.id, actor[1], task_payload={"order_id": str(order)}
+            ),
+        )
+    assert instance.status == "waiting"
+    return instance
+
+
+def message(actor, delivery_id="payment", order=None, **selectors):
+    return api.CorrelateMessageCommand(
+        actor[0],
+        "row47b Payment received" if order is None else "row47 Payment received",
+        actor[1],
+        delivery_id,
+        {"payment": {"orderId": order, "amount": 300}},
+        **selectors,
+    )
+
+
+def data(instance):
+    return _restore_workflow(instance.workflow_state_json).data
+
+
+@pytest.mark.parametrize("correlated", [False, True], ids=["simple", "correlated"])
+def test_original_samples_receive_after_commit_and_restart(
+    engine, session, actor, correlated
+):
+    definition = deploy(session, actor, CORRELATED if correlated else SIMPLE)
+    assert definition.collaboration_metadata is None
+    first = start(session, actor, definition, 501 if correlated else None)
+    second = start(session, actor, definition, 502) if correlated else None
+    first_id, second_id = first.id, second.id if second else None
+    session.commit()
+    request = message(actor, order=502 if correlated else None)
+    with Session(engine) as restarted:
+        receipt = api.execute_command(restarted, request)
+        assert receipt.process_instance_id == (second_id if correlated else first_id)
+        instance = api.get_process_instance(
+            restarted,
+            tenant_id=actor[0],
+            process_instance_id=receipt.process_instance_id,
+        )
+        assert instance.status == "complete"
+        assert data(instance)["order_status"] == "Paid"
+        assert data(instance)["payment_details"] == request.payload
+        if correlated:
+            assert data(instance)["paid_amount"] == 300
+            assert (
+                api.get_process_instance(
+                    restarted, tenant_id=actor[0], process_instance_id=first_id
+                ).status
+                == "waiting"
+            )
+        restarted.commit()
+    with Session(engine) as restarted:
+        assert api.execute_command(restarted, request).process_instance_id == (
+            second_id if correlated else first_id
+        )
+        with pytest.raises(api.MessageDeliveryConflictError):
+            api.execute_command(restarted, replace(request, payload={"changed": True}))
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def test_missing_ambiguous_and_explicit_selectors(session, actor, correlated):
+    definition = deploy(session, actor, CORRELATED if correlated else SIMPLE)
+    order = 501 if correlated else None
+    first, second = [start(session, actor, definition, order) for _ in range(2)]
+    request = message(actor, order=order)
+    with pytest.raises(api.AmbiguousMessageCorrelationError):
+        api.execute_command(session, request)
+    with pytest.raises(api.NotFoundError):
+        api.execute_command(
+            session, replace(request, process_definition_id=definition.id + 1)
+        )
+    with pytest.raises(api.NotFoundError):
+        api.execute_command(session, replace(request, message_name="wrong"))
+    if correlated:
+        with pytest.raises(api.NotFoundError):
+            api.execute_command(
+                session, replace(request, payload={"payment": {"orderId": "501"}})
+            )
+        with pytest.raises(api.NotFoundError):
+            api.execute_command(
+                session, replace(request, payload={"payment": {"amount": 300}})
+            )
+    assert (
+        session.get(MessageDeliveryReceiptModel, (actor[0], request.delivery_id))
+        is None
+    )
+    receipt = api.execute_command(
+        session,
+        replace(
+            request, process_instance_id=second.id, process_definition_id=definition.id
+        ),
+    )
+    assert receipt.process_instance_id == second.id
+    assert first.status == "waiting"
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def test_delivery_rollback_and_tenant_lifecycle(engine, session, actor, correlated):
+    definition = deploy(session, actor, CORRELATED if correlated else SIMPLE)
+    order = 501 if correlated else None
+    instance = start(session, actor, definition, order)
+    instance_id = instance.id
+    other = seed_actor(session, "other-receives")
+    other_instance = start(
+        session,
+        other,
+        deploy(session, other, CORRELATED if correlated else SIMPLE),
+        order,
+    )
+    ids = {
+        "tenant_id": actor[0],
+        "process_instance_id": instance_id,
+        "user_id": actor[1],
+    }
+    api.execute_command(session, api.SuspendProcessInstanceCommand(**ids))
+    with pytest.raises(api.NotFoundError):
+        api.execute_command(session, message(actor, order=order))
+    api.execute_command(session, api.ResumeProcessInstanceCommand(**ids))
+    before_status = instance.status
+    session.commit()
+    with Session(engine) as worker:
+        assert (
+            api.execute_command(worker, message(actor, order=order)).process_instance_id
+            == instance_id
+        )
+        worker.rollback()
+    session.expire_all()
+    assert instance.status == before_status
+    assert session.get(MessageDeliveryReceiptModel, (actor[0], "payment")) is None
+    assert (
+        api.execute_command(session, message(actor, order=order)).process_instance_id
+        == instance_id
+    )
+    assert other_instance.status == "waiting"
+    with pytest.raises(api.NotFoundError):
+        api.execute_command(
+            session,
+            message(actor, "foreign", order, process_instance_id=other_instance.id),
+        )
+    assert (
+        api.execute_command(session, message(other, order=order)).process_instance_id
+        == other_instance.id
+    )
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+@pytest.mark.parametrize("same_id", [False, True])
+def test_concurrent_delivery_consumes_one_activation(
+    engine, session, actor, correlated, same_id
+):
+    instance_id = start(
+        session,
+        actor,
+        deploy(session, actor, CORRELATED if correlated else SIMPLE),
+        501 if correlated else None,
+    ).id
+    session.commit()
+    barrier = Barrier(2)
+
+    def deliver(delivery_id):
+        with Session(engine) as worker, worker.begin():
+            barrier.wait(timeout=10)
+            try:
+                return api.execute_command(
+                    worker, message(actor, delivery_id, 501 if correlated else None)
+                ).process_instance_id
+            except api.NotFoundError:
+                return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(deliver, "first")
+        second = pool.submit(deliver, "first" if same_id else "second")
+        accepted = [
+            result
+            for result in (first.result(timeout=20), second.result(timeout=20))
+            if result is not None
+        ]
+    assert accepted == [instance_id] * (2 if same_id else 1)
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+@pytest.mark.parametrize("lifecycle", ["waiting", "suspended", "terminated"])
+def test_legacy_receive_recovery_preserves_snapshot_and_completed_work(
+    session, actor, correlated, lifecycle
+):
+    instance = start(
+        session,
+        actor,
+        deploy(session, actor, CORRELATED if correlated else SIMPLE),
+        501 if correlated else None,
+    )
+    ids = {
+        "tenant_id": actor[0],
+        "process_instance_id": instance.id,
+        "user_id": actor[1],
+    }
+    if lifecycle == "suspended":
+        api.execute_command(session, api.SuspendProcessInstanceCommand(**ids))
+    elif lifecycle == "terminated":
+        api.execute_command(session, api.TerminateProcessInstanceCommand(**ids))
+    workflow = _restore_workflow(instance.workflow_state_json)
+    event = workflow.spec.task_specs["Task_receive"].event_definition
+    workflow.spec.task_specs["Task_receive"].event_definition = MessageEventDefinition(
+        event.name, message_var=event.message_var
+    )
+    states = {str(task.id): task.state for task in workflow.get_tasks()}
+    _persist_workflow_recovery_state(session, instance, workflow)
+    session.execute(
+        delete(MessageSubscriptionModel).where(
+            MessageSubscriptionModel.m8f_tenant_id == actor[0]
+        )
+    )
+    session.flush()
+    work = [
+        (item.id, item.completed)
+        for item in session.scalars(select(WorkItemModel)).all()
+    ]
+    assert reindex_message_subscriptions(session, "another-tenant") == 0
+    assert reindex_message_subscriptions(session, actor[0]) == (
+        0 if lifecycle == "terminated" else 1
+    )
+    assert reindex_message_subscriptions(session, actor[0]) == 0
+    assert instance.status == lifecycle
+    restored = _restore_workflow(instance.workflow_state_json)
+    assert {str(task.id): task.state for task in restored.get_tasks()} == states
+    assert [
+        (item.id, item.completed)
+        for item in session.scalars(select(WorkItemModel)).all()
+    ] == work
+    subscriptions = session.scalars(select(MessageSubscriptionModel)).all()
+    assert len(subscriptions) == (1 if lifecycle == "waiting" else 0)
+    if lifecycle == "terminated":
+        return
+    if lifecycle == "suspended":
+        api.execute_command(session, api.ResumeProcessInstanceCommand(**ids))
+    assert (
+        api.execute_command(
+            session, message(actor, order=501 if correlated else None)
+        ).outcome
+        == "delivered"
+    )
+    assert instance.status == "complete"
+
+
+@pytest.mark.parametrize(
+    "source, old, new, error",
+    [
+        (
+            SIMPLE,
+            'messageRef="Message_row47b"',
+            'messageRef="missing"',
+            "Unknown BPMN message",
+        ),
+        (SIMPLE, 'messageRef="Message_row47b"', "", "reference is missing"),
+        (
+            SIMPLE,
+            "<bpmn:receiveTask ",
+            '<bpmn:receiveTask instantiate="true" ',
+            "Instantiating",
+        ),
+        (
+            SIMPLE,
+            '<bpmn:startEvent id="Start_47b"',
+            '<bpmn:eventBasedGateway id="Start_47b"',
+            "gateways",
+        ),
+        (CORRELATED, "<bpmn:dataPath>order_id</bpmn:dataPath>", "", "dataPath"),
+        (
+            CORRELATED,
+            'correlationKeyRef="CorrelationKey_row47"',
+            'correlationKeyRef="missing"',
+            "key",
+        ),
+        (
+            CORRELATED,
+            '<bpmn:correlationSubscription correlationKeyRef="CorrelationKey_row47">',
+            '<bpmn:correlationSubscription correlationKeyRef="missing">',
+            "key",
+        ),
+    ],
+)
+def test_invalid_receive_contracts_fail_validation(source, old, new, error):
+    with pytest.raises(api.ValidationError, match=error):
+        api.validate_message_bpmn(source.replace(old, new, 1))
+
+
+def test_partial_correlation_is_not_treated_as_uncorrelated():
+    from lxml import etree
+
+    root = etree.fromstring(CORRELATED.encode())
+    ns = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
+    subscription = next(root.iter(ns + "correlationSubscription"))
+    subscription.getparent().remove(subscription)
+    with pytest.raises(api.ValidationError, match="complete correlation declarations"):
+        read_message_catches(etree.tostring(root))
+
+
+def test_receive_task_retains_payload_when_downstream_script_retries(session, actor):
+    xml = SIMPLE.replace(
+        "order_status = &quot;Paid&quot;",
+        "assert approved\norder_status = &quot;Paid&quot;",
+    )
+    instance = start(session, actor, deploy(session, actor, xml))
+    request = message(actor)
+    assert api.execute_command(session, request).outcome == "workflow_error"
+    assert instance.status == "error"
+    api.execute_command(
+        session,
+        api.UpsertProcessInstanceMetadataCommand(
+            tenant_id=actor[0],
+            process_instance_id=instance.id,
+            key="approved",
+            value="true",
+            updated_at=instance.updated_at,
+        ),
+    )
+    api.execute_command(
+        session, api.RetryProcessInstanceCommand(actor[0], instance.id, actor[1])
+    )
+    assert instance.status == "complete"
+    assert data(instance)["payment_details"] == request.payload
+    assert api.execute_command(session, request).outcome == "workflow_error"
+
+
+def test_receive_task_preserves_spiff_task_scripts(session, actor):
+    xml = SIMPLE.replace(
+        "<spiffworkflow:messageVariable>payment_details</spiffworkflow:messageVariable>",
+        "<spiffworkflow:messageVariable>payment_details</spiffworkflow:messageVariable>"
+        "<spiffworkflow:postScript>"
+        'received_amount = payment_details["payment"]["amount"]'
+        "</spiffworkflow:postScript>",
+    )
+    instance = start(session, actor, deploy(session, actor, xml))
+    assert api.execute_command(session, message(actor)).outcome == "delivered"
+    assert data(instance)["received_amount"] == 300
+
+
+def test_orphan_correlation_binding_is_not_an_uncorrelated_receive():
+    xml = SIMPLE.replace(
+        "</bpmn:definitions>",
+        '<bpmn:correlationPropertyBinding correlationPropertyRef="missing">'
+        "<bpmn:dataPath>order_id</bpmn:dataPath></bpmn:correlationPropertyBinding>"
+        "</bpmn:definitions>",
+    )
+    with pytest.raises(api.ValidationError, match="complete correlation declarations"):
+        api.validate_message_bpmn(xml)

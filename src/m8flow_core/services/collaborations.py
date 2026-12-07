@@ -115,7 +115,10 @@ def read_collaboration(source: bytes) -> dict[str, Any] | None:
             _BPMN + "correlationSubscription"
         )
         is not None
-        and process.find(f".//{_BPMN}messageEventDefinition") is not None
+        and (
+            process.find(f".//{_BPMN}messageEventDefinition") is not None
+            or process.find(f".//{_BPMN}receiveTask") is not None
+        )
     ):
         # A single process can model an external sender as a black-box pool.
         # The single-process import path validates its external correlation.

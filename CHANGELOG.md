@@ -18,6 +18,12 @@ and what each version part means.
 
 ### Fixed
 
+- Non-instantiating Receive Tasks now register durable external-message waits,
+  with optional BPMN correlation keys and task-level payload variables. Models
+  with one executable receiver and a black-box sender import as single-process
+  definitions. The tenant-scoped message maintenance command also upgrades
+  compatible legacy Receive Task snapshots without replaying workflow steps.
+
 - Collaboration imports now accept caller-owned `process_xml_digest` values,
   allowing hosts to deploy independent models and releases with identical BPMN
   source. Imports still default to the source SHA-256 and reject conflicting

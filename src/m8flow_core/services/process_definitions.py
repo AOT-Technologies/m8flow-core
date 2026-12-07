@@ -83,7 +83,10 @@ def import_bpmn_process_definition(
     parser_source = (
         collaboration_parser_source(source_bytes) if collaboration else source_bytes
     )
-    if collaboration is None and "messageEventDefinition" in source_bpmn_xml_text:
+    if collaboration is None and (
+        "messageEventDefinition" in source_bpmn_xml_text
+        or "receiveTask" in source_bpmn_xml_text
+    ):
         validate_message_bpmn(source_bpmn_xml_text)
     participant_ids = collaboration["executable_process_ids"] if collaboration else None
     process_ids = _validate_bpmn_source(

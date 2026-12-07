@@ -733,7 +733,10 @@ def _prepare_process_instance_from_definition(
 ) -> tuple[ProcessInstanceModel, str]:
     # Publications, receipts and signal instances share the caller's transaction.
     source = process_definition.source_bpmn_xml or ""
-    if "signalEventDefinition" in source or "messageEventDefinition" in source:
+    if any(
+        tag in source
+        for tag in ("signalEventDefinition", "messageEventDefinition", "receiveTask")
+    ):
         return _prepare_process_instance_from_definition_in_session(
             session,
             tenant_id=tenant_id,

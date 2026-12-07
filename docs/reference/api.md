@@ -68,7 +68,15 @@ with the same arguments, such as `api.claim_task(...)` or
 
 ### CorrelateMessageCommand
 
-External message correlation serves catches in single-process definitions.
+External message correlation serves catches and non-instantiating Receive Tasks
+in single-process definitions. A Receive Task references a named BPMN message
+through `messageRef` and may declare a correlation key using the same bindings
+and retrieval paths as message events. With no correlation declarations, a
+Receive Task matches by exact message name and optional definition/instance
+selectors. More than one eligible task is ambiguous; delivery never broadcasts.
+The task-level `spiffworkflow:messageVariable` receives the complete payload.
+Instantiating Receive Tasks and Receive Tasks after event-based gateways are
+rejected. The command fields and error types below are unchanged.
 
 | Field | Type | Required |
 |---|---|---|

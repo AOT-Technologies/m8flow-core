@@ -27,6 +27,26 @@ Pass initial context through process submission metadata or set it inside
 the workflow before the catch. A catch can optionally use Spiff's
 `messageVariable` to expose the delivered JSON object to the continuing path.
 
+## Receive Tasks
+
+A non-instantiating `receiveTask` can use the same correlation declarations as
+an Intermediate Message Catch Event. Set `messageRef` on the task itself;
+`messageEventDefinition` is not needed. One executable receiver and an external
+black-box sender pool still form a single-process definition.
+
+A Receive Task can also omit correlation declarations. In that case the message
+name must identify exactly one eligible waiting task within the tenant, after
+applying any definition/instance selectors. Multiple waits return an ambiguity
+error; use `process_instance_id` to select one. Invalid or partial correlation
+declarations are rejected rather than treated as an uncorrelated wait.
+
+Place `spiffworkflow:messageVariable` in the Receive Task's `extensionElements`
+to expose the entire incoming payload to subsequent steps. See the original
+[simple](../../tests/fixtures/receive_tasks/row47b-receive-task-simple.bpmn) and
+[correlated](../../tests/fixtures/receive_tasks/row47-receive-task-correlation.bpmn)
+fixtures. Instantiating Receive Tasks and Receive Tasks after an event-based
+gateway are unsupported. Messages are not buffered before the task waits.
+
 ## Deliver from an application
 
 ```python
@@ -68,4 +88,8 @@ python -m m8flow_core.message_upgrade TENANT_ID
 ```
 
 The command reindexes compatible waits using their stored model and workflow
-snapshot. It is safe to rerun and does not execute workflow tasks.
+snapshot, including legacy Receive Tasks. It preserves task GUIDs and completed
+work and is safe to rerun. Suspended instances are upgraded without becoming
+eligible until resumed; terminal instances are left untouched. It does not
+execute workflow tasks. Stop all workflow writers and run it separately for
+each tenant after deploying the fixed core release.

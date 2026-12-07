@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from m8flow_core.db import build_engine
@@ -44,9 +44,14 @@ def reindex_message_subscriptions(session: Session, tenant_id: str) -> int:
             instance_model.status.in_(
                 ("waiting", "user_input_required", "running", "suspended")
             ),
-            definition_model.properties_json[SOURCE_BPMN_XML_PROPERTY_KEY]
-            .as_string()
-            .contains("messageEventDefinition"),
+            or_(
+                definition_model.properties_json[SOURCE_BPMN_XML_PROPERTY_KEY]
+                .as_string()
+                .contains("messageEventDefinition"),
+                definition_model.properties_json[SOURCE_BPMN_XML_PROPERTY_KEY]
+                .as_string()
+                .contains("receiveTask"),
+            ),
         )
         .order_by(instance_model.id)
     ).all()
@@ -69,7 +74,9 @@ def reindex_message_subscriptions(session: Session, tenant_id: str) -> int:
         changed = False
         for spec in [workflow.spec, *workflow.subprocess_specs.values()]:
             for task_spec in spec.task_specs.values():
-                catch = catches.get((workflow.spec.name, task_spec.name))
+                catch = catches.get((spec.name, task_spec.name)) or catches.get(
+                    (workflow.spec.name, task_spec.name)
+                )
                 event = getattr(task_spec, "event_definition", None)
                 if catch is not None and type(event) is MessageEventDefinition:
                     task_spec.event_definition = RuntimeMessageDefinition.from_catch(
