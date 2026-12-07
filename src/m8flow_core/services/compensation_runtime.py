@@ -173,6 +173,7 @@ class CompensationCoordinator:
             "scope_id": scope["scope_id"],
             "completion_sequence": self.state["sequence"],
             "handler_id": binding["handler_id"] if binding else None,
+            "handler_kind": binding.get("handler_kind") if binding else None,
             "handler_task_guid": None,
             "run_id": None,
             "throw_task_guid": None,
@@ -312,7 +313,14 @@ class CompensationCoordinator:
         )
         self.bind(handler)
         scope = self.state["scopes"][record["scope_id"]]
-        data = self.serializer.registry.restore(deepcopy(scope["data"]))
+        # Inline compensation uses the completed parent's immutable snapshot.
+        # Missing kind preserves the data semantics of existing boundary handlers.
+        snapshot = (
+            record["data"]
+            if record.get("handler_kind") == "event_subprocess"
+            else scope["data"]
+        )
+        data = self.serializer.registry.restore(deepcopy(snapshot))
         handler.data.update(deepcopy(data))
         handler.task_tree.data.update(data)
         self.handlers[record["source_task_guid"]] = handler

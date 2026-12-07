@@ -18,6 +18,12 @@ and what each version part means.
 
 ### Fixed
 
+- Embedded compensation event subprocesses now compile as private undo handlers,
+  register on parent completion, and execute with occurrence-specific snapshots.
+  Journal recovery, human/timer waits, retry, and caller-owned transactions are
+  preserved. Termination also closes handler work items created after the
+  instance task collection was loaded.
+
 - Collaboration imports now accept caller-owned `process_xml_digest` values,
   allowing hosts to deploy independent models and releases with identical BPMN
   source. Imports still default to the source SHA-256 and reject conflicting

@@ -1019,3 +1019,605 @@ def test_business_rule_handler_uses_dmn(session):
     instance_id, _ = start(session, xml, dmn=dmn)
     assert records(session, instance_id)[-1].status == "completed"
     assert not pending(session)
+
+
+EVENT_SUBPROCESS_FIXTURE = (
+    Path(__file__).parent
+    / "fixtures/compensation_event_subprocess"
+    / "row41-compensation-event-subprocess.bpmn"
+)
+
+
+def inline_compensation_xml(
+    *, wait: bool = True, target: bool = True, human: bool = False
+) -> str:
+    source = EVENT_SUBPROCESS_FIXTURE.read_text(encoding="utf-8")
+    if not wait:
+        source = source.replace(
+            'waitForCompletion="true" activityRef="Sub_payment"',
+            'waitForCompletion="false" activityRef="Sub_payment"',
+        )
+    if not target:
+        source = source.replace(' activityRef="Sub_payment"', "")
+    if human:
+        source = source.replace(
+            '<bpmn:scriptTask id="Evt_void" name="Void receipt">'
+            "<bpmn:script>undo_log.append(&quot;Void receipt&quot;)</bpmn:script>"
+            "</bpmn:scriptTask>",
+            '<bpmn:userTask id="Evt_void" name="Void receipt"/>',
+        )
+    return source
+
+
+def confirm_inline_order(session: Session, user_id: int, keep: str = "No") -> None:
+    item = next(item for item in pending(session) if item.task_title == "Confirm order")
+    api.execute_command(session, api.ClaimTaskCommand("comp", item.id, user_id))
+    api.execute_command(
+        session,
+        api.CompleteTaskCommand(
+            "comp", item.id, user_id, task_payload={"keep_order": keep}
+        ),
+    )
+
+
+def restored_compensation(session: Session, instance_id: int):
+    instance = api.execute_query(
+        session, api.GetProcessInstanceQuery("comp", instance_id)
+    )
+    return coordinator(_restore_workflow(instance.workflow_state_json))
+
+
+@pytest.mark.parametrize("keep", ["Yes", "No"])
+@pytest.mark.parametrize("target", [True, False])
+def test_inline_compensation_original_template(session, keep, target):
+    from SpiffWorkflow.util.task import TaskState
+
+    xml = inline_compensation_xml(target=target)
+    instance_id, user_id = start(session, xml)
+    [record] = records(session, instance_id)
+    assert record.activity_id == "Sub_payment"
+    assert record.status == "available"
+    assert record.handler_id == "Evt_comp"
+    assert not restored_compensation(session, instance_id).handlers
+    confirm_inline_order(session, user_id, keep)
+    instance = api.execute_query(
+        session, api.GetProcessInstanceQuery("comp", instance_id)
+    )
+    assert instance.status == "complete"
+    assert instance.bpmn_process_definition.source_bpmn_xml == xml
+    comp = restored_compensation(session, instance_id)
+    assert comp.workflow.data["undo_log"] == []
+    completed_ids = {
+        task.task_spec.bpmn_id
+        for task in comp.workflow.get_tasks(state=TaskState.COMPLETED)
+    }
+    assert ("End_undone" if keep == "No" else "End_ok") in completed_ids
+    assert ("End_ok" if keep == "No" else "End_undone") not in completed_ids
+    if keep == "No":
+        [handler] = comp.handlers.values()
+        assert handler.data["undo_log"] == ["Void receipt", "Refund card"]
+        assert records(session, instance_id)[0].status == "completed"
+    else:
+        assert not comp.handlers
+        assert records(session, instance_id)[0].status == "available"
+
+
+@pytest.mark.parametrize("wait", [True, False])
+@pytest.mark.parametrize("task_type", ["userTask", "manualTask", "task"])
+def test_inline_compensation_human_wait_survives_reload(engine, wait, task_type):
+    source = inline_compensation_xml(wait=wait, human=True).replace(
+        '<bpmn:userTask id="Evt_void"', f'<bpmn:{task_type} id="Evt_void"'
+    )
+    with Session(engine) as session:
+        instance_id, user_id = start(session, source)
+        confirm_inline_order(session, user_id)
+        assert [item.task_title for item in pending(session)] == ["Void receipt"]
+        assert records(session, instance_id)[0].status == "running"
+        session.commit()
+    with Session(engine) as session:
+        finish(session, user_id, "Void receipt")
+        comp = restored_compensation(session, instance_id)
+        assert comp.workflow.completed
+        assert not comp.pending
+        [handler] = comp.handlers.values()
+        assert handler.data["undo_log"] == ["Refund card"]
+        assert records(session, instance_id)[0].attempts == 1
+
+
+def test_inline_compensation_uses_completion_snapshot_and_stays_isolated(session):
+    xml = inline_compensation_xml().replace(
+        "undo_log.append(&quot;Void receipt&quot;)",
+        "assert card_charged is True; undo_log.append(&quot;Void receipt&quot;)",
+    )
+    instance_id, user_id = start(session, xml)
+    api.execute_command(
+        session,
+        api.UpsertProcessInstanceMetadataCommand(
+            "comp", instance_id, "card_charged", "current", datetime.now(UTC)
+        ),
+    )
+    confirm_inline_order(session, user_id)
+    comp = restored_compensation(session, instance_id)
+    [handler] = comp.handlers.values()
+    assert handler.data["card_charged"] is True
+    assert comp.workflow.data["card_charged"] == "current"
+    assert comp.workflow.data["undo_log"] == []
+
+
+def test_inline_compensation_failure_retry_retains_finished_steps(engine):
+    xml = inline_compensation_xml().replace(
+        "undo_log.append(&quot;Refund card&quot;)",
+        "assert repair == &quot;yes&quot;; undo_log.append(&quot;Refund card&quot;)",
+    )
+    with Session(engine) as session:
+        instance_id, user_id = start(session, xml)
+        with pytest.raises(api.CompensationExecutionError):
+            confirm_inline_order(session, user_id)
+        assert records(session, instance_id)[0].status == "failed"
+        session.commit()
+    with Session(engine) as session:
+        api.execute_command(
+            session,
+            api.UpsertProcessInstanceMetadataCommand(
+                "comp", instance_id, "repair", "yes", datetime.now(UTC)
+            ),
+        )
+        api.execute_command(
+            session, api.RetryProcessInstanceCommand("comp", instance_id, user_id)
+        )
+        [record] = records(session, instance_id)
+        assert record.status == "completed"
+        assert record.attempts == 2
+        [handler] = restored_compensation(session, instance_id).handlers.values()
+        assert handler.data["undo_log"] == ["Void receipt", "Refund card"]
+
+
+def test_inline_compensation_repeated_throw_is_a_noop(session):
+    xml = inline_compensation_xml().replace(
+        '<bpmn:endEvent id="End_undone" name="Payment undone" />',
+        '<bpmn:endEvent id="End_undone" name="Payment undone">'
+        '<bpmn:compensateEventDefinition activityRef="Sub_payment"/>'
+        "</bpmn:endEvent>",
+    )
+    instance_id, user_id = start(session, xml)
+    confirm_inline_order(session, user_id)
+    comp = restored_compensation(session, instance_id)
+    assert len(comp.handlers) == 1
+    assert len(comp.state["runs"]) == 2
+    assert records(session, instance_id)[0].attempts == 1
+
+
+def test_inline_compensation_nested_parent_and_explicit_handler_precedence(session):
+    xml = inline_compensation_xml()
+    # A child boundary handler must not run in addition to the inline handler.
+    xml = xml.replace(
+        '<bpmn:endEvent id="Sub_end" />',
+        '<bpmn:endEvent id="Sub_end" />'
+        '<bpmn:boundaryEvent id="receipt_boundary" attachedToRef="Sub_receipt" '
+        'cancelActivity="false"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>'
+        '<bpmn:association id="receipt_binding" sourceRef="receipt_'
+        'boundary" targetRef="undo_receipt"/>'
+        '<bpmn:scriptTask id="undo_receipt" isForCompensation="true">'
+        '<bpmn:script>raise AssertionError("implicit child must not'
+        ' execute")</bpmn:script>'
+        "</bpmn:scriptTask>",
+    )
+    from lxml import etree
+
+    root = etree.fromstring(xml.encode())
+    namespace = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
+    process = root.find(namespace + "process")
+    parent = process.find(namespace + "subProcess")
+    process.remove(parent)
+    outer = etree.SubElement(process, namespace + "subProcess", id="outer")
+    etree.SubElement(outer, namespace + "startEvent", id="outer_start")
+    outer.append(parent)
+    etree.SubElement(outer, namespace + "endEvent", id="outer_end")
+    for source, target in (
+        ("outer_start", "Sub_payment"),
+        ("Sub_payment", "outer_end"),
+    ):
+        etree.SubElement(
+            outer,
+            namespace + "sequenceFlow",
+            id="nested_" + source,
+            sourceRef=source,
+            targetRef=target,
+        )
+    for sequence in process.findall(namespace + "sequenceFlow"):
+        for ref in ("sourceRef", "targetRef"):
+            if sequence.get(ref) == "Sub_payment":
+                sequence.set(ref, "outer")
+    # Untargeted parent compensation traverses the outer subprocess's scope.
+    xml = etree.tostring(root).decode().replace(' activityRef="Sub_payment"', "")
+    instance_id, user_id = start(session, xml)
+    confirm_inline_order(session, user_id)
+    assert {r.activity_id: r.status for r in records(session, instance_id)} == {
+        "Sub_receipt": "available",
+        "Sub_payment": "completed",
+        "outer": "completed",
+    }
+    [handler] = restored_compensation(session, instance_id).handlers.values()
+    assert handler.data["undo_log"] == ["Void receipt", "Refund card"]
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement", "message"),
+    [
+        (
+            '<bpmn:startEvent id="Evt_start">',
+            '<bpmn:startEvent id="extra"/><bpmn:startEvent id="Evt_start">',
+            "exactly one start",
+        ),
+        (
+            '<bpmn:compensateEventDefinition waitForCompletion="true" /'
+            "></bpmn:startEvent>",
+            "<bpmn:compensateEventDefinition/><bpmn:signalEventDefiniti"
+            "on/></bpmn:startEvent>",
+            "one event definition",
+        ),
+        (
+            '<bpmn:sequenceFlow id="Flow_Task_confirm_Gateway_keep"',
+            '<bpmn:sequenceFlow id="external" sourceRef="Task_init41" t'
+            'argetRef="Evt_void"/>'
+            '<bpmn:sequenceFlow id="Flow_Task_confirm_Gateway_keep"',
+            "external sequence flows",
+        ),
+        (
+            '<bpmn:endEvent id="Evt_end" />',
+            '<bpmn:endEvent id="Evt_end"><bpmn:compensateEventDefinitio'
+            "n/></bpmn:endEvent>",
+            "Recursive compensation",
+        ),
+    ],
+)
+def test_inline_compensation_rejects_invalid_structure(original, replacement, message):
+    xml = inline_compensation_xml()
+    assert original in xml
+    with pytest.raises(api.ValidationError, match=message):
+        api.validate_compensation_bpmn(xml.replace(original, replacement))
+
+
+def test_inline_compensation_rejects_duplicate_and_boundary_handlers():
+    from lxml import etree
+
+    namespace = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
+    for boundary in (False, True):
+        root = etree.fromstring(inline_compensation_xml().encode())
+        process = root.find(namespace + "process")
+        parent = process.find(namespace + "subProcess")
+        if boundary:
+            event = etree.SubElement(
+                process,
+                namespace + "boundaryEvent",
+                id="boundary",
+                attachedToRef="Sub_payment",
+            )
+            etree.SubElement(event, namespace + "compensateEventDefinition")
+            etree.SubElement(
+                process,
+                namespace + "association",
+                id="association",
+                sourceRef="boundary",
+                targetRef="other_undo",
+            )
+            etree.SubElement(
+                process,
+                namespace + "userTask",
+                id="other_undo",
+                isForCompensation="true",
+            )
+        else:
+            handler = parent.find(namespace + "subProcess")
+            duplicate = etree.fromstring(etree.tostring(handler))
+            copied_ids = {
+                node.get("id"): node.get("id") + "_duplicate"
+                for node in duplicate.iter() if node.get("id")
+            }
+            for node in duplicate.iter():
+                for attribute in ("id", "sourceRef", "targetRef"):
+                    if node.get(attribute) in copied_ids:
+                        node.set(attribute, copied_ids[node.get(attribute)])
+            parent.append(duplicate)
+        with pytest.raises(
+            api.ValidationError, match="exactly one compensation handler"
+        ):
+            api.validate_compensation_bpmn(etree.tostring(root))
+
+
+def test_inline_compensation_root_handler_is_rejected():
+    from lxml import etree
+
+    namespace = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
+    root = etree.fromstring(inline_compensation_xml().encode())
+    process = root.find(namespace + "process")
+    parent = process.find(namespace + "subProcess")
+    handler = parent.find(namespace + "subProcess")
+    parent.remove(handler)
+    process.append(handler)
+    with pytest.raises(api.ValidationError, match="regular embedded subprocess"):
+        api.validate_compensation_bpmn(etree.tostring(root))
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_inline_compensation_excludes_unfinished_and_cancelled_parents(session, cancel):
+    xml = (
+        inline_compensation_xml()
+        .replace(
+            '<bpmn:endEvent id="Sub_end" />',
+            '<bpmn:userTask id="Sub_end" name="Hold payment"/>'
+            '<bpmn:endEvent id="payment_end"/>'
+            '<bpmn:sequenceFlow id="hold_end" sourceRef="Sub_end" targe'
+            'tRef="payment_end"/>',
+        )
+        .replace(
+            '<bpmn:userTask id="Task_confirm"',
+            '<bpmn:boundaryEvent id="timeout" attachedToRef="Sub_payment" '
+            f'cancelActivity="{str(cancel).lower()}"><bpmn:timerEventDefinition>'
+            "<bpmn:timeDate>2099-01-01T00:00:00Z</bpmn:timeDate>"
+            "</bpmn:timerEventDefinition></bpmn:boundaryEvent>"
+            '<bpmn:sequenceFlow id="timeout_flow" sourceRef="timeout" t'
+            'argetRef="Throw_comp"/>'
+            '<bpmn:userTask id="Task_confirm"',
+        )
+    )
+    instance_id, _ = start(session, xml)
+    assert not records(session, instance_id)
+    api.run_due_scheduler_jobs(
+        session, now=datetime(2099, 1, 1, tzinfo=UTC) + timedelta(seconds=1)
+    )
+    assert not records(session, instance_id)
+    assert not restored_compensation(session, instance_id).handlers
+    assert [item.task_title for item in pending(session)] == (
+        [] if cancel else ["Hold payment"]
+    )
+
+
+def test_inline_compensation_tracks_each_completed_parent_occurrence(session):
+    xml = (
+        inline_compensation_xml()
+        .replace(
+            "<bpmn:script>undo_log = []</bpmn:script>",
+            "<bpmn:script>undo_log = []; n = 0</bpmn:script>",
+        )
+        .replace("card_charged = True", "card_charged = True; n += 1")
+        .replace(
+            '<bpmn:sequenceFlow id="Flow_Sub_payment_Task_confirm" sour'
+            'ceRef="Sub_payment" targetRef="Task_confirm" />',
+            '<bpmn:exclusiveGateway id="cycle" default="exit"/>'
+            '<bpmn:sequenceFlow id="completed_parent" sourceRef="Sub_pa'
+            'yment" targetRef="cycle"/>'
+            '<bpmn:sequenceFlow id="again" sourceRef="cycle" targetRef="Sub_payment">'
+            "<bpmn:conditionExpression>n &lt; 2</bpmn:conditionExpressi"
+            "on></bpmn:sequenceFlow>"
+            '<bpmn:sequenceFlow id="exit" sourceRef="cycle" targetRef="Task_confirm"/>',
+        )
+    )
+    instance_id, user_id = start(session, xml)
+    assert len(records(session, instance_id)) == 2
+    confirm_inline_order(session, user_id)
+    comp = restored_compensation(session, instance_id)
+    assert [handler.data["n"] for handler in comp.handlers.values()] == [2, 1]
+    assert len({r.source_task_guid for r in records(session, instance_id)}) == 2
+    assert all(r.status == "completed" for r in records(session, instance_id))
+
+
+def test_inline_compensation_timer_wait_survives_restart(engine):
+    xml = inline_compensation_xml().replace(
+        '<bpmn:scriptTask id="Evt_void" name="Void receipt">'
+        "<bpmn:script>undo_log.append(&quot;Void receipt&quot;)</bp"
+        "mn:script></bpmn:scriptTask>",
+        '<bpmn:intermediateCatchEvent id="Evt_void"><bpmn:timerEventDefinition>'
+        "<bpmn:timeDate>2099-01-01T00:00:00Z</bpmn:timeDate>"
+        "</bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>",
+    )
+    with Session(engine) as session:
+        instance_id, user_id = start(session, xml)
+        confirm_inline_order(session, user_id)
+        assert records(session, instance_id)[0].status == "running"
+        assert not pending(session)
+        session.commit()
+    with Session(engine) as session:
+        assert (
+            api.run_due_scheduler_jobs(
+                session, now=datetime(2099, 1, 1, tzinfo=UTC) + timedelta(seconds=1)
+            )
+            == 1
+        )
+        comp = restored_compensation(session, instance_id)
+        assert comp.workflow.completed and not comp.pending
+        [handler] = comp.handlers.values()
+        assert handler.data["undo_log"] == ["Refund card"]
+
+
+def test_inline_compensation_lanes_tenants_and_lifecycle(session):
+    xml = inline_compensation_xml(wait=False, human=True).replace(
+        '<bpmn:startEvent id="Evt_start">',
+        '<bpmn:laneSet id="undo_lanes"><bpmn:lane id="undo_lane" name="Payments">'
+        "<bpmn:flowNodeRef>Evt_void</bpmn:flowNodeRef></bpmn:lane></bpmn:laneSet>"
+        '<bpmn:startEvent id="Evt_start">',
+    )
+    instance_id, user_id = start(
+        session, xml, properties={"lane_owners": {"Payments": ["operator"]}}
+    )
+    confirm_inline_order(session, user_id)
+    [item] = api.execute_query(session, api.GetPendingTasksQuery("comp", user_id))
+    assert item.lane_name == "Payments"
+    with pytest.raises(api.NotFoundError):
+        api.execute_query(
+            session, api.GetProcessInstanceCompensationsQuery("foreign", instance_id)
+        )
+    foreign = UserModel(
+        username="foreign",
+        service="foreign",
+        service_id="foreign",
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+    session.add(foreign)
+    session.flush()
+    with pytest.raises(api.AuthorizationError, match="does not belong to tenant"):
+        api.execute_command(session, api.ClaimTaskCommand("comp", item.id, foreign.id))
+    api.execute_command(
+        session, api.SuspendProcessInstanceCommand("comp", instance_id, user_id)
+    )
+    with pytest.raises(api.InvalidStateError, match="suspended"):
+        finish(session, user_id, "Void receipt")
+    api.execute_command(
+        session, api.ResumeProcessInstanceCommand("comp", instance_id, user_id)
+    )
+    api.execute_command(
+        session, api.TerminateProcessInstanceCommand("comp", instance_id, user_id)
+    )
+    assert not pending(session)
+    assert records(session, instance_id)[0].status == "cancelled"
+
+
+def test_inline_compensation_caller_owned_rollback(engine):
+    with Session(engine) as session:
+        instance_id, user_id = start(session, inline_compensation_xml())
+        session.commit()
+    with Session(engine) as session:
+        confirm_inline_order(session, user_id)
+        assert records(session, instance_id)[0].status == "completed"
+        session.rollback()
+    with Session(engine) as session:
+        assert records(session, instance_id)[0].status == "available"
+        assert [item.task_title for item in pending(session)] == ["Confirm order"]
+        confirm_inline_order(session, user_id)
+        [handler] = restored_compensation(session, instance_id).handlers.values()
+        assert handler.data["undo_log"] == ["Void receipt", "Refund card"]
+
+
+@pytest.mark.parametrize("inside", [True, False])
+def test_inline_compensation_rejects_misplaced_sequence_flows(inside):
+    from lxml import etree
+
+    namespace = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
+    root = etree.fromstring(inline_compensation_xml().encode())
+    handler = root.find(".//" + namespace + 'subProcess[@id="Evt_comp"]')
+    process = root.find(namespace + "process")
+    owner = handler if inside else process
+    source, target = (
+        ("Task_init41", "Task_confirm") if inside else ("Evt_void", "Evt_refund")
+    )
+    etree.SubElement(
+        owner,
+        namespace + "sequenceFlow",
+        id="misplaced",
+        sourceRef=source,
+        targetRef=target,
+    )
+    with pytest.raises(api.ValidationError, match="external sequence flows"):
+        api.validate_compensation_bpmn(etree.tostring(root))
+
+
+def test_inline_compensation_service_failure_keeps_idempotency_and_script_progress(
+    engine,
+):
+    class RefundConnector:
+        connector_key = "refund"
+
+        def __init__(self):
+            self.fail = True
+            self.keys = []
+
+        def list_commands(self):
+            return (api.ServiceTaskCommandDefinition("refund", "Run"),)
+
+        def execute(self, request):
+            self.keys.append(
+                request.context.metadata["compensation"]["idempotency_key"]
+            )
+            if self.fail:
+                raise RuntimeError("Refund provider unavailable")
+            return api.ServiceTaskResult(payload={"refunded": True})
+
+    from lxml import etree
+
+    namespace = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
+    spiff = "{http://spiffworkflow.org/bpmn/schema/1.0/core}"
+    root = etree.fromstring(inline_compensation_xml().encode())
+    task = root.find(".//" + namespace + 'scriptTask[@id="Evt_refund"]')
+    task.tag = namespace + "serviceTask"
+    task.remove(task.find(namespace + "script"))
+    extensions = etree.SubElement(task, namespace + "extensionElements")
+    operator = etree.SubElement(
+        extensions,
+        spiff + "serviceTaskOperator",
+        id="refund/Run",
+        resultVariable="refund_result",
+    )
+    etree.SubElement(operator, spiff + "parameters")
+    connector = RefundConnector()
+    with api.service_task_registry_scope(
+        api.ServiceTaskRegistry(connectors=(connector,))
+    ):
+        with Session(engine) as session:
+            instance_id, user_id = start(session, etree.tostring(root).decode())
+            with pytest.raises(api.ServiceTaskExecutionError):
+                confirm_inline_order(session, user_id)
+            assert records(session, instance_id)[0].status == "failed"
+            session.commit()
+        connector.fail = False
+        with Session(engine) as session:
+            api.execute_command(
+                session, api.RetryProcessInstanceCommand("comp", instance_id, user_id)
+            )
+            [record] = records(session, instance_id)
+            assert record.status == "completed" and record.attempts == 2
+            assert len(connector.keys) == 2 and connector.keys[0] == connector.keys[1]
+            [handler] = restored_compensation(session, instance_id).handlers.values()
+            assert handler.data["undo_log"] == ["Void receipt"]
+            assert handler.data["refund_result"] == {"refunded": True}
+
+
+def test_inline_compensation_business_rule_uses_dmn(session):
+    from lxml import etree
+
+    namespace = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
+    spiff = "{http://spiffworkflow.org/bpmn/schema/1.0/core}"
+    source = inline_compensation_xml().replace(
+        "card_charged = True", "card_charged = True; amount = 400"
+    )
+    root = etree.fromstring(source.encode())
+    task = root.find(".//" + namespace + 'scriptTask[@id="Evt_refund"]')
+    task.tag = namespace + "businessRuleTask"
+    task.remove(task.find(namespace + "script"))
+    extensions = etree.SubElement(task, namespace + "extensionElements")
+    decision = etree.SubElement(extensions, spiff + "calledDecisionId")
+    decision.text = "check_eligibility"
+    dmn = (Path(__file__).parent / "fixtures/check_eligibility.dmn").read_text(
+        encoding="utf-8"
+    )
+    instance_id, user_id = start(session, etree.tostring(root).decode(), dmn=dmn)
+    confirm_inline_order(session, user_id)
+    assert records(session, instance_id)[0].status == "completed"
+    assert restored_compensation(session, instance_id).workflow.completed
+
+
+def test_legacy_compensation_snapshot_without_handler_kind_still_runs():
+    import json
+
+    from SpiffWorkflow.util.task import TaskState
+
+    from m8flow_core.services.compensation_runtime import runtime_tasks
+
+    workflow = _build_workflow(bpmn_xml=saga(), dmn_xml=None, bpmn_process_id="saga")
+    coordinator(workflow).run()
+    payload = json.loads(_serialize_runtime_workflow(workflow))
+    state = payload["m8f_compensation"]
+    for record in state["records"].values():
+        record.pop("handler_kind", None)
+    for binding in state["bindings"].values():
+        binding.pop("handler_kind", None)
+    workflow = _restore_workflow(json.dumps(payload))
+    comp = coordinator(workflow)
+    for _ in range(4):
+        [task] = runtime_tasks(workflow, state=TaskState.READY, manual=True)
+        task.run()
+        comp.run()
+    assert workflow.completed and not comp.pending
+    assert all(
+        record["status"] == "completed" for record in comp.state["records"].values()
+    )

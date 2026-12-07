@@ -41,6 +41,36 @@ wait for a human task or timer. The instance remains active until both normal
 flow and compensation finish. Your application uses its existing task APIs
 and scheduler loop; no background worker is created by a throw.
 
+## Use a compensation event subprocess
+
+A regular embedded subprocess can contain one `subProcess` with
+`triggeredByEvent="true"` and exactly one compensation start event. Its undo
+body stays outside normal sequence flow; it does not run or delay the forward
+subprocess. Do not connect sequence flows across the handler boundary.
+
+When the containing subprocess completes, core records one eligible handler
+and an immutable snapshot of its data. A parent-scope compensation throw with
+`activityRef` naming that subprocess invokes the handler. An untargeted throw
+also selects eligible completed subprocesses. Incomplete or cancelled parents
+are ineligible, and another throw does not repeat consumed handlers. The
+handler replaces default child compensation; it cannot coexist with a
+compensation boundary handler on the same containing subprocess.
+
+The handler reads the containing occurrence's completion data even if normal
+flow has since changed it. Outputs stay in the saved handler data and do not
+overwrite main process data. Supported task types, human-task assignment,
+timer waits, both throw `waitForCompletion` values, retries, suspension,
+termination, and caller-owned transactions use the existing compensation APIs.
+
+See `tests/fixtures/compensation_event_subprocess/` for an importable BPMN and
+the accompanying confirmation form. Answering No runs Void receipt followed
+by Refund card; its saved handler data contains
+`undo_log == ["Void receipt", "Refund card"]`. Answering Yes runs no undo work.
+The stored BPMN and form references are preserved.
+
+Root-process handlers, recursive compensation inside inline handlers, and
+other unsupported compensation combinations remain rejected.
+
 ## Cancel a Transaction
 
 Put a Cancel End Event directly inside the Transaction and attach one
@@ -130,7 +160,8 @@ workflows without compensation continue to restore normally. Legacy compensation
 instances lack a reliable completion journal. Import the definition and start
 a new instance to run compensation.
 
-Compensation event subprocesses, loop/multi-instance characteristics, call
-activities, nested Transactions inside a cancellable Transaction, and automatic compensation from BPMN
-errors are outside this release. Compensation models requiring these features
+Root-process compensation event subprocesses, recursive compensation inside
+inline handlers, other event-subprocess combinations, loop/multi-instance
+characteristics, call activities, nested Transactions inside a cancellable
+Transaction, and automatic compensation from BPMN errors are outside this release. Compensation models requiring these features
 are rejected at import.

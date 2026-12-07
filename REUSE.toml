@@ -38,6 +38,9 @@ SPDX-License-Identifier = "Apache-2.0"
 
 # Files whose format has no comment syntax.
 [[annotations]]
-path = [".python-version", "alembic/versions/.gitkeep"]
+path = [
+  ".python-version", "alembic/versions/.gitkeep",
+  "tests/fixtures/compensation_event_subprocess/*.json",
+]
 SPDX-FileCopyrightText = "2026 AOT Technologies"
 SPDX-License-Identifier = "Apache-2.0"
