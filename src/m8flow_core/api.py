@@ -18,6 +18,8 @@ an immutable collaboration deployment; omitting it uses the source SHA-256.
 
 Exclusive event-based gateways support signal races with timers and modeled
 collaboration messages. The first event consumed wins; losing waits are retired.
+An overdue timer does not take priority over a later signal consumed first.
+Each gateway supports at most one timer catch branch.
 Queued signals are consumed by ``run_signal_deliveries`` and timers and modeled
 messages by ``run_due_scheduler_jobs``, within the caller's transaction.
 """

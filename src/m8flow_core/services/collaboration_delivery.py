@@ -10,6 +10,7 @@ from typing import Any
 
 from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
 from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import (
+    BoundaryEvent,
     IntermediateCatchEvent,
 )
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
@@ -25,8 +26,18 @@ from m8flow_core.models.process_instance import (
 from m8flow_core.models.process_instance_event import ProcessLifecycleEventType
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.services.collaboration_events import CollaborationCatchDefinition
+from m8flow_core.services.message_registry import (
+    scope_accepts_event_subprocess,
+    scope_data,
+    seed_handler_data,
+)
 from m8flow_core.services.process_instances import record_process_instance_event
 from m8flow_core.services.scheduler_jobs import delete_scheduler_job
+from m8flow_core.services.signal_runtime import (
+    event_starts,
+    rearm_boundary,
+    trigger_event_subprocess,
+)
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_runtime import (
     _advance_waiting_workflow,
@@ -162,30 +173,66 @@ def _deliver_to_waiting_instance(
         )
         if workflow.spec.name != route["target_process_id"]:
             continue
-        for task in workflow.get_tasks(state=TaskState.WAITING):
-            if task.workflow is not workflow:
-                continue
-            definition = getattr(task.task_spec, "event_definition", None)
-            if isinstance(task.task_spec, EventBasedGateway) and definition is not None:
-                for index, output in enumerate(task.task_spec.outputs):
-                    if output.name == route["target_ref"]:
-                        definition = definition.event_definitions[index]
-                        if isinstance(definition, MessageEventDefinition):
-                            matches.append((instance, workflow, task, definition))
-                        break
-            elif (
-                task.task_spec.name == route["target_ref"]
-                and isinstance(task.task_spec, IntermediateCatchEvent)
-                and isinstance(definition, CollaborationCatchDefinition)
-            ):
-                matches.append((instance, workflow, task, definition))
+        if route["target_kind"] == "event_subprocess":
+            recipients: list[Any] = [
+                ((name, start), start.event_definition)
+                for name, start in event_starts(
+                    workflow, workflow, CollaborationCatchDefinition
+                )
+                if start.name == route["target_ref"]
+                and scope_accepts_event_subprocess(workflow, workflow)
+            ]
+        else:
+            catch_type = (
+                BoundaryEvent
+                if route["target_kind"] == "boundary"
+                else IntermediateCatchEvent
+            )
+            recipients = []
+            for task in workflow.get_tasks(state=TaskState.WAITING):
+                if task.workflow is not workflow:
+                    continue
+                definition = getattr(task.task_spec, "event_definition", None)
+                if (
+                    isinstance(task.task_spec, EventBasedGateway)
+                    and definition is not None
+                    and route["target_kind"] != "boundary"
+                ):
+                    for index, output in enumerate(task.task_spec.outputs):
+                        if output.name == route["target_ref"]:
+                            definition = definition.event_definitions[index]
+                            if isinstance(definition, MessageEventDefinition):
+                                recipients.append((task, definition))
+                            break
+                elif (
+                    task.task_spec.name == route["target_ref"]
+                    and isinstance(task.task_spec, catch_type)
+                    and isinstance(definition, CollaborationCatchDefinition)
+                ):
+                    recipients.append((task, definition))
+        for recipient, definition in recipients:
+            matches.append((instance, workflow, recipient, definition))
             if len(matches) > 1:
                 return "ambiguous_recipient"
     if not matches:
         return "waiting_for_recipient"
 
     instance, workflow, task, definition = matches[0]
+    if route["target_kind"] == "event_subprocess":
+        name, start = task
+        task = trigger_event_subprocess(
+            workflow,
+            workflow,
+            name,
+            start,
+            start.extensions.get("m8f_interrupting", True),
+        )
+        if task is None:
+            return "waiting_for_recipient"
+        seed_handler_data(task, scope_data(workflow))
+        definition = task.task_spec.event_definition
     _catch_collaboration_message(task, definition)
+    rearm_boundary(task)
     _advance_waiting_workflow(
         session, process_instance=instance, workflow=workflow, occurred_at=occurred_at
     )

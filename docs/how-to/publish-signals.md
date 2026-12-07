@@ -150,7 +150,11 @@ Run `uv run python examples/signal_event_races.py --winner signal` and then
 persisted signal/timer race. A queued signal can lose to the timer even if it
 was published first: the first event consumed by the runtime wins. Only the
 winning branch creates a human task; subsequent delivery and scheduler polls
-cannot activate the losing branch. Model at most one timer catch branch per
+cannot activate the losing branch. If timer processing is delayed, a signal
+published after the timer deadline can still win when delivered before the
+runtime consumes the timer. The deadline alone does not resolve the gateway;
+the host's delivery and scheduler processing order determines the winner.
+Model at most one timer catch branch per
 event-based gateway; multiple timer branches on one gateway are rejected during
 import and initialization.
 

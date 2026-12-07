@@ -749,7 +749,10 @@ SIGNAL_TIMER_MODEL = (
 ).read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("winner", ["signal", "overdue_signal", "timer"])
+@pytest.mark.parametrize(
+    "winner",
+    ["signal", "overdue_signal", "timer", "late_signal", "late_signal_timer"],
+)
 @pytest.mark.parametrize("timer_kind", ["date", "duration"])
 def test_signal_timer_gateway_consumes_only_first_event(
     session, actor, monkeypatch, winner, timer_kind
@@ -785,23 +788,46 @@ def test_signal_timer_gateway_consumes_only_first_event(
     assert job.payload_json["timer_tasks"][0]["task_spec_name"] == "wait"
     if timer_kind == "duration":
         assert due == NOW + timedelta(minutes=5)
-    publish(session, actor)
+    # A delayed scheduler can leave the timer pending even when a signal is
+    # published after its deadline. Neither timestamp decides the winner.
+    published_at = due + timedelta(seconds=1) if winner.startswith("late_") else NOW
+    clock[0] = published_at
+    publication = api.execute_command(
+        session,
+        api.PublishSignalCommand(
+            actor[0], "Notice", actor[1], "race", published_at=published_at
+        ),
+    )
+    assert publication.published_at.replace(tzinfo=UTC) == published_at
     session.commit()
 
     # Deliver a queued signal or poll the timer after reopening the database.
     if winner != "signal":
         clock[0] = due + timedelta(seconds=1)
     with Session(session.get_bind()) as fresh:
-        if winner == "timer":
+        if winner.startswith("late_"):
+            pending_timer = fresh.scalar(
+                select(SchedulerJobModel).where(
+                    SchedulerJobModel.process_instance_id == instance_id
+                )
+            )
+            assert pending_timer.run_at.replace(tzinfo=UTC) < published_at
+        if winner in ("timer", "late_signal_timer"):
             assert (
                 api.run_due_scheduler_jobs(fresh, tenant_id=actor[0], now=clock[0]) == 1
             )
         else:
-            assert [receipt.status for receipt in run(fresh, actor[0])] == ["delivered"]
+            assert [
+                receipt.status
+                for receipt in api.run_signal_deliveries(
+                    fresh, tenant_id=actor[0], now=clock[0]
+                )
+            ] == ["delivered"]
         fresh.commit()
 
     with Session(session.get_bind()) as fresh:
-        expected = "timer_won" if winner == "timer" else "signal_won"
+        timer_wins = winner in ("timer", "late_signal_timer")
+        expected = "timer_won" if timer_wins else "signal_won"
         restored = fresh.get(ProcessInstanceModel, instance_id)
         workflow = _restore_workflow(restored.workflow_state_json)
         assert [
@@ -831,9 +857,9 @@ def test_signal_timer_gateway_consumes_only_first_event(
             is None
         )
         clock[0] = due + timedelta(seconds=2)
-        late = run(fresh, actor[0])
+        late = api.run_signal_deliveries(fresh, tenant_id=actor[0], now=clock[0])
         assert [receipt.status for receipt in late] == (
-            ["skipped"] if winner == "timer" else []
+            ["skipped"] if timer_wins else []
         )
         assert api.run_due_scheduler_jobs(fresh, tenant_id=actor[0], now=clock[0]) == 0
         assert run(fresh, actor[0]) == []

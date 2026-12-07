@@ -28,6 +28,8 @@ and what each version part means.
   the first event, cancel competing outcomes and retire losing signal listeners
   and timer jobs, including after workflow restoration. External message
   correlation after event-based gateways remains unsupported.
+  Arbitration uses runtime consumption order: a signal published after the
+  timer deadline can win if delayed timer processing has not consumed the timer.
 
 - Collaboration imports now accept caller-owned `process_xml_digest` values,
   allowing hosts to deploy independent models and releases with identical BPMN
@@ -55,9 +57,19 @@ and what each version part means.
 
 ### Added
 
+- Standard BPMN call-activity input and output data associations with isolated
+  directional mappings, persisted across child waits. Directions without
+  associations retain the transitional implicit variable behavior; migration
+  to strict no-mapping semantics is deferred.
 - External correlation for Intermediate Message Catch Events through
   `CorrelateMessageCommand`. BPMN bindings and retrieval paths form composite
   keys. Delivery receipts are durable and idempotent within each tenant.
+- Message Boundary Events and message event subprocess Start Events, both
+  interrupting and non-interrupting, receive messages through
+  `CorrelateMessageCommand` and as collaboration Message Flow targets.
+  Subscriptions survive suspend/resume and restarts. Event subprocess handlers
+  start from the scope's current data, and no new handler starts once an
+  interrupting handler runs or the parent scope is completing.
 - BPMN Transaction cancellation stops active work and timers, runs recorded
   compensation handlers, and follows the attached cancel boundary event once.
   `validate_compensation_bpmn` lets hosts check supported forms before saving.
