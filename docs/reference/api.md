@@ -910,8 +910,16 @@ Malformed values or revisions raise `DataStoreExecutionError`; an invalid write
 response rolls back all outputs from that task and leaves observations unchanged.
 Missing stores return `{}` at revision `0`; a write returns an increased
 revision, which may advance by more than one. Providers must enforce expected
-revisions atomically, and must not commit or roll back the caller's transaction.
-Multiple outputs from a task share a savepoint.
+revisions atomically.
+
+Providers must perform reads and writes through `context.session`. Every write
+must participate in that session's current transaction and the core's active
+savepoint. Providers must not use independent sessions, connections, or external
+stores, and must never commit or roll back. Multiple outputs from a task share
+a `context.session.begin_nested()` savepoint; rollback of all outputs on a
+conflict or invalid write response is guaranteed only when every provider write
+uses that same transaction and savepoint. An independently persisted output
+cannot be undone by the core's savepoint and violates the provider contract.
 
 The BPMN dataStore ID identifies both the tenant-wide store and the script
 variable. Input associations load it; output associations persist it. Output-only

@@ -49,6 +49,15 @@ class DataStoreSnapshot:
 
 
 class DataStoreProvider(Protocol):
+    """Persist documents through ``context.session`` and its current transaction.
+
+    Reads and writes must use the supplied SQLAlchemy session. Writes must
+    participate in its active transaction and savepoint; do not use independent
+    sessions, connections, or external stores, and never commit or roll back
+    within a provider. The core's savepoint can roll back all task outputs only
+    when every provider write participates in that same transaction.
+    """
+
     def read(self, context: DataStoreContext) -> DataStoreSnapshot:
         """Read the tenant's document and revision, or return an empty revision zero."""
 
@@ -57,7 +66,9 @@ class DataStoreProvider(Protocol):
     ) -> DataStoreSnapshot:
         """Write atomically on a matching revision and return a greater revision.
 
-        Raise a conflict when the expected revision does not match.
+        Use ``context.session`` within the core's active output savepoint,
+        without committing or rolling back. Raise a conflict when the expected
+        revision does not match.
         """
 
 

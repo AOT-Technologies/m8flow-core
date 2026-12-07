@@ -174,5 +174,9 @@ in the caller's transaction; restarting uses committed progress.
 
 The Data Store extension adds no core-owned tables or migrations. The host
 implements `DataStoreProvider` and owns its document/revision schema, tenant
-foreign keys, isolation policies, and migrations. Provider reads and writes use
-the session supplied by the core; providers must preserve caller transactions.
+foreign keys, isolation policies, and migrations. Provider reads and writes must
+use `context.session`. Every write must participate in its current transaction
+and the core's active output savepoint, without provider-owned commits or
+rollbacks. Independent sessions, connections, and external stores violate this
+contract: their writes cannot be rolled back by the core when a later task
+output fails.

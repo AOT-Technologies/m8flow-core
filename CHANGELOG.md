@@ -24,6 +24,10 @@ and what each version part means.
 
 ### Fixed
 
+- Clarified that Data Store providers must use `context.session` and its current
+  transaction and savepoint, without independent persistence, commits, or
+  rollbacks, for atomic rollback of all outputs from a task.
+
 - Data Store write responses now reject invalid, unchanged, or decreasing revisions
   inside the task output savepoint, rolling back all outputs before observations
   can be updated.

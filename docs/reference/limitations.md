@@ -217,3 +217,8 @@ administration API. Documents accept strict JSON values only. There are no
 record-level operations or automatic conflict retries. Deleting process models
 or instances does not delete a host's shared store documents. New snapshots
 containing stores require a core build with the Data Store serializer.
+
+Providers must use `context.session` and its current transaction and savepoint,
+without committing or rolling back. Independent sessions, connections, and
+external stores are unsupported: the core cannot roll back their writes when
+another output from the same task conflicts or returns an invalid revision.
