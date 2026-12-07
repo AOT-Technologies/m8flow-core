@@ -1312,7 +1312,8 @@ def test_inline_compensation_rejects_duplicate_and_boundary_handlers():
             duplicate = etree.fromstring(etree.tostring(handler))
             copied_ids = {
                 node.get("id"): node.get("id") + "_duplicate"
-                for node in duplicate.iter() if node.get("id")
+                for node in duplicate.iter()
+                if node.get("id")
             }
             for node in duplicate.iter():
                 for attribute in ("id", "sourceRef", "targetRef"):
