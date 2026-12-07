@@ -294,3 +294,13 @@ reach other instances and Signal Starts. Restrict runner access to trusted host
 code and validate the tenant before dispatch. Use one runner per tenant and
 commit the runner transaction. See [Publish signals](publish-signals.md) for
 external publication, idempotency, payloads, retries, and suspension behavior.
+
+### Correlated collaboration delivery
+
+BPMN property retrievals and receiver bindings can refine selection inside a
+shared collaboration group. Use `CorrelateMessageCommand` with
+`collaboration_correlation_key` or `process_instance_id` for external delivery
+to an existing wait. Both internal and external delivery preserve tenant
+isolation and the existing command authorization contract. See
+[correlate messages](correlate-messages.md#correlation-in-collaborations) for the
+expression contract and [the runnable example](run-the-examples.md).

@@ -45,6 +45,7 @@ signal, and running deliveries. Add `--non-interactive` to skip those prompts.
 uv run python examples/parallel_review.py
 uv run python examples/errors_demo.py
 uv run python examples/order_fulfilment_collaboration.py
+uv run python examples/correlated_collaboration.py
 uv run python examples/compensation.py
 uv run python examples/signal_broadcast.py
 uv run python examples/signal_event_gateway.py

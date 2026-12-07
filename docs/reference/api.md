@@ -68,7 +68,8 @@ with the same arguments, such as `api.claim_task(...)` or
 
 ### CorrelateMessageCommand
 
-External message correlation serves catches in single-process definitions.
+External message correlation serves existing catches in single-process and
+collaboration definitions.
 
 | Field | Type | Required |
 |---|---|---|
@@ -79,6 +80,7 @@ External message correlation serves catches in single-process definitions.
 | `payload` | `dict[str, Any]` | Yes |
 | `process_definition_id` | `int \| None` | No |
 | `process_instance_id` | `int \| None` | No |
+| `collaboration_correlation_key` | `str \| None` | No |
 
 The command uses a frozen, slotted dataclass with fields in the order shown.
 It requires tenant membership and `MESSAGE_CORRELATE_COMMAND`
@@ -96,6 +98,13 @@ The two conflict errors inherit from `InvalidStateError`.
 `validate_message_bpmn(source_bpmn_xml)` accepts `str` or `bytes` and raises
 `ValidationError` for unsupported or invalid message constructs. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
+
+For collaboration waits, provide `collaboration_correlation_key` or an explicit
+`process_instance_id`. The group key uses the same exact 1–255 character contract
+as collaboration start. Every supplied selector must agree; omitting both does
+not select a collaboration wait. Definition selectors continue to narrow the
+same tenant-scoped lookup. The group selector participates in delivery-ID
+conflict detection. Requests without it retain their historical request digest.
 
 ### Signal publication and delivery
 

@@ -69,3 +69,56 @@ python -m m8flow_core.message_upgrade TENANT_ID
 
 The command reindexes compatible waits using their stored model and workflow
 snapshot. It is safe to rerun and does not execute workflow tasks.
+
+## Correlation in collaborations
+
+Declare properties at definitions level, a key in the collaboration, and a
+subscription with complete property bindings on each correlated receiver.
+Each catch must have one complete applicable key. A property can have distinct
+retrieval declarations for different messages; each declaration contains one
+`messagePath`. Local qualified references resolve in their XML namespace scope.
+
+The shared `collaboration_correlation_key` is a grouping boundary. Modeled
+internal messages first select the same tenant, deployment, BPMN version,
+process, destination and group, then compare the incoming property values with
+the receiving task's bindings. A missing or ambiguous recipient keeps the job
+pending. An unkeyed receiver retains the existing group-and-route behavior.
+
+Internal throws evaluate `spiffworkflow:messagePayload` once (default `{}`).
+The queued job persists that JSON object and the evaluated correlation digest;
+retries reuse both. A catch or message start receives it through the modeled
+`spiffworkflow:messageVariable`. Message-started participants inherit the
+sender's group. External messages deliver to existing waits and do not create
+new collaboration participants.
+
+For an external delivery, add `collaboration_correlation_key="order-group"` to
+`CorrelateMessageCommand`, or specify `process_instance_id`. The group selector
+and any definition/instance selectors must all match. Without a group or
+instance selector, a collaboration wait is ineligible (`NotFoundError`).
+Authorization and delivery-ID replay/conflict rules are unchanged.
+
+## Python retrieval and binding expressions
+
+Relative slash-separated field paths remain the default. To use Python, mark
+`messagePath` or `dataPath` with `language="python"`, or set
+`expressionLanguage="python"` on `definitions`. An expression-level language
+overrides the definitions default. For example:
+
+```xml
+<messagePath language="python">order['id']</messagePath>
+<dataPath language="python">order_id</dataPath>
+```
+
+Retrieval expressions see the incoming JSON object's fields; binding
+expressions see the receiving task or event-subprocess scope's data. They use
+the workflow Python expression environment on detached input. Missing fields
+and non-scalar results make a key ineligible; invalid syntax or unsupported
+languages fail validation. Other evaluation failures raise `ValidationError`
+without consuming a wait. Arbitrary XPath syntax is not supported.
+
+Run `uv run python examples/correlated_collaboration.py` to see internal and
+external messages distinguish receivers with the same shared group key.
+Existing path-only profiles, snapshots, queued unkeyed collaboration jobs,
+and receipts without the new selector remain readable. No schema migration
+is required; deployments must upgrade every workflow writer before using the
+new expression profiles.

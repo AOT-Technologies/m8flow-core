@@ -88,7 +88,7 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
     registry=BpmnWorkflowSerializer.configure(
         {
             **SPIFF_CONFIG,
-            CollaborationCatchDefinition: MessageEventDefinitionConverter,
+            CollaborationCatchDefinition: RuntimeMessageConverter,
             CollaborationThrowDefinition: MessageEventDefinitionConverter,
             CompensationThrow: CompensationEventConverter,
             CompensationEnd: CompensationEventConverter,
@@ -326,7 +326,11 @@ def _build_workflow(
     subprocess_specs = parser.get_subprocess_specs(selected_process_id)
     if collaboration:
         _bind_collaboration_events(
-            spec, subprocess_specs, selected_process_id, collaboration
+            spec,
+            subprocess_specs,
+            selected_process_id,
+            collaboration,
+            read_message_catches(source),
         )
     workflow = BpmnWorkflow(
         spec,
@@ -358,6 +362,7 @@ def _bind_collaboration_events(
     subprocess_specs: Mapping[str, Any],
     process_id: str,
     collaboration: Mapping[str, Any],
+    catches: dict[tuple[str, str], MessageCatch],
 ) -> None:
     for flow in collaboration["message_flows"]:
         if flow["target_kind"] is None:
@@ -384,8 +389,14 @@ def _bind_collaboration_events(
                 None,
             )
             if catch is not None:
+                declaration = catches.get((process_id, flow["target_ref"]))
                 catch.event_definition = CollaborationCatchDefinition(
-                    catch.event_definition.name
+                    catch.event_definition.name,
+                    property_paths=declaration.property_paths if declaration else {},
+                    binding_paths=declaration.binding_paths if declaration else {},
+                    message_var=declaration.message_var
+                    if declaration
+                    else catch.event_definition.message_var,
                 )
 
 

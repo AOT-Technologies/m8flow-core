@@ -475,6 +475,7 @@ def _start_collaboration_participant(
     call_activity_resolver: CallActivityResolver | None = None,
     start_event_id: str | None = None,
     timer_start: bool = False,
+    message_payload: dict[str, Any] | None = None,
 ) -> ProcessInstanceModel:
     tenant_id = process_definition.m8f_tenant_id
     if collaboration_correlation_key is None:
@@ -536,7 +537,10 @@ def _start_collaboration_participant(
         ),
     )
     _activate_collaboration_start(
-        workflow, start_event_id=start_event_id, timer_start=timer_start
+        workflow,
+        start_event_id=start_event_id,
+        timer_start=timer_start,
+        message_payload=message_payload,
     )
     try:
         _run_workflow_with_service_task_failure_handling(
@@ -583,7 +587,11 @@ def _prime_collaboration_start_events(workflow: BpmnWorkflow) -> None:
 
 
 def _activate_collaboration_start(
-    workflow: BpmnWorkflow, *, start_event_id: str | None, timer_start: bool
+    workflow: BpmnWorkflow,
+    *,
+    start_event_id: str | None,
+    timer_start: bool,
+    message_payload: dict[str, Any] | None = None,
 ) -> None:
     _prime_collaboration_start_events(workflow)
     event_type = (
@@ -612,12 +620,20 @@ def _activate_collaboration_start(
         )
         task.task_spec._update(task)
     elif start_event_id is not None and not timer_start:
-        _catch_collaboration_message(task)
+        _catch_collaboration_message(task, message_payload)
     task.run()
 
 
-def _catch_collaboration_message(task: Any) -> None:
-    task.task_spec.catch(task, BpmnEvent(task.task_spec.event_definition, payload={}))
+def _catch_collaboration_message(
+    task: Any, payload: dict[str, Any] | None = None
+) -> None:
+    task.task_spec.catch(
+        task,
+        BpmnEvent(
+            task.task_spec.event_definition,
+            payload=payload if payload is not None else {},
+        ),
+    )
     task.task_spec._update(task)
 
 
@@ -1753,6 +1769,10 @@ def _enqueue_collaboration_messages(
 ) -> None:
     definition = process_instance.bpmn_process_definition
     routes = definition.collaboration_metadata["message_flows"]
+    from m8flow_core.services.message_model import read_message_catches
+    from m8flow_core.services.message_registry import _key_digest
+
+    catches = read_message_catches(_require_source_bpmn_xml(definition))
     for event in workflow.get_events():
         if not isinstance(event.event_definition, CollaborationThrowDefinition):
             workflow.bpmn_events.append(event)
@@ -1786,6 +1806,13 @@ def _enqueue_collaboration_messages(
                     "message_ref": route["routed_message_ref"],
                     "bpmn_version_id": process_instance.bpmn_version_id,
                     "correlation_key": process_instance.collaboration_correlation_key,
+                    "message_payload": event.payload.get("message_payload", {}),
+                    "correlation_digest": _key_digest(
+                        event.payload.get("message_payload", {}),
+                        catches[
+                            (route["target_process_id"], route["target_ref"])
+                        ].property_paths,
+                    ),
                 },
                 created_at=occurred_at,
                 updated_at=occurred_at,

@@ -15,6 +15,7 @@ from SpiffWorkflow.spiff.serializer.event_definition import (
 )
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 
+from m8flow_core.services.correlation_expressions import CorrelationPaths
 from m8flow_core.services.error_escalation_runtime import (
     EventSubprocessStartEventParser,
 )
@@ -29,13 +30,13 @@ class RuntimeMessageDefinition(MessageEventDefinition):
         self,
         name: str,
         *,
-        property_paths: dict[str, str],
-        binding_paths: dict[str, str],
+        property_paths: CorrelationPaths | None = None,
+        binding_paths: CorrelationPaths | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(name, **kwargs)
-        self.property_paths = property_paths
-        self.binding_paths = binding_paths
+        self.property_paths = property_paths or {}
+        self.binding_paths = binding_paths or {}
 
     @classmethod
     def from_catch(cls, catch: MessageCatch) -> RuntimeMessageDefinition:
