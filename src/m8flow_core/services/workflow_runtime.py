@@ -421,22 +421,35 @@ def _initialize_process_instance_from_timer_start_definition(
         ),
     )
     try:
-        _run_workflow_with_service_task_failure_handling(
-            session,
-            tenant_id=tenant_id,
-            process_instance=process_instance,
-            workflow=workflow,
-            occurred_at=occurred_at,
-            autonomous_failure_state_persistence=False,
+        has_plain_start = any(
+            isinstance(start.event_definition, NoneEventDefinition)
+            for start in workflow.spec.bpmn_start_events
         )
-        forced_due = _force_waiting_timer_start_task_due(
-            workflow,
-            timer_start_task_spec_name=timer_start_task_spec_name,
-        )
-        if forced_due:
+        if has_plain_start:
+            # Running all starts first would consume the none-event start and
+            # progress the workflow before the scheduled timer is activated.
+            _prime_collaboration_start_events(workflow)
+            _cancel_unselected_process_start_events(
+                workflow,
+                selected_start_event_name=timer_start_task_spec_name,
+            )
+            _run_workflow_with_service_task_failure_handling(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+                workflow=workflow,
+                occurred_at=occurred_at,
+                autonomous_failure_state_persistence=False,
+            )
+            forced_due = _force_waiting_timer_start_task_due(
+                workflow,
+                timer_start_task_spec_name=timer_start_task_spec_name,
+            )
             for tree in execution_workflows(workflow):
                 tree.refresh_timers()
-            if not runtime_tasks(workflow, state=TaskState.READY, manual=True):
+            if forced_due and not runtime_tasks(
+                workflow, state=TaskState.READY, manual=True
+            ):
                 _run_workflow_with_service_task_failure_handling(
                     session,
                     tenant_id=tenant_id,
@@ -445,6 +458,31 @@ def _initialize_process_instance_from_timer_start_definition(
                     occurred_at=occurred_at,
                     autonomous_failure_state_persistence=False,
                 )
+        else:
+            _run_workflow_with_service_task_failure_handling(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+                workflow=workflow,
+                occurred_at=occurred_at,
+                autonomous_failure_state_persistence=False,
+            )
+            forced_due = _force_waiting_timer_start_task_due(
+                workflow,
+                timer_start_task_spec_name=timer_start_task_spec_name,
+            )
+            if forced_due:
+                for tree in execution_workflows(workflow):
+                    tree.refresh_timers()
+                if not runtime_tasks(workflow, state=TaskState.READY, manual=True):
+                    _run_workflow_with_service_task_failure_handling(
+                        session,
+                        tenant_id=tenant_id,
+                        process_instance=process_instance,
+                        workflow=workflow,
+                        occurred_at=occurred_at,
+                        autonomous_failure_state_persistence=False,
+                    )
     except WorkflowTaskException as exc:
         failed_task = _failed_task(workflow, exc)
         _transition_process_instance_to_error_for_failed_workflow_task(
@@ -584,6 +622,18 @@ def _prime_collaboration_start_events(workflow: BpmnWorkflow) -> None:
     for task in workflow.get_tasks(state=TaskState.READY):
         if task.workflow is workflow and isinstance(task.task_spec, StartEventSplit):
             task.run()
+
+
+def _cancel_unselected_process_start_events(
+    workflow: BpmnWorkflow, *, selected_start_event_name: str
+) -> None:
+    for task in workflow.get_tasks(state=TaskState.READY | TaskState.WAITING):
+        if (
+            task.workflow is workflow
+            and isinstance(task.task_spec, StartEvent)
+            and task.task_spec.name != selected_start_event_name
+        ):
+            task.cancel()
 
 
 def _activate_collaboration_start(
@@ -2786,8 +2836,10 @@ def _collect_timer_start_payloads_for_definition(
         dmn_xml=process_definition.source_dmn_xml,
         bpmn_process_id=None,
     )
-    workflow.run_all(halt_on_manual=True)
-    return _collect_timer_start_payloads(workflow)
+    # Keep all top-level starts available for inspection. A normal run can
+    # consume a none-event start before the timer tasks are collected.
+    _prime_collaboration_start_events(workflow)
+    return _collect_timer_start_payloads(workflow, include_ready=True)
 
 
 def _definition_contains_timer_start_event(source_bpmn_xml: str | bytes) -> bool:
