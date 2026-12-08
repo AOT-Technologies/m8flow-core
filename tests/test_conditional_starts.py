@@ -123,7 +123,7 @@ def _publish(session: Session, definition_id: int | None, at: datetime = T0):
         session,
         tenant_id=TENANT_ID,
         process_model_identifier=MODEL,
-        active_definition_id=definition_id,
+        active_definition_ids=[] if definition_id is None else [definition_id],
         timestamp=at,
     )
 
@@ -430,6 +430,35 @@ def test_publishing_starts_keys_already_true_and_a_new_version_keeps_memory(
             ConditionalStartModel.active.is_(True)
         )
     ).all() == [second.id]
+
+
+def test_every_published_definition_of_a_model_watches_its_facts(
+    session: Session, user: UserModel
+) -> None:
+    reorder = _import(session, user, LOW_STOCK)
+    audit = _import(
+        session,
+        user,
+        _bpmn("stock_level &lt; 5").replace("Process_reorder", "Process_audit"),
+    )
+    api.reconcile_conditional_starts(
+        session,
+        tenant_id=TENANT_ID,
+        process_model_identifier=MODEL,
+        active_definition_ids=[reorder.id, audit.id],
+        timestamp=T0,
+    )
+
+    assert _actions(_write(session, stock_level=3)) == ["queued", "queued"]
+    _run_jobs(session)
+    assert len(_instances(session)) == 2
+
+    _publish(session, reorder.id)
+    assert session.scalars(
+        select(ConditionalStartModel.definition_id).where(
+            ConditionalStartModel.active.is_(True)
+        )
+    ).all() == [reorder.id]
 
 
 def test_unpublishing_drops_pending_starts(session: Session, user: UserModel) -> None:
