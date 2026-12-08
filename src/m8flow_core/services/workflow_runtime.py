@@ -580,6 +580,11 @@ def _start_collaboration_participant(
     _activate_collaboration_start(
         workflow, start_event_id=start_event_id, timer_start=timer_start
     )
+    if timer_start and start_event_id is not None:
+        _cancel_unselected_process_start_events(
+            workflow,
+            selected_start_event_name=start_event_id,
+        )
     try:
         _run_workflow_with_service_task_failure_handling(
             session,
