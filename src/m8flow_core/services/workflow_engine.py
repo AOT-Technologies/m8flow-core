@@ -66,6 +66,10 @@ from m8flow_core.services.data_stores import (
 from m8flow_core.services.error_escalation_runtime import (
     install_scoped_error_escalation_throw,
 )
+from m8flow_core.services.event_subprocess_runtime import (
+    arm_event_subprocesses,
+    install_event_subprocess_handlers,
+)
 from m8flow_core.services.message_model import MessageCatch, read_message_catches
 from m8flow_core.services.message_runtime import (
     MessageBoundaryParser,
@@ -339,6 +343,7 @@ def _build_workflow(
     bind_data_store_specs(
         [spec, *subprocess_specs.values()], data_store_session, service_task_context
     )
+    arm_event_subprocesses(spec, subprocess_specs)
     workflow = BpmnWorkflow(
         spec,
         subprocess_specs,
@@ -348,6 +353,7 @@ def _build_workflow(
     adapt_multi_instance_specs(spec, subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     workflow._m8f_data_store_binding = (data_store_session, service_task_context)
+    install_event_subprocess_handlers(workflow)
     if parser.has_compensation:
         comp = CompensationCoordinator(workflow, _WORKFLOW_SERIALIZER)
         comp.state["bindings"] = parser.compensation_bindings
@@ -538,6 +544,7 @@ def _restore_workflow(
     adapt_signal_definitions(workflow.spec, workflow.subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     workflow._m8f_data_store_binding = (data_store_session, service_task_context)
+    install_event_subprocess_handlers(workflow)
     if compensation is not None:
         handlers = compensation.pop("handlers", {})
         comp = CompensationCoordinator(workflow, _WORKFLOW_SERIALIZER, compensation)
