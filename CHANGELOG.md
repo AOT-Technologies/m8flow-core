@@ -104,6 +104,10 @@ and what each version part means.
 
 ### Changed
 
+- Message correlation no longer reads correlation keys nested inside a
+  `conversation`; put them directly on the `collaboration`. Conversations are
+  modeling-only and are otherwise ignored.
+
 - Message and compensation migration revisions now use `message_correlation`
   and `compensation_journal`. Updated migration tooling translates legacy
   stamps transactionally without replaying DDL; update host migration tooling
