@@ -99,12 +99,24 @@ The two conflict errors inherit from `InvalidStateError`.
 `ValidationError` for unsupported or invalid message constructs. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
 
-For collaboration waits, provide `collaboration_correlation_key` or an explicit
-`process_instance_id`. The group key uses the same exact 1–255 character contract
-as collaboration start. Every supplied selector must agree; omitting both does
-not select a collaboration wait. Definition selectors continue to narrow the
-same tenant-scoped lookup. The group selector participates in delivery-ID
-conflict detection. Requests without it retain their historical request digest.
+External delivery to a collaboration wait uses two steps:
+
+1. Scope eligible waits within the tenant using the collaboration group selector
+   `collaboration_correlation_key` or an explicit `process_instance_id`. The
+   group selector uses the same exact 1–255 character contract as collaboration
+   start. Every supplied selector, including `process_definition_id`, must agree.
+   Collaboration waits are ineligible if both the group selector and instance
+   ID are omitted.
+2. Use the modeled BPMN `correlationKey` to determine which properties to extract
+   from the incoming payload and compare with the values bound by each wait for
+   the named message. This property match is required even for an explicit
+   instance ID.
+
+Exactly one matching wait is required. Zero matches raise `NotFoundError`.
+Multiple matches raise `AmbiguousMessageCorrelationError`. In either case,
+the command leaves the waits and delivery ID available for a retry. The group
+selector participates in delivery-ID conflict detection. Requests without it
+retain their historical request digest.
 
 ### Signal publication and delivery
 

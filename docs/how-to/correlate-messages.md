@@ -92,10 +92,20 @@ sender's group. External messages deliver to existing waits and do not create
 new collaboration participants.
 
 For an external delivery, add `collaboration_correlation_key="order-group"` to
-`CorrelateMessageCommand`, or specify `process_instance_id`. The group selector
-and any definition/instance selectors must all match. Without a group or
-instance selector, a collaboration wait is ineligible (`NotFoundError`).
-Authorization and delivery-ID replay/conflict rules are unchanged.
+`CorrelateMessageCommand`, or specify `process_instance_id`. These selectors
+scope eligible waits within the tenant. Every selector you supply must match,
+and collaboration waits are ineligible if you omit both the group selector and
+instance ID.
+
+Within that scope, the modeled BPMN `correlationKey` identifies the properties
+that must match between the message payload and the receiver's bindings. For
+example, two receivers in `order-group` can wait for different order IDs. The
+order ID in the payload selects the matching wait. Even when you specify the
+instance directly, its bound property values must match the payload.
+
+If no wait matches, the command raises `NotFoundError`. If more than one wait
+matches, it raises `AmbiguousMessageCorrelationError`. Both outcomes leave the
+waits and delivery ID available for a retry.
 
 ## Python retrieval and binding expressions
 

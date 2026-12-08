@@ -93,6 +93,7 @@ def test_external_selectors_idempotency_ambiguity_and_rollback(session):
     definition = deploy(session, actor, SOURCE)
     one = start(session, actor, definition)
     two = start(session, actor, definition, key="other")
+    different_order = start(session, actor, definition, order=18)
     no_group = replace(request(actor), collaboration_correlation_key=None)
     with pytest.raises(api.NotFoundError):
         api.execute_command(session, no_group)
@@ -102,6 +103,10 @@ def test_external_selectors_idempotency_ambiguity_and_rollback(session):
         )
     with pytest.raises(api.NotFoundError):
         api.execute_command(session, request(actor, key="GROUP"))
+    with pytest.raises(api.NotFoundError):
+        api.execute_command(
+            session, replace(no_group, process_instance_id=different_order.id)
+        )
     with session.begin_nested() as transaction:
         assert (
             api.execute_command(session, request(actor)).process_instance_id == one.id
@@ -111,6 +116,7 @@ def test_external_selectors_idempotency_ambiguity_and_rollback(session):
     assert session.get(ProcessInstanceModel, one.id).status == "waiting"
     result = api.execute_command(session, request(actor))
     assert result.process_instance_id == one.id
+    assert session.get(ProcessInstanceModel, different_order.id).status == "waiting"
     assert api.execute_command(session, request(actor)).process_instance_id == one.id
     with pytest.raises(api.MessageDeliveryConflictError):
         api.execute_command(session, request(actor, key="other"))
@@ -118,9 +124,14 @@ def test_external_selectors_idempotency_ambiguity_and_rollback(session):
     assert api.execute_command(session, target).process_instance_id == two.id
     three = start(session, actor, definition)
     four = start(session, actor, definition)
+    ambiguous = request(actor, delivery_id="ambiguous")
     with pytest.raises(api.AmbiguousMessageCorrelationError):
-        api.execute_command(session, request(actor, delivery_id="ambiguous"))
+        api.execute_command(session, ambiguous)
     assert three.status == four.status == "waiting"
+    api.execute_command(
+        session, request(actor, delivery_id="resolve", process_instance_id=three.id)
+    )
+    assert api.execute_command(session, ambiguous).process_instance_id == four.id
 
 
 def test_internal_retries_reuse_payload_and_digest(session, monkeypatch):
