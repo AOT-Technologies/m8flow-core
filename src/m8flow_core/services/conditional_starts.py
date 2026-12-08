@@ -20,7 +20,7 @@ import ast
 import builtins
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -260,13 +260,14 @@ def reconcile_conditional_starts(
     *,
     tenant_id: str,
     process_model_identifier: str,
-    active_definition_id: int | None,
+    active_definition_ids: Collection[int],
     timestamp: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Make only the published definition's conditional starts watch facts.
+    """Make only the published definitions' conditional starts watch facts.
 
-    Pass ``None`` when the model is not published: every start stops watching
-    and pending starts are dropped. On activation every key that already has
+    A release can hold several BPMN files, so pass every definition it
+    publishes. Pass none when the model is not published: every start stops
+    watching and pending starts are dropped. On activation every key that already has
     facts is evaluated, so a condition that is already true starts one
     instance per key. Memory is kept per model, so a new version whose
     condition is still true starts nothing new.
@@ -285,9 +286,7 @@ def reconcile_conditional_starts(
         )
     )
     for row in rows:
-        row.active = active_definition_id is not None and (
-            row.definition_id == active_definition_id
-        )
+        row.active = row.definition_id in active_definition_ids
     active = [row for row in rows if row.active]
     if not active:
         _delete_pending_jobs(session, tenant_id, process_model_identifier)
