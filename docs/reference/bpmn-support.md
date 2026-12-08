@@ -87,6 +87,24 @@ A flow's optional `messageRef` must agree with
 the events. Other valid flow shapes, including flows attached to a pool
 boundary, are preserved as metadata.
 
+## Exclusive event-based gateway acceptance criteria
+
+- An exclusive event-based gateway with signal and timer catch branches deploys
+  when it has at most one timer catch branch.
+- The first event consumed by the runtime wins. Competing branches are cancelled
+  and their signal subscriptions and timer waits are retired.
+- If timer processing is delayed, a signal published after the timer's due time
+  can still win when consumed first. Once the timer is consumed, a later signal
+  cannot change the selected branch. Occurrence timestamps do not select the
+  winner.
+- A gateway with more than one timer catch branch is rejected with
+  `ValidationError` naming the gateway. This restriction applies during import,
+  initialization and restoration of unsupported stored gateway specs.
+- Separate gateways may each have a timer, including when they are active
+  concurrently in one instance. Resolving one gateway preserves another
+  gateway's pending timer and signal subscription across restarts. Independent
+  timer catches remain supported.
+
 ## Task assignment
 
 A human task becomes a work item. Its potential owners, the users who can

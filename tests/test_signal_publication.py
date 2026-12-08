@@ -872,6 +872,121 @@ def test_signal_timer_gateway_consumes_only_first_event(
         fresh.commit()
 
 
+@pytest.mark.parametrize("earlier", ["left", "right"])
+def test_concurrent_gateways_keep_independent_timers_across_restart(
+    session, actor, monkeypatch, earlier
+):
+    from SpiffWorkflow.bpmn.specs.event_definitions import timer
+
+    clock = [NOW]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(timer, "datetime", Clock)
+    body = (
+        '<startEvent id="start"/>'
+        + flow("start", "fork")
+        + '<parallelGateway id="fork"/>'
+    )
+    for name in ("left", "right"):
+        duration = "PT1M" if name == earlier else "PT2M"
+        body += (
+            flow("fork", name)
+            + f'<eventBasedGateway id="{name}" eventGatewayType="Exclusive"/>'
+            + flow(name, f"{name}_signal")
+            + f'<intermediateCatchEvent id="{name}_signal">'
+            '<signalEventDefinition signalRef="sig"/></intermediateCatchEvent>'
+            + flow(name, f"{name}_timer")
+            + f'<intermediateCatchEvent id="{name}_timer"><timerEventDefinition>'
+            f"<timeDuration>'{duration}'</timeDuration>"
+            "</timerEventDefinition></intermediateCatchEvent>"
+        )
+        for outcome in ("signal", "timer"):
+            task = f"{name}_{outcome}_won"
+            body += (
+                flow(f"{name}_{outcome}", task)
+                + f'<userTask id="{task}" name="{task}"/>'
+                + flow(task, f"{task}_end")
+                + f'<endEvent id="{task}_end"/>'
+            )
+    instance_id = start(session, actor, deploy(session, actor, model(body))).id
+    remaining = "right" if earlier == "left" else "left"
+    timer_job = select(SchedulerJobModel).where(
+        SchedulerJobModel.process_instance_id == instance_id
+    )
+    active_subscriptions = select(SignalSubscriptionModel).where(
+        SignalSubscriptionModel.process_instance_id == instance_id,
+        SignalSubscriptionModel.active.is_(True),
+    )
+    job = session.scalar(timer_job)
+    assert job is not None
+    assert job.run_at.replace(tzinfo=UTC) == NOW + timedelta(minutes=1)
+    assert {
+        item["task_spec_name"]: datetime.fromtimestamp(item["run_at_in_seconds"], UTC)
+        for item in job.payload_json["timer_tasks"]
+    } == {
+        earlier: NOW + timedelta(minutes=1),
+        remaining: NOW + timedelta(minutes=2),
+    }
+    assert {row.task_spec_name for row in session.scalars(active_subscriptions)} == {
+        "left",
+        "right",
+    }
+    session.commit()
+
+    clock[0] = NOW + timedelta(seconds=61)
+    with Session(session.get_bind()) as fresh:
+        assert api.run_due_scheduler_jobs(fresh, tenant_id=actor[0], now=clock[0]) == 1
+        fresh.commit()
+
+    # Reopen after timer consumption: only the resolved gateway lost its waits.
+    with Session(session.get_bind()) as fresh:
+        assert {
+            item.task_name
+            for item in api.get_pending_tasks(
+                fresh, tenant_id=actor[0], user_id=actor[1]
+            )
+        } == {f"{earlier}_timer_won"}
+        job = fresh.scalar(timer_job)
+        assert job is not None
+        assert job.run_at.replace(tzinfo=UTC) == NOW + timedelta(minutes=2)
+        assert [item["task_spec_name"] for item in job.payload_json["timer_tasks"]] == [
+            remaining
+        ]
+        assert {row.task_spec_name for row in fresh.scalars(active_subscriptions)} == {
+            remaining
+        }
+        publish(fresh, actor, occurrence="remaining-gateway")
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert [
+            receipt.status
+            for receipt in api.run_signal_deliveries(
+                fresh, tenant_id=actor[0], now=clock[0]
+            )
+        ] == ["delivered"]
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        expected = {f"{earlier}_timer_won", f"{remaining}_signal_won"}
+        assert {
+            item.task_name
+            for item in api.get_pending_tasks(
+                fresh, tenant_id=actor[0], user_id=actor[1]
+            )
+        } == expected
+        assert fresh.scalar(timer_job) is None
+        assert fresh.scalars(active_subscriptions).all() == []
+        clock[0] = NOW + timedelta(minutes=3)
+        assert api.run_due_scheduler_jobs(fresh, tenant_id=actor[0], now=clock[0]) == 0
+        assert api.run_signal_deliveries(fresh, tenant_id=actor[0], now=clock[0]) == []
+        fresh.commit()
+
+
 @pytest.mark.parametrize("winner", ["signal", "timer"])
 def test_signal_timer_gateway_rolls_back_with_caller(session, actor, winner):
     instance = start(session, actor, deploy(session, actor, SIGNAL_TIMER_MODEL))

@@ -119,6 +119,11 @@ and what each version part means.
 
 ### Changed
 
+- Explicit acceptance criteria now document exclusive event-based gateway
+  arbitration by runtime consumption order and the one-timer limit per gateway.
+  Regression coverage verifies independent timers and signal subscriptions on
+  concurrent gateways across restarts.
+
 - Message and compensation migration revisions now use `message_correlation`
   and `compensation_journal`. Updated migration tooling translates legacy
   stamps transactionally without replaying DDL; update host migration tooling
