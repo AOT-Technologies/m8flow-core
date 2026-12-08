@@ -43,6 +43,7 @@ The following elements are supported:
 | Signal intermediate/end throw | Publishes successfully with zero or more listeners; local delivery is immediate |
 | Signal intermediate catch | Receives matching publications while waiting |
 | Signal boundary event | Interrupting and repeatable non-interrupting handlers |
+| Conditional start event | A process whose only start events are conditional starts from its start data (`submission_metadata`), checked before the instance is created. An unset variable counts as false; data that meets no condition raises `StartConditionNotMetError` and creates nothing. Conditions aren't watched after that: nothing starts an instance later when data changes. |
 | Signal start event | Creates one instance per matching active start subscription and occurrence in a single-process definition |
 | Signal event subprocess | Interrupting and repeatable non-interrupting starts, including nested scopes and human tasks |
 | Sequence flow with condition expression | Python expressions evaluated against task data |

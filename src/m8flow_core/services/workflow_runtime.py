@@ -41,6 +41,7 @@ from m8flow_core.errors import (
     InvalidStateError,
     NotFoundError,
     ServiceTaskExecutionError,
+    StartConditionNotMetError,
     ValidationError,
 )
 from m8flow_core.models.bpmn_process import BpmnProcessModel
@@ -76,6 +77,7 @@ from m8flow_core.services.call_activities import (
     CallActivityContext,
     CallActivityResolver,
 )
+from m8flow_core.services.call_activity_mappings import BPMN
 from m8flow_core.services.collaboration_events import (
     CollaborationThrowDefinition,
 )
@@ -151,6 +153,9 @@ from m8flow_core.services.workflow_engine import (
 )
 from m8flow_core.services.workflow_engine import (
     _RuntimeSpiffBpmnParser as _RuntimeSpiffBpmnParser,
+)
+from m8flow_core.services.workflow_engine import (
+    _script_environment as _script_environment,
 )
 from m8flow_core.services.workflow_engine import (
     _service_task_execution_context as _service_task_execution_context,
@@ -323,6 +328,11 @@ def initialize_process_instance_from_definition(
             )
     if collaboration_correlation_key is not None:
         raise ValidationError("A correlation key requires a collaboration definition")
+    _require_start_condition(
+        _require_source_bpmn_xml(process_definition),
+        bpmn_process_id=bpmn_process_id,
+        submission_metadata=submission_metadata,
+    )
     process_instance, selected_process_id = _prepare_process_instance_from_definition(
         session,
         tenant_id=tenant_id,
@@ -1810,6 +1820,64 @@ def _select_process_identifier(
             f"BPMN process id {bpmn_process_id!r} was not found in the definition"
         )
     return bpmn_process_id
+
+
+def _require_start_condition(
+    bpmn_xml: str | bytes,
+    *,
+    bpmn_process_id: str | None,
+    submission_metadata: Mapping[str, Any] | None,
+) -> None:
+    """Refuse to start a conditional-only process whose conditions are all false.
+
+    Runs before the instance row exists, so a start that would fail on an unset
+    variable, or wait forever on a false condition, creates nothing. The data is
+    the start metadata as the workflow will see it. An unset variable counts as
+    false, as it does for conditional event subprocesses.
+    """
+    source = _coerce_xml_bytes(bpmn_xml)
+    if b"conditionalEventDefinition" not in source:
+        return
+    process_id = _select_process_identifier(source, bpmn_process_id=bpmn_process_id)
+    root = ElementTree.fromstring(source)
+    process = next(
+        (node for node in root.iter(f"{BPMN}process") if node.get("id") == process_id),
+        None,
+    )
+    if process is None:
+        return
+    conditions: list[str] = []
+    for start in process.findall(f"{BPMN}startEvent"):
+        definitions = [
+            child for child in start if child.tag.endswith("EventDefinition")
+        ]
+        if (
+            len(definitions) != 1
+            or definitions[0].tag != f"{BPMN}conditionalEventDefinition"
+        ):
+            return
+        conditions.append((definitions[0].findtext(f"{BPMN}condition") or "").strip())
+    if not conditions:
+        return
+    data = {
+        key: _coerce_metadata_value(str(value))
+        for key, value in (submission_metadata or {}).items()
+    }
+    environment = _script_environment()
+    for expression in conditions:
+        try:
+            if environment.evaluate(expression, dict(data)):
+                return
+        except NameError:
+            continue
+        except Exception as exc:
+            raise ValidationError(
+                f"Error evaluating start condition {expression!r}: {exc}"
+            ) from exc
+    raise StartConditionNotMetError(
+        "This process starts when its condition is met; the supplied data does "
+        "not meet it, so no instance was started"
+    )
 
 
 def _persist_workflow_state(
