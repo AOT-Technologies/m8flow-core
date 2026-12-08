@@ -179,6 +179,12 @@ The following BPMN features aren't tested in the library:
   caught only by a matching error boundary. Error event subprocesses catch
   errors thrown by the model, such as by an error end event, but not these.
 - **Other non-interrupting events**, beyond the tested timer and signal forms.
+- **Conversations and Choreographies.** These modeling-only views aren't
+  executed: the parser ignores Conversation, Sub-Conversation, Call
+  Conversation, Conversation Link and Choreography elements, and message
+  correlation reads only correlation keys placed directly on the
+  collaboration, not ones nested in a Conversation. Hosts should reject them
+  so modelers aren't misled.
 
 ## Operations and observability
 
