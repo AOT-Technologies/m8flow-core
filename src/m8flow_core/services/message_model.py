@@ -126,12 +126,18 @@ def _subscriptions(
 def compile_message_catches(
     root: etree._Element,
 ) -> dict[tuple[str, str], MessageCatch]:
-    events = [
-        *root.iter(BPMN + "messageEventDefinition"),
-        *root.iter(BPMN + "receiveTask"),
-    ]
+    receive_tasks = list(root.iter(BPMN + "receiveTask"))
+    events = [*root.iter(BPMN + "messageEventDefinition"), *receive_tasks]
     if not events:
         return {}
+
+    if receive_tasks and any(
+        binding.getparent().tag != BPMN + "correlationSubscription"
+        for binding in root.iterdescendants(BPMN + "correlationPropertyBinding")
+    ):
+        raise ValidationError(
+            "A BPMN correlation property binding requires a correlation subscription"
+        )
 
     message_nodes = root.findall(BPMN + "message")
     messages = _index(message_nodes)
@@ -150,6 +156,9 @@ def compile_message_catches(
                 f"BPMN correlation property {identifier!r} requires a retrieval"
             )
         properties[identifier] = paths
+    correlated_messages = {
+        message_ref for paths in properties.values() for message_ref in paths
+    }
 
     catches: dict[tuple[str, str], MessageCatch] = {}
     process_subscriptions: dict[str, list[tuple[str, dict[str, str]]]] = {}
@@ -236,11 +245,8 @@ def compile_message_catches(
             for _, bindings in process_subscriptions[process_id]
             if all(message_ref in properties[prop] for prop in bindings)
         ]
-        if is_receive and not process_subscriptions[process_id]:
-            if properties or any(
-                isinstance(node.tag, str) and node.tag.startswith(BPMN + "correlation")
-                for node in root.iter()
-            ):
+        if is_receive and not keys:
+            if message_ref in correlated_messages:
                 raise ValidationError(
                     f"Receive task {catch_id!r} requires complete "
                     "correlation declarations"

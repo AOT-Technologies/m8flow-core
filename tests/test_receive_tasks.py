@@ -37,6 +37,34 @@ def actor(session):
     return seed_actor(session, "receives")
 
 
+@pytest.fixture
+def mixed_receive_xml():
+    return (
+        CORRELATED.replace(
+            "<bpmn:correlationProperty ",
+            '<bpmn:message id="Message_status" name="Status update" />\n'
+            "  <bpmn:correlationProperty ",
+            1,
+        )
+        .replace(
+            '<bpmn:scriptTask id="Task_paid"',
+            '<bpmn:receiveTask id="Task_status" messageRef="Message_status">'
+            "<bpmn:extensionElements>"
+            "<spiffworkflow:messageVariable>status_update</spiffworkflow:messageVariable>"
+            "</bpmn:extensionElements></bpmn:receiveTask>\n"
+            '    <bpmn:scriptTask id="Task_paid"',
+            1,
+        )
+        .replace(
+            'sourceRef="Task_receive" targetRef="Task_paid" />',
+            'sourceRef="Task_receive" targetRef="Task_status" />\n'
+            '    <bpmn:sequenceFlow id="Flow_status_paid" '
+            'sourceRef="Task_status" targetRef="Task_paid" />',
+            1,
+        )
+    )
+
+
 def start(session, actor, definition, order=None):
     instance = api.execute_command(
         session,
@@ -118,6 +146,42 @@ def test_original_samples_receive_after_commit_and_restart(
             api.execute_command(restarted, replace(request, payload={"changed": True}))
 
 
+def test_correlated_and_uncorrelated_receives_in_one_process(
+    session, actor, mixed_receive_xml
+):
+    definition = deploy(session, actor, mixed_receive_xml)
+    instance = start(session, actor, definition, order=501)
+
+    payment = message(actor, order=501)
+    update = api.CorrelateMessageCommand(
+        tenant_id=actor[0],
+        user_id=actor[1],
+        message_name="Status update",
+        delivery_id="update",
+        payload={"status": "confirmed"},
+    )
+    assert api.execute_command(session, payment).outcome == "delivered"
+    assert instance.status == "waiting"
+    assert api.execute_command(session, update).outcome == "delivered"
+    assert instance.status == "complete"
+    assert data(instance)["payment_details"] == payment.payload
+    assert data(instance)["status_update"] == update.payload
+
+
+def test_receive_with_unbound_message_retrieval_is_rejected(mixed_receive_xml):
+    xml = mixed_receive_xml.replace(
+        "<bpmn:collaboration ",
+        '<bpmn:correlationProperty id="Prop_status">'
+        '<bpmn:correlationPropertyRetrievalExpression messageRef="Message_status">'
+        "<bpmn:messagePath>status</bpmn:messagePath>"
+        "</bpmn:correlationPropertyRetrievalExpression></bpmn:correlationProperty>\n"
+        "  <bpmn:collaboration ",
+        1,
+    )
+    with pytest.raises(api.ValidationError, match="Task_status"):
+        api.validate_message_bpmn(xml)
+
+
 @pytest.mark.parametrize("correlated", [False, True])
 def test_missing_ambiguous_and_explicit_selectors(session, actor, correlated):
     definition = deploy(session, actor, CORRELATED if correlated else SIMPLE)
@@ -150,6 +214,23 @@ def test_missing_ambiguous_and_explicit_selectors(session, actor, correlated):
         replace(
             request, process_instance_id=second.id, process_definition_id=definition.id
         ),
+    )
+    assert receipt.process_instance_id == second.id
+    assert first.status == "waiting"
+
+
+def test_uncorrelated_receive_can_be_selected_by_definition(session, actor):
+    first_definition = deploy(session, actor, SIMPLE)
+    second_xml = SIMPLE.replace("No Collaboration", "Second Model")
+    second_definition = deploy(session, actor, second_xml, "second-model")
+    first = start(session, actor, first_definition)
+    second = start(session, actor, second_definition)
+    request = message(actor)
+    with pytest.raises(api.AmbiguousMessageCorrelationError):
+        api.execute_command(session, request)
+
+    receipt = api.execute_command(
+        session, replace(request, process_definition_id=second_definition.id)
     )
     assert receipt.process_instance_id == second.id
     assert first.status == "waiting"
@@ -403,5 +484,7 @@ def test_orphan_correlation_binding_is_not_an_uncorrelated_receive():
         "<bpmn:dataPath>order_id</bpmn:dataPath></bpmn:correlationPropertyBinding>"
         "</bpmn:definitions>",
     )
-    with pytest.raises(api.ValidationError, match="complete correlation declarations"):
+    with pytest.raises(
+        api.ValidationError, match="binding requires a correlation subscription"
+    ):
         api.validate_message_bpmn(xml)

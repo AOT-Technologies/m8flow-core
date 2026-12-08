@@ -34,11 +34,15 @@ an Intermediate Message Catch Event. Set `messageRef` on the task itself;
 `messageEventDefinition` is not needed. One executable receiver and an external
 black-box sender pool still form a single-process definition.
 
-A Receive Task can also omit correlation declarations. In that case the message
-name must identify exactly one eligible waiting task within the tenant, after
-applying any definition/instance selectors. Multiple waits return an ambiguity
-error; use `process_instance_id` to select one. Invalid or partial correlation
-declarations are rejected rather than treated as an uncorrelated wait.
+A Receive Task is uncorrelated when no retrieval expression references its
+message. The same process can use correlation for a different message. A
+retrieval expression for the task's message requires a complete key and bindings.
+
+An uncorrelated message matches by exact name within the tenant. Use
+`process_definition_id` to narrow the lookup to one definition and
+`process_instance_id` to narrow it to one instance. You can supply both IDs.
+One eligible wait receives the message. Multiple eligible waits after filtering
+raise `AmbiguousMessageCorrelationError` and leave the waits unchanged.
 
 Place `spiffworkflow:messageVariable` in the Receive Task's `extensionElements`
 to expose the entire incoming payload to subsequent steps. See the original

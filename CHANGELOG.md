@@ -19,10 +19,11 @@ and what each version part means.
 ### Fixed
 
 - Non-instantiating Receive Tasks now register durable external-message waits,
-  with optional BPMN correlation keys and task-level payload variables. Models
-  with one executable receiver and a black-box sender import as single-process
-  definitions. The tenant-scoped message maintenance command also upgrades
-  compatible legacy Receive Task snapshots without replaying workflow steps.
+  with optional per-message BPMN correlation keys and task-level payload
+  variables. Models with one executable receiver and a black-box sender import
+  as single-process definitions. The tenant-scoped message maintenance command
+  also upgrades compatible legacy Receive Task snapshots without replaying
+  workflow steps.
 
 - An interrupting timer event subprocess now cancels the rest of its scope, and
   every timer event subprocess runs with its scope's current data instead of the
