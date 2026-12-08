@@ -74,9 +74,12 @@ snapshot. It is safe to rerun and does not execute workflow tasks.
 
 Declare properties at definitions level, a key in the collaboration, and a
 subscription with complete property bindings on each correlated receiver.
-Each catch must have one complete applicable key. A property can have distinct
-retrieval declarations for different messages; each declaration contains one
-`messagePath`. Local qualified references resolve in their XML namespace scope.
+A process can contain both keyed and unkeyed catches. A catch is unkeyed when
+none of the properties in its process's subscriptions defines a retrieval for
+that message. When a subscribed key has a retrieval for the message, every
+property in that key must have one, and only one key may apply. Each retrieval
+declaration contains one `messagePath`. Local qualified references resolve in
+their XML namespace scope.
 
 The shared `collaboration_correlation_key` is a grouping boundary. Modeled
 internal messages first select the same tenant, deployment, BPMN version,

@@ -49,6 +49,7 @@ and what each version part means.
   expressions support explicit/inherited Python in addition to legacy paths.
   Internal jobs persist payloads and evaluated correlation digests across retries.
   External delivery accepts `collaboration_correlation_key` or an explicit instance.
+  A process can mix keyed and unkeyed catches for different messages.
 
 - Standard BPMN call-activity input and output data associations with isolated
   directional mappings, persisted across child waits. Directions without

@@ -289,12 +289,17 @@ def compile_message_catches(
             raise ValidationError("Message Catch Events require a named BPMN message")
         if process_id not in process_subscriptions:
             process_subscriptions[process_id] = _subscriptions(root, scope, properties)
-        keys = [
-            bindings
-            for _, bindings in process_subscriptions[process_id]
-            if all(message_ref in properties[prop] for prop in bindings)
-        ]
-        if collaboration and not process_subscriptions[process_id]:
+        keys = []
+        for key_id, bindings in process_subscriptions[process_id]:
+            retrieval_count = sum(message_ref in properties[prop] for prop in bindings)
+            if retrieval_count == len(bindings):
+                keys.append(bindings)
+            elif collaboration and retrieval_count:
+                raise ValidationError(
+                    f"Message catch {catch_id!r} requires retrievals for all "
+                    f"properties of BPMN correlation key {key_id!r}"
+                )
+        if collaboration and not keys:
             keys = [{}]
         if len(keys) != 1:
             raise ValidationError(

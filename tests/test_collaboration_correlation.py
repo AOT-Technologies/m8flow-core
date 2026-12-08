@@ -88,6 +88,73 @@ def test_internal_selects_property_and_group_after_restart(engine, session):
         assert api.run_due_scheduler_jobs(restarted, tenant_id=actor[0], now=NOW) == 0
 
 
+@pytest.fixture
+def mixed_correlation_source():
+    return (
+        SOURCE.replace(
+            '<correlationProperty id="OrderId">',
+            '<message id="ConfirmationMessage" name="Order confirmed"/>\n'
+            '<correlationProperty id="OrderId">',
+        )
+        .replace(
+            '<correlationKey id="OrderKey">',
+            '<messageFlow id="ConfirmationFlow" sourceRef="SendConfirmation" '
+            'targetRef="ReceiveConfirmation" messageRef="tns:ConfirmationMessage"/>\n'
+            '<correlationKey id="OrderKey">',
+        )
+        .replace(
+            '<sequenceFlow id="S2" sourceRef="Send" targetRef="SenderEnd"/>',
+            '<intermediateThrowEvent id="SendConfirmation">'
+            '<messageEventDefinition messageRef="tns:ConfirmationMessage"/>'
+            "</intermediateThrowEvent>\n"
+            '<sequenceFlow id="S2" sourceRef="Send" targetRef="SendConfirmation"/>\n'
+            '<sequenceFlow id="S3" sourceRef="SendConfirmation" '
+            'targetRef="SenderEnd"/>',
+        )
+        .replace(
+            '<sequenceFlow id="R2" sourceRef="Receive" targetRef="ReceiverEnd"/>',
+            '<intermediateCatchEvent id="ReceiveConfirmation">'
+            '<messageEventDefinition messageRef="tns:ConfirmationMessage"/>'
+            "</intermediateCatchEvent>\n"
+            '<sequenceFlow id="R2" sourceRef="Receive" '
+            'targetRef="ReceiveConfirmation"/>\n'
+            '<sequenceFlow id="R3" sourceRef="ReceiveConfirmation" '
+            'targetRef="ReceiverEnd"/>',
+        )
+    )
+
+
+def test_internal_delivery_mixes_keyed_and_unkeyed_catches(
+    session, mixed_correlation_source
+):
+    actor = seed_actor(session, "mixed-correlation")
+    definition = deploy(session, actor, mixed_correlation_source)
+    matching = start(session, actor, definition)
+    different_order = start(session, actor, definition, order=18)
+    different_group = start(session, actor, definition, key="other")
+    start(session, actor, definition, "Sender")
+
+    assert api.run_due_scheduler_jobs(session, tenant_id=actor[0], now=NOW) == 2
+    assert matching.status == "complete"
+    assert different_order.status == different_group.status == "waiting"
+
+
+def test_import_rejects_partially_applicable_correlation_key(
+    session, mixed_correlation_source
+):
+    actor = seed_actor(session, "partial-correlation")
+    source = mixed_correlation_source.replace(
+        "</correlationProperty>",
+        '<correlationPropertyRetrievalExpression messageRef="tns:ConfirmationMessage">'
+        "<messagePath>order/id</messagePath>"
+        "</correlationPropertyRetrievalExpression></correlationProperty>",
+        1,
+    )
+
+    with pytest.raises(api.ValidationError, match="ReceiveConfirmation"):
+        deploy(session, actor, source)
+
+
 def test_external_selectors_idempotency_ambiguity_and_rollback(session):
     actor = seed_actor(session, "external-collaboration")
     definition = deploy(session, actor, SOURCE)
