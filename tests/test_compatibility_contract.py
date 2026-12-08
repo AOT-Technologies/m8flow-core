@@ -544,6 +544,7 @@ def test_legacy_gateway_with_multiple_timers_fails_explicitly_on_restore() -> No
 
     from m8flow_core.errors import ValidationError
     from m8flow_core.services.event_gateway_runtime import timer_event_definition
+    from m8flow_core.services.event_subprocess_runtime import pending_timer
     from m8flow_core.services.workflow_engine import (
         _WORKFLOW_SERIALIZER,
         _build_workflow,
@@ -566,3 +567,5 @@ def test_legacy_gateway_with_multiple_timers_fails_explicitly_on_restore() -> No
         _restore_workflow(serialized)
     with pytest.raises(ValidationError, match="at most one timer"):
         timer_event_definition(task)
+    with pytest.raises(ValidationError, match="at most one timer"):
+        pending_timer(task)

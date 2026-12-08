@@ -160,9 +160,11 @@ covered too; see [BPMN support](bpmn-support.md#supported-elements).
 The following BPMN features aren't tested in the library:
 
 - **Event subprocesses**, triggered by events inside a running parent process,
-  often for cancellation or exception handling. Non-interrupting timer,
-  interrupting/non-interrupting signal, and error and escalation event
-  subprocesses are covered; message and conditional ones aren't.
+  often for cancellation or exception handling. Timer, conditional, signal,
+  Multiple and Parallel Multiple starts (interrupting and non-interrupting),
+  and error and escalation event subprocesses are covered; message ones
+  aren't. A condition is checked between steps, so a value that turns true and
+  back to false within one automatic run isn't seen.
 - **Advanced compensation combinations.** Boundary handlers and scoped
   throws and end events are supported, as is Transaction cancellation.
   Compensation models that require event subprocesses, loops, multi-instance
@@ -181,9 +183,9 @@ apply across separate gateways or to independent timer catches.
 
 Exclusive event-based gateways cover signal races with a timer or a modeled
 collaboration message. External message correlation behind these gateways,
-parallel/instantiating gateways, and compound Multiple/Parallel Multiple events
-remain outside the supported contract. Queued event publication timestamps do
-not override runtime consumption order.
+parallel/instantiating gateways, and Multiple/Parallel Multiple events outside
+event subprocess starts remain outside the supported contract. Queued event
+publication timestamps do not override runtime consumption order.
 An overdue timer has no priority over a signal published after its deadline:
 if timer processing is delayed and the runtime consumes that signal first,
 the signal wins. Once the timer is consumed, later signal delivery cannot win.
