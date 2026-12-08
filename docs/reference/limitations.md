@@ -164,9 +164,11 @@ covered too; see [BPMN support](bpmn-support.md#supported-elements).
 The following BPMN features aren't tested in the library:
 
 - **Event subprocesses**, triggered by events inside a running parent process,
-  often for cancellation or exception handling. Non-interrupting timer,
-  interrupting/non-interrupting signal, and error and escalation event
-  subprocesses are covered; message and conditional ones aren't.
+  often for cancellation or exception handling. Timer, conditional, signal,
+  Multiple and Parallel Multiple starts (interrupting and non-interrupting),
+  and error and escalation event subprocesses are covered; message ones
+  aren't. A condition is checked between steps, so a value that turns true and
+  back to false within one automatic run isn't seen.
 - **Advanced compensation combinations.** Boundary handlers and scoped
   throws and end events are supported, as is Transaction cancellation.
   Compensation models that require event subprocesses, loops, multi-instance

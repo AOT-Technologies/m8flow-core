@@ -90,6 +90,10 @@ from m8flow_core.services.compensation_runtime import (
     runtime_task,
     runtime_tasks,
 )
+from m8flow_core.services.event_subprocess_runtime import (
+    advance_event_subprocesses,
+    pending_timer,
+)
 from m8flow_core.services.lane_assignment import (
     assign_work_item_potential_owners,
 )
@@ -1179,9 +1183,7 @@ def _refresh_waiting_process_instance_workflow(
     )
     if coordinator(workflow):
         for task in runtime_tasks(workflow, state=TaskState.WAITING):
-            if isinstance(
-                getattr(task.task_spec, "event_definition", None), TimerEventDefinition
-            ):
+            if pending_timer(task) is not None:
                 value = _waiting_timer_event_value(task)
                 if _timer_event_run_at_in_seconds(value) <= timestamp.timestamp():
                     task.internal_data["event_value"] = _forced_due_timer_event_value(
@@ -1362,10 +1364,14 @@ def _run_all_catching_bpmn_errors(workflow: BpmnWorkflow) -> None:
     while True:
         try:
             workflow.run_all(halt_on_manual=True)
-            return
         except Exception as exc:
             if not _throw_bpmn_error_from_task_code(workflow, exc):
                 raise
+            continue
+        # Conditions are checked between runs; an event subprocess that starts
+        # or is withdrawn needs another run.
+        if not advance_event_subprocesses(workflow):
+            return
 
 
 def _throw_bpmn_error_from_task_code(workflow: BpmnWorkflow, exc: Exception) -> bool:
@@ -2567,6 +2573,30 @@ def _upsert_work_item(
     return work_item
 
 
+def refresh_resumed_instance_runtime(
+    session: Session,
+    process_instance: ProcessInstanceModel,
+    occurred_at: datetime,
+) -> None:
+    """Give a resumed instance its waiting status and timer job back.
+
+    The scheduler drops a suspended instance's timer job, and only a waiting or
+    user-input instance has its timers run, so without this no timer fired again.
+    """
+    if process_instance.workflow_state_json is None:
+        return
+    workflow = _restore_workflow(process_instance.workflow_state_json)
+    _update_process_instance_status_from_workflow(
+        process_instance, workflow, occurred_at=occurred_at
+    )
+    _sync_intermediate_timer_scheduler_job(
+        session,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+    )
+
+
 def _update_process_instance_status_from_workflow(
     process_instance: ProcessInstanceModel,
     workflow: BpmnWorkflow,
@@ -2804,8 +2834,9 @@ def _collect_waiting_timer_payloads(
     timer_payloads: list[dict[str, Any]] = []
     states = TaskState.WAITING | TaskState.READY if include_ready else TaskState.WAITING
     for task in runtime_tasks(workflow, state=states):
-        event_definition = getattr(task.task_spec, "event_definition", None)
-        if not isinstance(event_definition, TimerEventDefinition):
+        # A Multiple event subprocess start may wait for a timer too.
+        event_definition = pending_timer(task)
+        if event_definition is None:
             continue
         # Only the top-level process's start events start new instances. An
         # event subprocess's timer start runs inside a live instance, so it is
