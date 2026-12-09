@@ -491,6 +491,41 @@ def test_hold_for_starts_only_if_still_true(session: Session, user: UserModel) -
     assert len(_instances(session)) == 1
 
 
+def test_a_fractional_hold_rounds_up_to_a_whole_second(
+    session: Session, user: UserModel
+) -> None:
+    options = 'key="sku" holdFor="PT0.5S"'
+    definition = _import(session, user, _bpmn("stock_level &lt; 50", options=options))
+    _publish(session, definition.id)
+
+    assert _actions(_write(session, stock_level=10)) == ["held"]
+    [hold] = _jobs(session, "conditional_start_hold")
+    assert hold.run_at == T0 + timedelta(seconds=1)
+    _run_jobs(session, T0 + timedelta(milliseconds=500))
+    assert _instances(session) == []
+
+
+def test_a_queued_start_survives_a_restart_and_runs_once(
+    engine, session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, LOW_STOCK)
+    _publish(session, definition.id)
+    assert _actions(_write(session, stock_level=10)) == ["queued"]
+    session.commit()
+
+    # Each run is a fresh process: only the committed job carries the start.
+    for expected in (1, 0):
+        with Session(engine) as restarted:
+            assert (
+                api.run_due_scheduler_jobs(restarted, now=T0, tenant_id=TENANT_ID)
+                == expected
+            )
+            restarted.commit()
+    with Session(engine) as restarted:
+        assert len(_instances(restarted)) == 1
+        assert _jobs(restarted, "conditional_start_occurrence") == []
+
+
 # ---------------------------------------------------------------------------
 # Start shapes
 
@@ -707,6 +742,64 @@ def test_a_fact_source_polls_a_connector(session: Session, user: UserModel) -> N
         _run_jobs(session, T0 + timedelta(minutes=30))
     session.refresh(source)
     assert source.last_error == "ValueError: Connector failed: ERP is down"
+
+
+def test_a_keyed_fact_source_reply_is_a_snapshot(
+    session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, LOW_STOCK)
+    _publish(session, definition.id)
+    api.save_fact_source(
+        session,
+        tenant_id=TENANT_ID,
+        process_model_identifier=MODEL,
+        name="stock_level",
+        connector="erp/Stock",
+        parameters={},
+        items_path="items",
+        key_path="sku",
+        value_path="qty",
+        interval_seconds=300,
+        timestamp=T0,
+    )
+    _write(session, key="C3", stock_level=70)
+    connector = _StockConnector(payload={"items": [{"sku": "A1", "qty": 10}]})
+
+    def poll(minutes: int) -> None:
+        with api.service_task_registry_scope(api.ServiceTaskRegistry((connector,))):
+            _run_jobs(session, T0 + timedelta(minutes=minutes))
+            _run_jobs(session, T0 + timedelta(minutes=minutes))
+
+    def keys() -> list[str]:
+        facts = api.list_process_model_facts(
+            session, tenant_id=TENANT_ID, process_model_identifier=MODEL
+        )
+        return sorted(fact.fact_key for fact in facts)
+
+    poll(5)
+    assert len(_instances(session)) == 1
+    assert keys() == ["A1", "C3"]
+
+    # A1 leaves the reply: its fact goes and its start re-arms. C3 was written
+    # by someone else, so the source leaves it alone.
+    connector.payload = {"items": []}
+    poll(10)
+    assert keys() == ["C3"]
+    removal = session.scalars(
+        select(ProcessModelFactLogModel)
+        .where(ProcessModelFactLogModel.fact_key == "A1")
+        .order_by(ProcessModelFactLogModel.id.desc())
+    ).first()
+    assert removal is not None
+    assert removal.changes_json == {
+        "stock_level": {"old": 10, "new": None, "removed": True}
+    }
+    assert [outcome["action"] for outcome in removal.outcome_json] == ["rearmed"]
+
+    # Back with the condition still true: a new edge, a new instance.
+    connector.payload = {"items": [{"sku": "A1", "qty": 10}]}
+    poll(15)
+    assert len(_instances(session)) == 2
 
 
 def test_a_collaboration_pool_starts_on_its_condition(
