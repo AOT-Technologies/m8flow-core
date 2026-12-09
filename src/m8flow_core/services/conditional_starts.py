@@ -20,6 +20,7 @@ import ast
 import builtins
 import hashlib
 import json
+import math
 from collections.abc import Callable, Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -207,7 +208,9 @@ def _hold_for_seconds(value: str | None, label: str) -> int | None:
         raise ValidationError(f"{label}: holdFor must be an ISO 8601 duration") from exc
     if seconds <= 0:
         raise ValidationError(f"{label}: holdFor must be longer than zero")
-    return int(seconds)
+    # Holds are kept in whole seconds: round up, so a hold is never shorter
+    # than asked and a fractional one never becomes no hold at all.
+    return math.ceil(float(seconds))
 
 
 # ---------------------------------------------------------------------------
@@ -747,7 +750,11 @@ def save_fact_source(
     enabled: bool = True,
     timestamp: datetime | None = None,
 ) -> ProcessModelFactSourceModel:
-    """Create or replace the scheduled connector read that fills one fact."""
+    """Create or replace the scheduled connector read that fills one fact.
+
+    With ``items_path``, each reply is a snapshot of every key: a key the
+    source wrote before and no longer lists is dropped from the facts.
+    """
     from m8flow_core.services.service_tasks import split_service_task_operation_id
 
     timestamp = _timestamp(timestamp)
@@ -854,6 +861,8 @@ def execute_fact_source_poll(
                     source_ref=str(source.id),
                     timestamp=occurred_at,
                 )
+            if source.items_path is not None:
+                _forget_unlisted_keys(session, source, readings, occurred_at)
     except (BpmnCoreError, ValueError, KeyError, TypeError) as exc:
         source.failure_count += 1
         source.last_error = f"{type(exc).__name__}: {exc}"[:2000]
@@ -862,6 +871,70 @@ def execute_fact_source_poll(
         source.last_error = None
         source.last_success_at = occurred_at
     _schedule_poll(session, source, occurred_at)
+
+
+def _forget_unlisted_keys(
+    session: Session,
+    source: ProcessModelFactSourceModel,
+    readings: Mapping[str, Any],
+    timestamp: datetime,
+) -> None:
+    """A keyed reply is a snapshot: a key it no longer lists is gone.
+
+    Drop the fact this source last wrote for that key and re-arm the starts
+    that read it, so the key starts again if it comes back with its condition
+    true. A value someone else wrote since is not the source's to drop.
+    """
+    tenant_id = source.m8f_tenant_id
+    model = source.process_model_identifier
+    gone = session.scalars(
+        select(ProcessModelFactModel).where(
+            ProcessModelFactModel.m8f_tenant_id == tenant_id,
+            ProcessModelFactModel.process_model_identifier == model,
+            ProcessModelFactModel.name == source.name,
+            ProcessModelFactModel.updated_by == f"pull:{source.id}",
+            ProcessModelFactModel.fact_key.not_in(list(readings)),
+        )
+    ).all()
+    if not gone:
+        return
+    active = [
+        row
+        for row in _active_starts(session, tenant_id, model, lock=True)
+        if source.name in row.fact_names
+    ]
+    for fact in gone:
+        outcomes = []
+        for row in active:
+            state = _state(session, row, fact.fact_key, timestamp)
+            was_true = state.last_result is True
+            state.last_result = None
+            state.true_since = None
+            _delete_job(session, tenant_id, _hold_job_key(state))
+            outcomes.append(
+                {
+                    "bpmnProcessId": row.bpmn_process_id,
+                    "startEventId": row.start_event_id,
+                    "result": None,
+                    "action": "rearmed" if was_true else "none",
+                }
+            )
+        session.add(
+            ProcessModelFactLogModel(
+                m8f_tenant_id=tenant_id,
+                process_model_identifier=model,
+                fact_key=fact.fact_key,
+                changes_json={
+                    source.name: {"old": fact.value_json, "new": None, "removed": True}
+                },
+                source="pull",
+                source_ref=str(source.id),
+                outcome_json=outcomes,
+                recorded_at=timestamp,
+            )
+        )
+        session.delete(fact)
+    session.flush()
 
 
 def _readings(source: ProcessModelFactSourceModel, payload: object) -> dict[str, Any]:
