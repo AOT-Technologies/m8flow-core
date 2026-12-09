@@ -36,6 +36,8 @@ from sqlalchemy.orm import Session
 
 from m8flow_core.errors import (
     CompensationExecutionError,
+    DataStoreConflictError,
+    DataStoreExecutionError,
     InvalidStateError,
     NotFoundError,
     ServiceTaskExecutionError,
@@ -90,6 +92,7 @@ from m8flow_core.services.compensation_runtime import (
     runtime_task,
     runtime_tasks,
 )
+from m8flow_core.services.data_stores import has_data_stores, refresh_data_store_task
 from m8flow_core.services.event_subprocess_runtime import (
     advance_event_subprocesses,
     pending_timer,
@@ -201,6 +204,7 @@ def initialize_process_instance_workflow(
         bpmn_xml=bpmn_xml,
         dmn_xml=dmn_xml,
         bpmn_process_id=bpmn_process_id,
+        data_store_session=session,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
@@ -399,6 +403,7 @@ def _initialize_process_instance_from_timer_start_definition(
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
         bpmn_process_id=selected_process_id,
+        data_store_session=session,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
@@ -512,6 +517,7 @@ def _start_collaboration_participant(
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
         bpmn_process_id=selected_process_id,
+        data_store_session=session,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
@@ -652,6 +658,7 @@ def advance_process_instance_workflow(
     occurred_at = _resolve_timestamp(completed_at)
     workflow = _restore_workflow(
         process_instance.workflow_state_json,
+        data_store_session=session,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
@@ -685,7 +692,18 @@ def advance_process_instance_workflow(
                 process_instance_id=process_instance_id,
             ),
         )
-    completed_task.complete()
+    try:
+        completed_task.complete()
+    except (DataStoreConflictError, DataStoreExecutionError):
+        _transition_process_instance_to_error_for_failed_workflow_task(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            failed_task_guid=str(completed_task.id),
+        )
+        raise
     _run_workflow_with_service_task_failure_handling(
         session,
         tenant_id=tenant_id,
@@ -737,7 +755,15 @@ def _prepare_process_instance_from_definition(
 ) -> tuple[ProcessInstanceModel, str]:
     # Publications, receipts and signal instances share the caller's transaction.
     source = process_definition.source_bpmn_xml or ""
-    if "signalEventDefinition" in source or "messageEventDefinition" in source:
+    if any(
+        tag in source
+        for tag in (
+            "signalEventDefinition",
+            "messageEventDefinition",
+            "dataStore",
+            "callActivity",
+        )
+    ):
         return _prepare_process_instance_from_definition_in_session(
             session,
             tenant_id=tenant_id,
@@ -1017,6 +1043,7 @@ def retry_errored_service_task_workflow_if_needed(
     timestamp = _resolve_timestamp(occurred_at)
     workflow = _restore_workflow(
         serialized_state,
+        data_store_session=session,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
@@ -1033,9 +1060,10 @@ def retry_errored_service_task_workflow_if_needed(
     comp = coordinator(workflow)
     compensation_retry = comp is not None and comp.retry(metadata)
     managed_messages = has_managed_messages(workflow)
+    persistent_data = has_data_stores(workflow)
     failed_tasks = (
         runtime_tasks(workflow, state=TaskState.ERROR)
-        if managed_messages
+        if managed_messages or persistent_data
         else _errored_service_tasks(workflow)
     )
     failed_task_ids = [task.id for task in failed_tasks]
@@ -1058,7 +1086,16 @@ def retry_errored_service_task_workflow_if_needed(
             if managed_messages:
                 task_data.update(runtime_task(workflow, task_id).data)
                 task_data.update(metadata)
+            if persistent_data:
+                runtime_task(workflow, task_id).internal_data.pop(
+                    "m8f_data_store_versions", None
+                )
+                runtime_task(workflow, task_id).internal_data.pop(
+                    "m8f_data_store_outputs_written", None
+                )
             workflow.reset_from_task_id(task_id, data=task_data)
+            if persistent_data:
+                refresh_data_store_task(runtime_task(workflow, task_id))
 
     _run_workflow_with_service_task_failure_handling(
         session,
@@ -1124,6 +1161,7 @@ def sync_open_work_item_potential_owners(
 
     workflow = _restore_workflow(
         process_instance.workflow_state_json,
+        data_store_session=session,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
@@ -1172,6 +1210,7 @@ def _refresh_waiting_process_instance_workflow(
     timestamp = _resolve_timestamp(occurred_at)
     workflow = _restore_workflow(
         process_instance.workflow_state_json,
+        data_store_session=session,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
@@ -1259,6 +1298,7 @@ def repair_process_instance_runtime_representation(
 
     workflow = _restore_workflow(
         serialized_state,
+        data_store_session=session,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
@@ -1283,6 +1323,7 @@ def _failure_state_may_use_independent_session(
     """Keep collaboration, compensation, and event recovery transactional."""
     return (
         process_instance.collaboration_correlation_key is None
+        and not has_data_stores(workflow)
         and not coordinator(workflow)
         and not has_managed_messages(workflow)
         and not any(
@@ -1312,7 +1353,12 @@ def _run_workflow_with_service_task_failure_handling(
             comp.run()
         else:
             _run_all_catching_bpmn_errors(workflow)
-    except (ServiceTaskExecutionError, CompensationExecutionError) as exc:
+    except (
+        ServiceTaskExecutionError,
+        CompensationExecutionError,
+        DataStoreConflictError,
+        DataStoreExecutionError,
+    ) as exc:
         if (
             autonomous_failure_state_persistence
             and _failure_state_may_use_independent_session(process_instance, workflow)
@@ -1339,7 +1385,7 @@ def _run_workflow_with_service_task_failure_handling(
             exc.compensation_recovery_flushed = True
         raise
     except WorkflowTaskException as exc:
-        if has_managed_messages(workflow):
+        if has_managed_messages(workflow) or has_data_stores(workflow):
             _transition_process_instance_to_error_for_failed_workflow_task(
                 session,
                 tenant_id=tenant_id,
@@ -1522,6 +1568,8 @@ def _transition_process_instance_to_error_for_failed_workflow_task(
     recovery_only: bool = False,
 ) -> None:
     errored_service_tasks = _errored_service_tasks(workflow)
+    if has_data_stores(workflow):
+        errored_service_tasks = runtime_tasks(workflow, state=TaskState.ERROR)
     if failed_task_guid is None and errored_service_tasks:
         failed_task_guid = str(errored_service_tasks[0].id)
 
@@ -2786,6 +2834,10 @@ def _collect_timer_start_payloads_for_definition(
         dmn_xml=process_definition.source_dmn_xml,
         bpmn_process_id=None,
     )
+    if has_data_stores(workflow):
+        # Discover starts without executing a due start or its store-writing tasks.
+        _prime_collaboration_start_events(workflow)
+        return _collect_timer_start_payloads(workflow, include_ready=True)
     workflow.run_all(halt_on_manual=True)
     return _collect_timer_start_payloads(workflow)
 

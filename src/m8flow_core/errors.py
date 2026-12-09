@@ -41,6 +41,14 @@ class MessageDeliveryConflictError(InvalidStateError):
     """A committed delivery ID was reused with different inputs."""
 
 
+class DataStoreExecutionError(BpmnCoreError, RuntimeError):
+    """A persistent Data Store could not be read or written."""
+
+
+class DataStoreConflictError(InvalidStateError):
+    """A Data Store changed after the task observed its revision."""
+
+
 class AuthorizationError(BpmnCoreError, PermissionError):
     """The caller is not allowed to perform the operation.
 
@@ -74,6 +82,8 @@ class CallActivityResolutionError(ValidationError):
 
 
 __all__ = [
+    "DataStoreExecutionError",
+    "DataStoreConflictError",
     "AmbiguousMessageCorrelationError",
     "AuthorizationError",
     "BpmnCoreError",

@@ -30,6 +30,10 @@ from m8flow_core.errors import (
     ServiceTaskExecutionError,
 )
 from m8flow_core.models.process_instance_event import TaskEventType
+from m8flow_core.services.data_stores import (
+    bind_data_store_specs,
+    refresh_data_store_task,
+)
 
 
 def coordinator(workflow: Any) -> CompensationCoordinator | None:
@@ -121,6 +125,11 @@ class CompensationCoordinator:
 
     def bind(self, workflow: Any) -> None:
         workflow._m8f_compensation = self
+        binding = getattr(self.workflow, "_m8f_data_store_binding", (None, None))
+        workflow._m8f_data_store_binding = binding
+        bind_data_store_specs(
+            [workflow.spec, *workflow.subprocess_specs.values()], *binding
+        )
         for spec in [workflow.spec, *workflow.subprocess_specs.values()]:
             for task_spec in spec.task_specs.values():
                 if id(task_spec) not in self._bound:
@@ -307,6 +316,10 @@ class CompensationCoordinator:
             key: self.serializer.from_dict(deepcopy(value))
             for key, value in template["subprocess_specs"].items()
         }
+        bind_data_store_specs(
+            [spec, *sub_specs.values()],
+            *getattr(self.workflow, "_m8f_data_store_binding", (None, None)),
+        )
         handler = BpmnWorkflow(
             spec, sub_specs, script_engine=self.workflow.script_engine
         )
@@ -435,6 +448,7 @@ class CompensationCoordinator:
             handler = self.handlers[record["source_task_guid"]]
             for task in handler.get_tasks(state=TaskState.ERROR):
                 task.data.update(metadata or {})
+                refresh_data_store_task(task)
                 task._set_state(TaskState.READY)
             record.update(
                 status="running", failure_details=None, attempts=record["attempts"] + 1
