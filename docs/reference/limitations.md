@@ -167,6 +167,8 @@ The following BPMN features aren't tested in the library:
   back to false within one automatic run isn't seen.
 - **Advanced compensation combinations.** Boundary handlers and scoped
   throws and end events are supported, as is Transaction cancellation.
+  Compensation event subprocesses (an event subprocess with a compensation
+  start event) aren't supported.
   Compensation models that require event subprocesses, loops, multi-instance
   activities, call activities, nested Transactions inside a cancellable
   Transaction, or automatic compensation from BPMN errors are rejected. See
@@ -176,6 +178,12 @@ The following BPMN features aren't tested in the library:
   caught only by a matching error boundary. Error event subprocesses catch
   errors thrown by the model, such as by an error end event, but not these.
 - **Other non-interrupting events**, beyond the tested timer and signal forms.
+- **Conversations and Choreographies.** These modeling-only views aren't
+  executed: the parser ignores Conversation, Sub-Conversation, Call
+  Conversation, Conversation Link and Choreography elements, and message
+  correlation reads only correlation keys placed directly on the
+  collaboration, not ones nested in a Conversation. Hosts should reject them
+  so modelers aren't misled.
 
 ## Operations and observability
 

@@ -314,3 +314,13 @@ def test_embedded_catch_receives_the_optional_message_variable(session, actor):
 def test_invalid_message_model_rejected_on_import(session, actor, invalid):
     with pytest.raises(api.ValidationError):
         deploy(session, actor, invalid)
+
+
+def test_correlation_key_inside_conversation_is_not_read(session, actor):
+    # Conversations are modeling-only; keys must sit directly on the collaboration.
+    nested = BPMN.replace(
+        '<correlationKey id="payment_key"',
+        '<conversation id="payment_talk"><correlationKey id="payment_key"',
+    ).replace("</correlationKey>", "</correlationKey></conversation>")
+    with pytest.raises(api.ValidationError, match="'payment_key' is missing"):
+        deploy(session, actor, nested)

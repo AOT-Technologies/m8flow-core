@@ -85,9 +85,6 @@ def _subscriptions(
             for participant in collaboration.findall(BPMN + "participant")
         ):
             keys.extend(collaboration.findall(BPMN + "correlationKey"))
-            keys.extend(
-                collaboration.findall(f".//{BPMN}conversation/{BPMN}correlationKey")
-            )
     indexed_keys = _index(keys)
     subscriptions = []
     used_keys = set()

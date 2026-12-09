@@ -139,6 +139,9 @@ The following elements and behaviors aren't covered:
 - Multiple/Parallel Multiple events outside event subprocess starts, and
   event-based gateways
 - Asynchronous service tasks that complete through a callback
+- Compensation event subprocesses
+- Conversations and Choreographies, which are ignored; correlation keys must
+  sit directly on the collaboration
 
 [Limitations](limitations.md#advanced-bpmn-coverage) describes each of them.
 
