@@ -467,6 +467,10 @@ def _initialize_process_instance_from_timer_start_definition(
                 occurred_at=occurred_at,
                 autonomous_failure_state_persistence=False,
             )
+            _cancel_unselected_process_start_events(
+                workflow,
+                selected_start_event_name=timer_start_task_spec_name,
+            )
             forced_due = _force_waiting_timer_start_task_due(
                 workflow,
                 timer_start_task_spec_name=timer_start_task_spec_name,

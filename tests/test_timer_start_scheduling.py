@@ -9,6 +9,7 @@ import math
 from datetime import UTC, datetime
 
 import pytest
+from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -19,6 +20,7 @@ from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
+from m8flow_core.services.workflow_engine import _restore_workflow
 
 TIMER_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions
@@ -360,6 +362,83 @@ def test_manual_start_keeps_recurring_timer_and_timer_occurrence_starts_instance
     assert next_timer_job.payload_json["timer_task"]["event_value"]["next"] == (
         "1970-01-01T00:10:00+00:00"
     )
+
+
+def test_timer_start_cancels_unselected_signal_start_in_instance(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "timer-and-signal-runtime")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="timer-and-signal-runtime-process",
+            user_id=user.id,
+            source_bpmn_xml=TIMER_AND_SIGNAL_START_BPMN,
+            created_at=datetime.fromtimestamp(10, UTC),
+            updated_at=datetime.fromtimestamp(10, UTC),
+        ),
+    )
+    job = session.scalar(
+        select(SchedulerJobModel).where(
+            SchedulerJobModel.m8f_tenant_id == tenant.id,
+            SchedulerJobModel.bpmn_process_definition_id == definition.id,
+            SchedulerJobModel.job_type == "timer_start",
+        )
+    )
+    assert job is not None
+    timer_task = dict(job.payload_json["timer_task"])
+    timer_event_value = dict(timer_task["event_value"])
+    timer_event_value["next"] = "1970-01-01T00:00:00+00:00"
+    timer_task["event_value"] = timer_event_value
+    timer_task["run_at_in_seconds"] = 0
+    job.payload_json = {**job.payload_json, "timer_task": timer_task}
+    job.run_at = datetime.fromtimestamp(0, UTC)
+    session.flush()
+
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=datetime.fromtimestamp(0, UTC),
+            tenant_id=tenant.id,
+        )
+        == 1
+    )
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=datetime.fromtimestamp(0, UTC),
+            tenant_id=tenant.id,
+        )
+        == 1
+    )
+    session.expire_all()
+
+    instances = list(
+        session.scalars(
+            select(ProcessInstanceModel).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+    )
+    assert len(instances) == 1
+    work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id,
+            )
+        )
+    )
+    assert {item.task_name for item in work_items} == {"TimerReview"}
+    workflow = _restore_workflow(instances[0].workflow_state_json)
+    signal_starts = [
+        task
+        for task in workflow.get_tasks()
+        if task.workflow is workflow and task.task_spec.name == "SignalStart"
+    ]
+    assert len(signal_starts) == 1
+    assert signal_starts[0].state == TaskState.CANCELLED
 
 
 def test_import_definition_schedules_timer_start_job(session: Session) -> None:
