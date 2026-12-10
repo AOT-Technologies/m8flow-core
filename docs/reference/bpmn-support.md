@@ -44,6 +44,7 @@ The following elements are supported:
 | Signal intermediate catch | Receives matching publications while waiting |
 | Signal boundary event | Interrupting and repeatable non-interrupting handlers |
 | Signal start event | Creates one instance per matching active start subscription and occurrence in a single-process definition |
+| Multiple and Parallel Multiple signal start events | For a single-process definition, any signal starts a Multiple Start. A Parallel Multiple Start waits for each distinct modeled signal and then resets. |
 | Signal event subprocess | Interrupting and repeatable non-interrupting starts, including nested scopes and human tasks |
 | Sequence flow with condition expression | Python expressions evaluated against task data |
 | User task | Becomes a human task that users claim and complete |

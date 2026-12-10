@@ -108,6 +108,7 @@ EXPECTED_COMMAND_FIELDS = {
         "process_xml_digest",
         "created_at",
         "updated_at",
+        "activate_signal_starts",
     ],
     InitializeProcessInstanceFromDefinitionCommand: [
         "tenant_id",
@@ -238,6 +239,7 @@ def test_schema_table_names_are_compatible_baseline() -> None:
         "signal_subscription",
         "signal_delivery",
         "signal_registry_state",
+        "signal_start_progress",
     }
     assert expected_tables.issubset(Base.metadata.tables)
 

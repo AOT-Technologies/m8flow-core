@@ -119,6 +119,8 @@ from m8flow_core.services.scheduler_jobs import (
 )
 from m8flow_core.services.signal_runtime import (
     RuntimeSignalDefinition,
+    signal_start_requires_event,
+    top_level_signal_start_ids,
 )
 from m8flow_core.services.tenant_users import (
     ensure_user_belongs_to_tenant,
@@ -233,6 +235,15 @@ def initialize_process_instance_workflow(
             process_instance_id=process_instance_id,
         ),
     )
+    signal_starts = top_level_signal_start_ids(bpmn_xml, bpmn_process_id)
+    if signal_starts and any(
+        isinstance(start.event_definition, NoneEventDefinition)
+        for start in workflow.spec.bpmn_start_events
+    ):
+        _prime_collaboration_start_events(workflow)
+        for task in workflow.get_tasks(state=TaskState.READY | TaskState.WAITING):
+            if task.workflow is workflow and task.task_spec.name in signal_starts:
+                task.cancel()
     try:
         _run_workflow_with_service_task_failure_handling(
             session,
@@ -323,6 +334,10 @@ def initialize_process_instance_from_definition(
             )
     if collaboration_correlation_key is not None:
         raise ValidationError("A correlation key requires a collaboration definition")
+    if signal_start_requires_event(
+        _require_source_bpmn_xml(process_definition), bpmn_process_id=bpmn_process_id
+    ):
+        raise ValidationError("This process starts through a modeled signal")
     process_instance, selected_process_id = _prepare_process_instance_from_definition(
         session,
         tenant_id=tenant_id,

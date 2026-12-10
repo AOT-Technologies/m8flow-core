@@ -98,6 +98,7 @@ class ImportBpmnProcessDefinitionCommand:
     process_xml_digest: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    activate_signal_starts: bool = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -206,7 +206,8 @@ three compensation journal tables. Revision `20261112_0005` adds the
 collaboration key, lookup index, and same-tenant definition reference.
 Revision `20261116_0006` adds a same-tenant reference to the instance's BPMN
 process. Revision `20261117_0007` adds the external message subscription and
-receipt tables. The sample app enables foreign-key enforcement on its SQLite
+receipt tables. Revision `20261210_0008` persists partial Parallel Multiple
+Signal Starts. The sample app enables foreign-key enforcement on its SQLite
 connections.
 Startup applies these revisions automatically.
 You can also run `uv run alembic upgrade head` from `sample_app/` before starting
