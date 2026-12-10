@@ -42,6 +42,7 @@ Steps for one task, for readers who already know the basics:
 - [Run timers and scheduled retries](how-to/run-timers-and-retries.md)
 - [Publish and deliver BPMN signals](how-to/publish-signals.md)
 - [Correlate external BPMN messages](how-to/correlate-messages.md)
+- [Start processes when a condition becomes true](how-to/start-processes-on-conditions.md)
 - [Run compensation handlers](how-to/run-compensation.md)
 - [Call external services from service tasks](how-to/call-external-services.md)
 - [Customize authorization](how-to/customize-authorization.md)

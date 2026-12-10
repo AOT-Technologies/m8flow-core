@@ -20,7 +20,18 @@ and what each version part means.
 
 - Public persistent Data Store provider contract, tenant/session binding, BPMN
   associations, snapshot serialization, atomic outputs, and stale-write errors.
-
+- Conditional start events placed directly in a process or pool start an
+  instance when their condition over the process model's facts turns from
+  false to true, per key, with the `key`, `singleActive`, and `holdFor` options
+  on `m8flow:conditionalStart`. New functions write and read facts
+  (`write_process_model_facts`, `list_process_model_facts`,
+  `list_process_model_fact_log`, `prune_process_model_fact_log`), activate a
+  release's starts (`reconcile_conditional_starts`, `list_conditional_starts`),
+  and poll connectors for facts (`save_fact_source`, `list_fact_sources`,
+  `delete_fact_source`). Scripts write facts with `set_fact`. Migration
+  `conditional_start_watcher` adds five tenant-owned tables, and the scheduler
+  runs three new job types. See
+  [Start processes when a condition becomes true](docs/how-to/start-processes-on-conditions.md).
 
 ### Fixed
 

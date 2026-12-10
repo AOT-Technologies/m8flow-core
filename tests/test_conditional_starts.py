@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 
 import pytest
 from sqlalchemy import select
@@ -254,6 +256,24 @@ def test_a_true_edge_starts_one_instance_with_the_facts(
     assert len(_instances(session)) == 2
 
 
+def test_a_started_instance_gets_every_fact_of_its_key(
+    session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, LOW_STOCK)
+    _publish(session, definition.id)
+    _write(session, supplier="Acme")
+    _write(session, key="B2", supplier="Other")
+
+    assert _actions(_write(session, stock_level=10)) == ["queued"]
+    _run_jobs(session)
+    [instance] = _instances(session)
+    assert _instance_data(session, instance) == {
+        "stock_level": 10,
+        "supplier": "Acme",
+        "sku": "A1",
+    }
+
+
 def test_keys_are_tracked_separately(session: Session, user: UserModel) -> None:
     definition = _import(session, user, LOW_STOCK)
     _publish(session, definition.id)
@@ -351,6 +371,40 @@ def test_a_repeated_delivery_replays_the_first_result(
     assert not first.replayed and again.replayed
     assert again.starts == first.starts
     assert len(_jobs(session, "conditional_start_occurrence")) == 1
+
+
+def test_a_concurrent_repeat_delivery_replays_the_first_write(
+    engine, session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, LOW_STOCK)
+    _publish(session, definition.id)
+    session.commit()
+    ready = Barrier(2)
+
+    def deliver(level: int):
+        with Session(engine) as worker, worker.begin():
+            ready.wait(timeout=10)
+            return api.write_process_model_facts(
+                worker,
+                tenant_id=TENANT_ID,
+                process_model_identifier=MODEL,
+                values={"stock_level": level},
+                key="A1",
+                source="push",
+                source_ref="test",
+                delivery_id="same",
+                timestamp=T0,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(deliver, level) for level in (10, 20)]
+        results = [future.result(timeout=30) for future in futures]
+    first, repeat = sorted(results, key=lambda result: result.replayed)
+    assert not first.replayed and repeat.replayed
+    assert _actions(first) == ["queued"] and repeat.starts == first.starts
+    with Session(engine) as check:
+        assert len(_jobs(check, "conditional_start_occurrence")) == 1
+        assert len(check.scalars(select(ProcessModelFactLogModel)).all()) == 1
 
 
 def test_the_key_must_match_the_model(session: Session, user: UserModel) -> None:
@@ -459,6 +513,35 @@ def test_every_published_definition_of_a_model_watches_its_facts(
             ConditionalStartModel.active.is_(True)
         )
     ).all() == [reorder.id]
+
+
+def test_a_write_fires_only_starts_with_its_key_mode(
+    session: Session, user: UserModel
+) -> None:
+    keyed = _import(session, user, LOW_STOCK)
+    unkeyed = _import(
+        session,
+        user,
+        _bpmn("stock_level &lt; 50", options="").replace(
+            "Process_reorder", "Process_total"
+        ),
+    )
+    api.reconcile_conditional_starts(
+        session,
+        tenant_id=TENANT_ID,
+        process_model_identifier=MODEL,
+        active_definition_ids=[keyed.id, unkeyed.id],
+        timestamp=T0,
+    )
+
+    assert [o["bpmnProcessId"] for o in _write(session, stock_level=10).starts] == [
+        "Process_reorder"
+    ]
+    assert [
+        o["bpmnProcessId"] for o in _write(session, key=None, stock_level=10).starts
+    ] == ["Process_total"]
+    _run_jobs(session)
+    assert len(_instances(session)) == 2
 
 
 def test_unpublishing_drops_pending_starts(session: Session, user: UserModel) -> None:

@@ -638,7 +638,8 @@ api.run_due_scheduler_jobs(
 ```
 
 Runs due timer starts, intermediate and boundary timers, recurring timer
-starts, scheduled retries, and collaboration messages. It's a service
+starts, scheduled retries, collaboration messages, conditional starts, and
+fact source polls. It's a service
 function, not a command, because your application calls it from a worker loop,
 not on behalf of a user. It takes the following parameters:
 
@@ -666,6 +667,44 @@ Raises:
 
 [Run timers and scheduled retries](../how-to/run-timers-and-retries.md) shows
 how to call it.
+
+## Conditional starts and facts
+
+Conditional start events start an instance when a condition over a process
+model's facts turns from false to true. These are service functions, not
+commands: each takes a `Session` or `Connection` and keyword arguments, and
+leaves the transaction to the caller.
+[Start processes when a condition becomes true](../how-to/start-processes-on-conditions.md)
+shows how to use them.
+
+| Function | Description |
+|---|---|
+| `reconcile_conditional_starts(session, *, tenant_id, process_model_identifier, active_definition_ids, timestamp=None)` | Activates the conditional starts of the given definitions and deactivates the model's others. On activation, every key whose condition is already true starts one instance. An empty list stops watching and drops pending starts. Returns one outcome per evaluated start and key. |
+| `write_process_model_facts(session, *, tenant_id, process_model_identifier, values, source, source_ref, key=None, delivery_id=None, timestamp=None)` | Saves facts for one key and evaluates the active starts that read a changed fact and match the write's key mode. `source` is `push`, `workflow`, or `pull`. A repeated `delivery_id` returns the first write's result, also when the writes run concurrently. Returns `FactWriteResult`. |
+| `list_process_model_facts(session, *, tenant_id, process_model_identifier, key=None)` | The current facts, optionally for one key |
+| `list_process_model_fact_log(session, *, tenant_id, process_model_identifier, key=None, limit=50, offset=0)` | Fact changes with their start outcomes, newest first |
+| `list_conditional_starts(session, *, tenant_id, process_model_identifier)` | Each active start as `{"start": ConditionalStartModel, "states": [ConditionalStartStateModel, ...]}`, with its memory per key |
+| `save_fact_source(session, *, tenant_id, process_model_identifier, name, connector, parameters, value_path, interval_seconds, items_path=None, key_path=None, enabled=True, timestamp=None)` | Creates or replaces a scheduled connector read that fills the fact `name`. With `items_path` and `key_path`, each reply is a snapshot of every key: a key the source wrote before and no longer lists is dropped and its starts re-arm. |
+| `list_fact_sources(session, *, tenant_id, process_model_identifier)` | The model's fact sources, by name |
+| `delete_fact_source(session, *, tenant_id, process_model_identifier, name)` | Deletes a fact source and its poll job |
+| `prune_process_model_fact_log(session, *, tenant_id, older_than)` | Deletes fact log entries recorded before `older_than`. Returns the count. |
+
+`FactWriteResult` has `changed` (the fact names whose value changed), `starts`
+(one outcome per evaluated start), and `replayed`. Each outcome is a dict with
+`bpmnProcessId`, `startEventId`, `result`, `action`, and, for an evaluation
+error, `error`. `action` is one of `queued`, `held`, `rearmed`, `none`,
+`waiting_for_facts`, `error`, `skipped_active`, or `refused_loop`.
+
+A queued start runs from `run_due_scheduler_jobs`. The instance receives every
+fact of its key as variables, plus the key under the start's `key` name, and
+the metadata `conditional_start_event`, `conditional_start_key`, and
+`conditional_start_depth`. Script tasks can call
+`set_fact(model, name, value, key=None)`; a chain of `MAX_START_DEPTH` (10)
+starts that feed each other is refused as a loop.
+
+Starting a definition by hand whose only start events are conditional raises
+`ValidationError` with `CONDITIONAL_START_ONLY_MESSAGE`. An invalid condition or
+option fails `ImportBpmnProcessDefinitionCommand` with `ValidationError`.
 
 ## Service task hooks
 
