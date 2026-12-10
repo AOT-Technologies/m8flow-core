@@ -29,7 +29,9 @@ from typing import Any, cast
 
 from defusedxml import ElementTree
 from SpiffWorkflow.bpmn.specs.event_definitions.timer import TimerEventDefinition
-from sqlalchemy import CursorResult, delete, select
+from sqlalchemy import CursorResult, delete, insert, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -353,21 +355,24 @@ def write_process_model_facts(
 
     active = _active_starts(session, tenant_id, model, lock=True)
     _check_key(active, fact_key)
-    log = ProcessModelFactLogModel(
-        m8f_tenant_id=tenant_id,
-        process_model_identifier=model,
-        fact_key=fact_key,
-        changes_json={},
-        source=source,
-        source_ref=_text(str(source_ref), "Fact source reference"),
-        delivery_id=delivery_id,
-        outcome_json=[],
-        recorded_at=timestamp,
-    )
-    if delivery_id is not None:
-        replay = _claim_delivery(session, log)
-        if replay is not None:
-            return replay
+    entry: dict[str, Any] = {
+        "m8f_tenant_id": tenant_id,
+        "process_model_identifier": model,
+        "fact_key": fact_key,
+        "changes_json": {},
+        "source": source,
+        "source_ref": _text(str(source_ref), "Fact source reference"),
+        "delivery_id": delivery_id,
+        "outcome_json": [],
+        "recorded_at": timestamp,
+    }
+    if delivery_id is None:
+        log = ProcessModelFactLogModel(**entry)
+    else:
+        claim = _claim_delivery(session, entry)
+        if isinstance(claim, FactWriteResult):
+            return claim
+        log = claim
 
     stored = {
         fact.name: fact
@@ -418,34 +423,58 @@ def write_process_model_facts(
 
 
 def _claim_delivery(
-    session: Session, log: ProcessModelFactLogModel
-) -> FactWriteResult | None:
+    session: Session, entry: Mapping[str, Any]
+) -> ProcessModelFactLogModel | FactWriteResult:
     """Claim the delivery id, or return the result of the write that holds it.
 
-    The claim is the log entry itself, so a concurrent repeat waits on its
-    unique constraint and then replays the first write instead of applying.
+    The claim is the log entry itself. A concurrent repeat waits on its unique
+    constraint, then replays the first write instead of applying. Postgres and
+    SQLite skip the conflict without a savepoint: on SQLite, releasing the
+    outermost savepoint would commit the claim before the write is done.
     """
-    try:
-        with session.begin_nested():
-            session.add(log)
-            session.flush()
-    except IntegrityError:
-        replay = session.scalar(
-            select(ProcessModelFactLogModel).where(
-                ProcessModelFactLogModel.m8f_tenant_id == log.m8f_tenant_id,
-                ProcessModelFactLogModel.process_model_identifier
-                == log.process_model_identifier,
-                ProcessModelFactLogModel.delivery_id == log.delivery_id,
+    model = ProcessModelFactLogModel
+    dialect = session.get_bind().dialect.name
+    claimed: int | None
+    if dialect in {"postgresql", "sqlite"}:
+        dialect_insert = postgresql_insert if dialect == "postgresql" else sqlite_insert
+        claimed = session.scalar(
+            dialect_insert(model)
+            .values(**entry)
+            .on_conflict_do_nothing(
+                index_elements=[
+                    model.m8f_tenant_id,
+                    model.process_model_identifier,
+                    model.delivery_id,
+                ]
             )
+            .returning(model.id)
         )
-        if replay is None:
-            raise
-        return FactWriteResult(
-            changed=sorted(replay.changes_json),
-            starts=list(replay.outcome_json),
-            replayed=True,
+    else:
+        try:
+            with session.begin_nested():
+                result = cast(
+                    CursorResult[Any], session.execute(insert(model).values(**entry))
+                )
+                key = result.inserted_primary_key
+                claimed = None if key is None else key[0]
+        except IntegrityError:
+            claimed = None
+    if claimed is not None:
+        return session.get_one(model, claimed)
+    replay = session.scalar(
+        select(model).where(
+            model.m8f_tenant_id == entry["m8f_tenant_id"],
+            model.process_model_identifier == entry["process_model_identifier"],
+            model.delivery_id == entry["delivery_id"],
         )
-    return None
+    )
+    if replay is None:
+        raise ValidationError(f"Delivery {entry['delivery_id']!r} could not be claimed")
+    return FactWriteResult(
+        changed=sorted(replay.changes_json),
+        starts=list(replay.outcome_json),
+        replayed=True,
+    )
 
 
 def bind_fact_runtime(
