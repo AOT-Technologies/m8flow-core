@@ -84,6 +84,15 @@ The `m8f_collaboration_01` migration adds the nullable, 255-character
 `process_instance.collaboration_correlation_key` and an index over tenant,
 definition, BPMN version, and key. Existing instances have a null key.
 
+### Correlation expression persistence
+
+`message_subscription.property_paths` retains its existing text/JSON encoding.
+Legacy values are relative-path strings; Python expressions are represented as
+`{"language":"python","body":"..."}` values. Workflow snapshots carry the same
+retrieval and binding profiles. Collaboration scheduler jobs additionally store
+`message_payload` and `correlation_digest`; old unkeyed jobs default to an empty
+payload. These additions reuse existing columns and require no schema migration.
+
 ## Process instance references
 
 The nullable `bpmn_process_definition_id` and `bpmn_process_id` each form a
@@ -169,11 +178,13 @@ handler trees, scopes, and journal state. Journal tables provide its queryable
 projection. Snapshot, projection, work items, and events are persisted together
 in the caller's transaction; restarting uses committed progress.
 
-### Correlation expression persistence
+## Host-provided Data Store persistence
 
-`message_subscription.property_paths` retains its existing text/JSON encoding.
-Legacy values are relative-path strings; Python expressions are represented as
-`{"language":"python","body":"..."}` values. Workflow snapshots carry the same
-retrieval and binding profiles. Collaboration scheduler jobs additionally store
-`message_payload` and `correlation_digest`; old unkeyed jobs default to an empty
-payload. These additions reuse existing columns and require no schema migration.
+The Data Store extension adds no core-owned tables or migrations. The host
+implements `DataStoreProvider` and owns its document/revision schema, tenant
+foreign keys, isolation policies, and migrations. Provider reads and writes must
+use `context.session`. Every write must participate in its current transaction
+and the core's active output savepoint, without provider-owned commits or
+rollbacks. Independent sessions, connections, and external stores violate this
+contract: their writes cannot be rolled back by the core when a later task
+output fails.

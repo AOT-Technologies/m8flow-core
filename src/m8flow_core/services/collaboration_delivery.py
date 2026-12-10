@@ -173,6 +173,7 @@ def _deliver_to_waiting_instance(
             continue
         workflow = _restore_workflow(
             state,
+            data_store_session=session,
             service_task_context=_service_task_execution_context(
                 tenant_id=tenant_id,
                 process_instance_id=instance.id,

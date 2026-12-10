@@ -295,7 +295,7 @@ code and validate the tenant before dispatch. Use one runner per tenant and
 commit the runner transaction. See [Publish signals](publish-signals.md) for
 external publication, idempotency, payloads, retries, and suspension behavior.
 
-### Correlated collaboration delivery
+## Correlated collaboration delivery
 
 BPMN property retrievals and receiver bindings can refine selection inside a
 shared collaboration group. Use `CorrelateMessageCommand` with
@@ -304,3 +304,35 @@ to an existing wait. Both internal and external delivery preserve tenant
 isolation and the existing command authorization contract. See
 [correlate messages](correlate-messages.md#correlation-in-collaborations) for the
 expression contract and [the runnable example](run-the-examples.md).
+
+## Supply persistent Data Stores
+
+Implement `api.DataStoreProvider.read(context)` and
+`write(context, value, expected_version)`. Read an absent `(context.tenant_id,
+context.store_key)` as `api.DataStoreSnapshot({}, 0)`. Atomically insert or update
+that tenant-qualified key only when the revision matches, returning the new
+snapshot; raise `api.DataStoreConflictError` otherwise. Perform every read and
+write through `context.session`. Every write must participate in its current
+transaction and the core's active output savepoint. Never open an independent
+session or connection, persist to an external store, or commit or roll back
+inside the provider. The core cannot undo writes made outside that transaction.
+
+Store reads and outputs must be strict JSON documents; read and write-response
+revisions must be non-negative integers, excluding booleans. A successful write
+must return a revision strictly greater than `expected_version`; increases
+greater than one are allowed.
+Invalid provider reads raise `api.DataStoreExecutionError` before task scripts
+execute. Writes execute within the workflow transaction, with all outputs from
+one task sharing a savepoint.
+An invalid write response raises `api.DataStoreExecutionError`, rolls back all
+outputs from that task, and leaves its observed revisions unchanged.
+
+Register your factory at application startup:
+
+```python
+api.set_default_data_store_provider_factory(DatabaseDataStoreProvider)
+```
+
+A model using `dataStore id="ds"` loads its document into the `ds` script
+variable through an input association and persists it through an output
+association. See `examples/persistent_data_store.bpmn` and the API reference.

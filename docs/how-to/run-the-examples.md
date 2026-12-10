@@ -236,3 +236,11 @@ instance to completion.
 - [Run timers and scheduled retries](run-timers-and-retries.md)
 - [Call external services from service tasks](call-external-services.md)
 - [Configuration](../reference/configuration.md#examples)
+
+
+## Persistent Data Store model
+
+`examples/persistent_data_store.bpmn` increments a tenant-wide JSON document
+named `ds`. Register your host's `DataStoreProvider`, import the model with
+`ImportBpmnProcessDefinitionCommand`, and start two committed instances. The
+stored document becomes `{"count": 2}`. Another tenant starts with `{}`.

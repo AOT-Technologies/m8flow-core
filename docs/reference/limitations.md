@@ -160,9 +160,12 @@ covered too; see [BPMN support](bpmn-support.md#supported-elements).
 The following BPMN features aren't tested in the library:
 
 - **Event subprocesses**, triggered by events inside a running parent process,
-  often for cancellation or exception handling. Non-interrupting timer,
-  interrupting/non-interrupting signal, and error and escalation event
-  subprocesses are covered; message and conditional ones aren't.
+  often for cancellation or exception handling. Timer, conditional, signal,
+  Multiple and Parallel Multiple starts (interrupting and non-interrupting),
+  plus error and escalation event subprocesses, are covered. See
+  [Messaging and correlation](#messaging-and-correlation) for message starts
+  inside a running process. A condition is checked between steps, so a value
+  that turns true and back to false within one automatic run isn't seen.
 - **Advanced compensation combinations.** Boundary handlers and scoped
   throws and end events are supported, as is Transaction cancellation.
   Compensation models that require event subprocesses, loops, multi-instance
@@ -217,3 +220,17 @@ supported. See [message correlation](../how-to/correlate-messages.md#correlation
 This does not expand conversation/choreography routing or external message-start
 instantiation. Existing supported collaboration message destinations remain the
 boundary of this feature.
+
+## Persistent Data Store boundaries
+
+Data Stores require an explicitly registered provider. The core ships the BPMN
+adapter and serialization, but no default database implementation or store
+administration API. Documents accept strict JSON values only. There are no
+record-level operations or automatic conflict retries. Deleting process models
+or instances does not delete a host's shared store documents. New snapshots
+containing stores require a core build with the Data Store serializer.
+
+Providers must use `context.session` and its current transaction and savepoint,
+without committing or rolling back. Independent sessions, connections, and
+external stores are unsupported: the core cannot roll back their writes when
+another output from the same task conflicts or returns an invalid revision.
