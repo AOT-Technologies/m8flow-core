@@ -1250,13 +1250,6 @@ def test_inline_compensation_nested_parent_and_explicit_handler_precedence(sessi
             "exactly one start",
         ),
         (
-            '<bpmn:compensateEventDefinition waitForCompletion="true" /'
-            "></bpmn:startEvent>",
-            "<bpmn:compensateEventDefinition/><bpmn:signalEventDefiniti"
-            "on/></bpmn:startEvent>",
-            "one event definition",
-        ),
-        (
             '<bpmn:sequenceFlow id="Flow_Task_confirm_Gateway_keep"',
             '<bpmn:sequenceFlow id="external" sourceRef="Task_init41" t'
             'argetRef="Evt_void"/>'
@@ -1276,6 +1269,40 @@ def test_inline_compensation_rejects_invalid_structure(original, replacement, me
     assert original in xml
     with pytest.raises(api.ValidationError, match=message):
         api.validate_compensation_bpmn(xml.replace(original, replacement))
+
+
+@pytest.mark.parametrize(
+    "extra_definition",
+    [
+        pytest.param(
+            "<bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration>"
+            "</bpmn:timerEventDefinition>",
+            id="timer",
+        ),
+        pytest.param('<bpmn:signalEventDefinition signalRef="extra"/>', id="signal"),
+        pytest.param('<bpmn:messageEventDefinition messageRef="extra"/>', id="message"),
+        pytest.param(
+            "<bpmn:eventDefinitionRef>extra</bpmn:eventDefinitionRef>", id="reference"
+        ),
+    ],
+)
+def test_inline_compensation_requires_compensation_only_start(
+    session, extra_definition
+):
+    xml = inline_compensation_xml().replace(
+        '<bpmn:startEvent id="Evt_start">',
+        f'<bpmn:startEvent id="Evt_start">{extra_definition}',
+    )
+    message = (
+        "start event 'Evt_start' must have exactly one event definition, "
+        "which must be compensation"
+    )
+    with pytest.raises(api.ValidationError, match=message):
+        api.validate_compensation_bpmn(xml)
+    # The message validator runs first on imports containing message definitions.
+    if "messageEventDefinition" not in extra_definition:
+        with pytest.raises(api.ValidationError, match=message):
+            start(session, xml)
 
 
 def test_inline_compensation_rejects_duplicate_and_boundary_handlers():

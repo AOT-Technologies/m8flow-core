@@ -44,9 +44,9 @@ and scheduler loop; no background worker is created by a throw.
 ## Use a compensation event subprocess
 
 A regular embedded subprocess can contain one `subProcess` with
-`triggeredByEvent="true"` and exactly one compensation start event. Its undo
-body stays outside normal sequence flow; it does not run or delay the forward
-subprocess. Do not connect sequence flows across the handler boundary.
+`triggeredByEvent="true"` and exactly one compensation start event. That start
+must contain exactly one event definition, for compensation. Keep the undo body
+outside the forward sequence flow and all sequence flows within their own scope.
 
 When the containing subprocess completes, core records one eligible handler
 and an immutable snapshot of its data. A parent-scope compensation throw with

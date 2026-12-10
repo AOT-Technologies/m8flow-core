@@ -210,6 +210,18 @@ class CompensationBpmnParser(SpiffBpmnParser):
                     if child.tag.endswith(("EventDefinition", "eventDefinitionRef"))
                 ]
                 if len(compensation) != 1 or len(event_definitions) != 1:
+                    parent = parents.get(node)
+                    if (
+                        node.tag == BPMN + "startEvent"
+                        and parent is not None
+                        and parent.tag == BPMN + "subProcess"
+                        and parent.get("triggeredByEvent") in {"true", "1"}
+                    ):
+                        raise ValidationError(
+                            "Compensation event subprocess start event "
+                            f"{node.get('id')!r} must have exactly one event "
+                            "definition, which must be compensation"
+                        )
                     raise ValidationError(
                         "Compensation events require one event definition"
                     )

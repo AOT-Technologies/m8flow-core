@@ -49,7 +49,7 @@ The following elements are supported:
 | User task | Becomes a human task that users claim and complete |
 | Manual task | Becomes a human task, like a user task |
 | Compensation boundary/throw/end events | Associations to task/subprocess handlers, `activityRef`, both `waitForCompletion` values, durable reverse completion order and nested default compensation. See [Run compensation handlers](../how-to/run-compensation.md). |
-| Compensation event subprocesses | A regular embedded subprocess can contain one inline compensation handler with one compensation start event. After the embedded subprocess completes, a compensation throw in the enclosing scope can invoke the handler with that occurrence's completion data. See [Run compensation handlers](../how-to/run-compensation.md#use-a-compensation-event-subprocess). |
+| Compensation event subprocesses | A regular embedded subprocess can contain one inline compensation handler with one compensation-only start event. After the embedded subprocess completes, a compensation throw in the enclosing scope can invoke the handler with that occurrence's completion data. See [Run compensation handlers](../how-to/run-compensation.md#use-a-compensation-event-subprocess). |
 | Transaction and Cancel Events | A Cancel End directly inside a Transaction stops its active work and runs compensation before its attached Cancel Boundary Event. |
 | Task (untyped) | Becomes a human task, like a user task |
 | Script task | Python script run by the SpiffWorkflow script engine |
@@ -158,12 +158,12 @@ work items. Completed subprocesses retain their scope data; explicit handlers
 replace default recursive compensation. Parent throws exclude active
 subprocesses. Inline compensation event subprocesses use the completed parent
 occurrence's data and replace default child compensation. Validation rejects
-root-process inline handlers, recursive compensation inside inline handlers,
-and a competing compensation handler on the same embedded subprocess. It also
-rejects other event-subprocess combinations, loop or multi-instance
-characteristics, call activities, and BPMN error handling in compensation
-models. Standard timer date/duration literals and existing Spiff timer
-expressions are accepted in compensation models.
+mixed event definitions on a compensation start, root-process inline handlers,
+recursive compensation inside inline handlers, and a competing compensation
+handler on the same embedded subprocess. It also rejects other event-subprocess
+combinations, loop or multi-instance characteristics, call activities, and BPMN
+error handling in compensation models. Standard timer date/duration literals
+and existing Spiff timer expressions are accepted in compensation models.
 
 
 ## Persistent Data Store references
