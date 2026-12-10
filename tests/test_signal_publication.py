@@ -105,6 +105,141 @@ def start_model(process: str = "signal_start") -> str:
     )
 
 
+def multiple_start_model(*, parallel: bool, reusable: bool = False) -> str:
+    flag = "1" if parallel else "false"
+    xml = (
+        start_model("multiple_start")
+        .replace("<process id=", '<signal id="other" name="Other"/><process id=', 1)
+        .replace(
+            '<startEvent id="signal_start">',
+            f'<startEvent id="signal_start" parallelMultiple="{flag}">',
+        )
+    )
+    other = '<signalEventDefinition signalRef="other"/>'
+    if reusable:
+        xml = xml.replace(
+            "<process id=", f"{other.replace('/>', ' id="otherDef"/>')}<process id=", 1
+        )
+        other = "<eventDefinitionRef>otherDef</eventDefinitionRef>"
+    return xml.replace("</startEvent>", f"{other}</startEvent>", 1)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_multiple_signal_start_cycles(session, actor, parallel):
+    definition = deploy(
+        session, actor, multiple_start_model(parallel=parallel, reusable=True)
+    )
+    with pytest.raises(api.ValidationError, match="modeled signal"):
+        start(session, actor, definition)
+
+    for offset, (name, count) in enumerate(
+        [
+            ("Notice", 0 if parallel else 1),
+            ("Notice", 0 if parallel else 2),
+            ("Other", 1 if parallel else 3),
+            ("Other", 1 if parallel else 4),
+            ("Notice", 2 if parallel else 5),
+        ]
+    ):
+        publish(session, actor, str(offset), signal_name=name)
+        session.commit()
+        with Session(session.get_bind()) as worker:
+            delivered = run(worker, actor[0])
+            assert [row.status for row in delivered] == ["delivered"]
+            assert run(worker, actor[0]) == []
+            worker.commit()
+        instances = api.list_process_instances(session, tenant_id=actor[0])
+        assert len(instances) == count
+        assert all(data(instance)["started_by_signal"] for instance in instances)
+        session.commit()
+
+
+def test_reconciling_host_signal_starts_cancels_queue_and_partial_progress(
+    session, actor
+):
+    definition = deploy(session, actor, multiple_start_model(parallel=True), "receiver")
+    publish(session, actor, "before-pause-a")
+    assert run(session, actor[0])[0].process_instance_id is None
+    publish(session, actor, "before-pause-b", signal_name="Other")
+    with pytest.raises(api.ValidationError, match="tenant and model"):
+        api.reconcile_signal_start_definitions(
+            session,
+            tenant_id=actor[0],
+            process_model_identifier="unrelated",
+            definition_ids={definition.id},
+            now=NOW,
+        )
+    for definition_ids in (set(), {definition.id}):
+        api.reconcile_signal_start_definitions(
+            session,
+            tenant_id=actor[0],
+            process_model_identifier="receiver",
+            definition_ids=definition_ids,
+            now=NOW,
+        )
+    publish(session, actor, "after-resume-b", signal_name="Other")
+    assert run(session, actor[0])[0].process_instance_id is None
+    [old] = api.list_signal_deliveries(
+        session, tenant_id=actor[0], occurrence_id="before-pause-b"
+    )
+    assert old.status == "skipped"
+    publish(session, actor, "after-resume-a")
+    assert run(session, actor[0])[0].process_instance_id is not None
+
+
+def test_signal_and_none_starts_are_independent(session, actor):
+    xml = start_model().replace(
+        '<startEvent id="signal_start">',
+        '<startEvent id="manual"/>'
+        + flow("manual", "manual_path")
+        + script("manual_path", "manual_input = seed")
+        + flow("manual_path", "end")
+        + '<startEvent id="signal_start">',
+    )
+    definition = deploy(session, actor, xml, "mixed")
+    manual = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=actor[0],
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=actor[1],
+            submission_metadata={"seed": "42"},
+            started_at=NOW,
+        ),
+    )
+    assert manual.status == "complete"
+    assert data(manual)["manual_input"] == 42
+    assert "started_by_signal" not in data(manual)
+    publish(session, actor)
+    [delivery] = run(session, actor[0])
+    assert delivery.status == "delivered"
+    started = session.get(ProcessInstanceModel, delivery.process_instance_id)
+    assert data(started)["started_by_signal"] is True
+
+
+def test_one_signal_triggers_each_matching_start_event_independently(session, actor):
+    xml = start_model().replace(
+        '<startEvent id="signal_start">',
+        '<startEvent id="second_start">'
+        '<signalEventDefinition signalRef="sig"/></startEvent>'
+        + flow("second_start", "second_path")
+        + script("second_path", "second_start_ran = True")
+        + flow("second_path", "end")
+        + '<startEvent id="signal_start">',
+    )
+    deploy(session, actor, xml)
+    publish(session, actor)
+    assert len(run(session, actor[0])) == 2
+    instances = api.list_process_instances(session, tenant_id=actor[0])
+    assert {
+        ("started_by_signal" in data(row), "second_start_ran" in data(row))
+        for row in instances
+    } == {
+        (True, False),
+        (False, True),
+    }
+
+
 @pytest.fixture()
 def actor(session: Session) -> tuple[str, int]:
     return seed_actor(session, "signals")

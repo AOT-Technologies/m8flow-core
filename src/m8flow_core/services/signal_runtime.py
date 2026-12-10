@@ -7,12 +7,15 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from defusedxml import ElementTree
+from lxml import etree
 from SpiffWorkflow.bpmn.parser.BpmnParser import full_tag
 from SpiffWorkflow.bpmn.parser.event_parsers import SIGNAL_EVENT_XPATH
 from SpiffWorkflow.bpmn.specs.defaults import EndEvent
+from SpiffWorkflow.bpmn.specs.event_definitions.multiple import MultipleEventDefinition
 from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import BoundaryEvent
 from SpiffWorkflow.bpmn.util.event import BpmnEvent
 from SpiffWorkflow.spiff.parser.event_parsers import (
@@ -29,6 +32,8 @@ from SpiffWorkflow.spiff.serializer.event_definition import (
 )
 from SpiffWorkflow.spiff.specs.event_definitions import SignalEventDefinition
 from SpiffWorkflow.util.task import TaskState
+
+from m8flow_core.errors import ValidationError
 
 
 class RuntimeSignalDefinition(SignalEventDefinition):
@@ -66,6 +71,111 @@ class ResolvedSignalParserMixin(SpiffEventDefinitionParser):
 
 class SignalStartParser(ResolvedSignalParserMixin, SpiffStartEventParser):
     pass
+
+
+def resolve_signal_event_references(source: bytes) -> bytes:
+    """Inline reusable, local signal definitions for Spiff's event parsers."""
+    if b"signalEventDefinition" not in source or (
+        b"eventDefinitionRef" not in source and b"parallelMultiple" not in source
+    ):
+        return source
+    root = etree.fromstring(
+        source,
+        parser=etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False),
+    )
+    definitions = {node.get("id"): node for node in root if node.get("id")}
+    changed = False
+    for event_type in ("startEvent", "intermediateThrowEvent", "endEvent"):
+        for event in root.iter(full_tag(event_type)):
+            for ref in list(event.findall(full_tag("eventDefinitionRef"))):
+                prefix, sep, identifier = (ref.text or "").strip().rpartition(":")
+                definition = definitions.get(identifier)
+                if definition is None or definition.tag != full_tag(
+                    "signalEventDefinition"
+                ):
+                    continue
+                if sep and ref.nsmap.get(prefix) != root.get("targetNamespace"):
+                    raise ValidationError("Unresolved signal EventDefinition QName")
+                inline = deepcopy(definition)
+                inline.attrib.pop("id", None)
+                signal_ref = inline.get("signalRef", "")
+                if ":" in signal_ref:
+                    signal_prefix, local = signal_ref.split(":", 1)
+                    if definition.nsmap.get(signal_prefix) != root.get(
+                        "targetNamespace"
+                    ):
+                        raise ValidationError("Unresolved signal QName")
+                    inline.set("signalRef", local)
+                event.replace(ref, inline)
+                changed = True
+            parallel = event.get("parallelMultiple", "")
+            if (
+                parallel.strip() in ("1", "true")
+                and parallel != "true"
+                and event.find(full_tag("signalEventDefinition")) is not None
+            ):
+                event.set("parallelMultiple", "true")
+                changed = True
+    return etree.tostring(root) if changed else source
+
+
+def signal_start_members(event: Any) -> list[RuntimeSignalDefinition]:
+    members = (
+        event.event_definitions
+        if isinstance(event, MultipleEventDefinition)
+        else [event]
+    )
+    if all(isinstance(member, RuntimeSignalDefinition) for member in members):
+        return list(members)
+    return []
+
+
+def _top_level_start_definitions(
+    source: str | bytes, bpmn_process_id: str | None
+) -> dict[str, frozenset[str]]:
+    raw = source.encode() if isinstance(source, str) else source
+    if b"signalEventDefinition" not in raw:
+        return {}
+    try:
+        root = ElementTree.fromstring(resolve_signal_event_references(raw))
+    except (ElementTree.ParseError, etree.XMLSyntaxError) as exc:
+        raise ValidationError("BPMN source is not parseable") from exc
+    processes = [
+        process
+        for process in root.findall(full_tag("process"))
+        if process.get("isExecutable", "true").lower() == "true"
+        and (bpmn_process_id is None or process.get("id") == bpmn_process_id)
+    ]
+    if len(processes) != 1:
+        return {}
+    return {
+        start.get("id", ""): frozenset(
+            node.tag
+            for node in start
+            if node.tag.endswith(("EventDefinition", "}eventDefinitionRef"))
+        )
+        for start in processes[0].findall(full_tag("startEvent"))
+    }
+
+
+def top_level_signal_start_ids(
+    source: str | bytes, bpmn_process_id: str | None = None
+) -> set[str]:
+    return {
+        start_id
+        for start_id, tags in _top_level_start_definitions(
+            source, bpmn_process_id
+        ).items()
+        if tags == {full_tag("signalEventDefinition")}
+    }
+
+
+def signal_start_requires_event(
+    source: str | bytes, *, bpmn_process_id: str | None = None
+) -> bool:
+    """Whether a single executable process has a Signal Start and no None Start."""
+    definitions = _top_level_start_definitions(source, bpmn_process_id).values()
+    return all(definitions) and {full_tag("signalEventDefinition")} in definitions
 
 
 class SignalCatchParser(ResolvedSignalParserMixin, SpiffIntermediateCatchEventParser):

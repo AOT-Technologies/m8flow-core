@@ -94,7 +94,7 @@ instance's reference before retrying.
 
 ## Signal registry
 
-All four signal tables have tenant-qualified ownership and remain in the
+The signal tables have tenant-qualified ownership and remain in the
 caller's transaction. Publications and receipts retain audit history when
 subscriptions retire. Foreign keys from receipts to publications/subscriptions
 include `m8f_tenant_id`, preventing cross-tenant associations. Subscription
@@ -110,6 +110,11 @@ and definition tables.
 | `signal_publication` | `id`, `m8f_tenant_id`, `occurrence_id`, `signal_name`, `payload_json`, `source_process_instance_id`, `source_task_guid`, `published_by_user_id`, `published_at` |
 | `signal_subscription` | `id`, `m8f_tenant_id`, `subscription_key`, `signal_name`, `kind`, `process_instance_id`, `definition_id`, `scope_id`, `task_guid`, `task_spec_name`, `process_model_identifier`, `repeatable`, `active`, `reserved`, `created_at` |
 | `signal_delivery` | `id`, `m8f_tenant_id`, `publication_id`, `subscription_id`, `status`, `attempts`, `retry_at`, `delivered_at`, `last_error`, `process_instance_id` |
+| `signal_start_progress` | `m8f_tenant_id`, `subscription_id`, `publication_id` |
+
+Parallel Multiple progress records the first received publication for each
+required subscription. Both references are tenant-qualified. Completion and
+release retirement remove the progress rows in the same transaction.
 
 Occurrence IDs are unique per tenant. Subscription keys identify an activation
 or persistent handler within the tenant. Receipt uniqueness is

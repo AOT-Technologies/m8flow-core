@@ -35,6 +35,8 @@ EXPECTED_PUBLIC_API = frozenset(
         "SIGNAL_PUBLISH_COMMAND",
         "publish_signal",
         "run_signal_deliveries",
+        "reconcile_signal_start_definitions",
+        "signal_start_requires_event",
         "get_signal_publication",
         "list_signal_deliveries",
         # Errors

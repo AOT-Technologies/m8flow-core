@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import BpmnCoreError, NotFoundError, ValidationError
@@ -19,12 +19,14 @@ from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.signals import (
     SignalDeliveryModel,
     SignalPublicationModel,
-    SignalRegistryStateModel,
+    SignalStartProgressModel,
     SignalSubscriptionModel,
 )
 from m8flow_core.services.signal_registry import (
+    PARALLEL_START_KEY_PREFIX,
     _ensure_registry,
     _inject_deliveries,
+    _lock_registry,
     _timestamp,
     bind_signal_runtime,
     sync_instance_signals,
@@ -38,6 +40,7 @@ from m8flow_core.services.signal_registry import (
 from m8flow_core.services.signal_registry import (
     publish_signal as publish_signal,
 )
+from m8flow_core.services.signal_runtime import signal_start_members
 
 # These service entrypoints intentionally remain available from this facade.
 __all__ = [
@@ -67,12 +70,12 @@ def run_signal_deliveries(
         if driver is not None and not driver.in_transaction:
             connection.exec_driver_sql("BEGIN")
         # Reserve the SQLite writer before any registry or delivery read.
-        _lock_delivery_runner(session, tenant_id)
+        _lock_registry(session, tenant_id)
     _ensure_registry(session, tenant_id, timestamp)
     if not sqlite:
         # The registry row exists after initialization. Hold its write lock
         # through the caller's transaction, including any delivery savepoints.
-        _lock_delivery_runner(session, tenant_id)
+        _lock_registry(session, tenant_id)
     session.flush()
     # Snapshot the batch, excluding suspended recipients before applying the limit.
     stmt = (
@@ -133,13 +136,86 @@ def run_signal_deliveries(
     return attempted
 
 
-def _lock_delivery_runner(session: Session, tenant_id: str) -> None:
-    session.execute(
-        update(SignalRegistryStateModel)
-        .where(SignalRegistryStateModel.m8f_tenant_id == tenant_id)
-        .values(version=SignalRegistryStateModel.version)
-        .execution_options(synchronize_session=False)
+def _start_publications(
+    session: Session,
+    subscription: SignalSubscriptionModel,
+    publication: SignalPublicationModel,
+) -> dict[str, SignalPublicationModel] | None:
+    if not subscription.subscription_key.startswith(PARALLEL_START_KEY_PREFIX):
+        return {publication.signal_name: publication}
+    members = list(
+        session.scalars(
+            select(SignalSubscriptionModel).where(
+                SignalSubscriptionModel.m8f_tenant_id == subscription.m8f_tenant_id,
+                SignalSubscriptionModel.kind == "start",
+                SignalSubscriptionModel.definition_id == subscription.definition_id,
+                SignalSubscriptionModel.task_spec_name == subscription.task_spec_name,
+            )
+        )
     )
+    seen = {
+        progress.subscription_id: (progress, prior)
+        for progress, prior in session.execute(
+            select(SignalStartProgressModel, SignalPublicationModel)
+            .join(
+                SignalPublicationModel,
+                (
+                    (
+                        SignalPublicationModel.m8f_tenant_id
+                        == SignalStartProgressModel.m8f_tenant_id
+                    )
+                    & (
+                        SignalPublicationModel.id
+                        == SignalStartProgressModel.publication_id
+                    )
+                ),
+            )
+            .where(
+                SignalStartProgressModel.m8f_tenant_id == subscription.m8f_tenant_id,
+                SignalStartProgressModel.subscription_id.in_(
+                    [member.id for member in members]
+                ),
+            )
+        )
+    }
+    if subscription.id in seen:
+        return None
+    if len(seen) + 1 < len(members):
+        session.add(
+            SignalStartProgressModel(
+                m8f_tenant_id=subscription.m8f_tenant_id,
+                subscription_id=subscription.id,
+                publication_id=publication.id,
+            )
+        )
+        return None
+    result = {publication.signal_name: publication}
+    for progress, prior in seen.values():
+        result[prior.signal_name] = prior
+        session.delete(progress)
+    return result
+
+
+def _catch_start_signals(
+    start: Any, publications: dict[str, SignalPublicationModel]
+) -> None:
+    from SpiffWorkflow.bpmn.util.event import BpmnEvent
+    from SpiffWorkflow.util.task import TaskState
+
+    definition = start.task_spec.event_definition
+    for member in signal_start_members(definition):
+        if member.name not in publications:
+            continue
+        event = BpmnEvent(member, payload=publications[member.name].payload_json)
+        if member is not definition:
+            # Spiff's composite tracks which members fired. Their payloads
+            # still need to pass through the individual signal mappings.
+            member.catch(start, event)
+            member.update_task_data(start)
+        start.task_spec.catch(start, event)
+    start.task_spec._update(start)
+    if start.state != TaskState.READY:
+        raise ValidationError("Signal delivery did not activate its Start Event")
 
 
 def _execute_delivery_group(
@@ -158,6 +234,12 @@ def _execute_delivery_group(
     if publication is None or subscription is None:
         raise BpmnCoreError("Signal delivery references missing registry records")
     if subscription.kind == "start":
+        publications = _start_publications(session, subscription, publication)
+        first.status = "delivered"
+        first.attempts += 1
+        first.delivered_at = timestamp
+        if publications is None:
+            return
         instance, workflow = _start_signal_instance(
             session,
             subscription,
@@ -168,19 +250,7 @@ def _execute_delivery_group(
         start = next(
             t for t in starts if t.task_spec in workflow.spec.bpmn_start_events
         )
-        from SpiffWorkflow.bpmn.util.event import BpmnEvent
-
-        start.task_spec.catch(
-            start,
-            BpmnEvent(
-                start.task_spec.event_definition,
-                payload=publication.payload_json,
-            ),
-        )
-        start.task_spec._update(start)
-        first.status = "delivered"
-        first.attempts += 1
-        first.delivered_at = timestamp
+        _catch_start_signals(start, publications)
     else:
         from m8flow_core.services.collaborations import lock_collaboration_instance
 
@@ -332,13 +402,10 @@ def _start_signal_instance(
     )
     bind_signal_runtime(session, instance, workflow, timestamp)
     # Activate only the selected top-level start; unrelated starts must not run.
-    root = workflow.task_tree
-    root.run()
-    for task in list(root.children):
-        if task.task_spec in workflow.spec.bpmn_start_events and (
-            task.task_spec.name != subscription.task_spec_name
-        ):
-            task.cancel()
+    runtime._prime_collaboration_start_events(workflow)
+    runtime._cancel_unselected_process_start_events(
+        workflow, selected_start_event_name=subscription.task_spec_name
+    )
     instance.started_at = timestamp
     from m8flow_core.services.process_instances import record_process_instance_event
 

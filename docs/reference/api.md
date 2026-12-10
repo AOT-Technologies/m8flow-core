@@ -116,6 +116,11 @@ preserve caller-owned transactions, including when dispatched with a
 `Connection`.
 
 Signal Start subscriptions are supported for single-process definitions.
+Each matching Start Event starts independently. Multiple Starts made entirely
+of signals accept any member. Parallel Multiple Starts wait for each distinct
+member across runner calls and reset after starting. A partial or repeated
+member has a delivered receipt without a process instance ID. The receipt for
+the member that completes the cycle contains the new instance ID.
 Signal names match exactly and case-sensitively within the tenant. Name and
 occurrence ID must be non-blank strings of at most 255 characters. The payload
 must be JSON serializable, including JSON null; non-finite numbers are rejected.
@@ -158,6 +163,19 @@ See [Publish signals](../how-to/publish-signals.md) for the embedding loop,
 definition version policy, recovery, and payload examples, and the
 [database reference](database-schema.md#signal-registry) for model columns.
 
+`reconcile_signal_start_definitions(session_or_connection, *, tenant_id,
+process_model_identifier, definition_ids, now=None)` activates the specified
+definitions for one model in the caller's transaction. Pass an empty collection
+to retire all of its starts. Retiring skips pending start deliveries and clears
+unfinished parallel cycles. Unknown definitions and definitions outside the
+given tenant and model raise `ValidationError`. This API is for a trusted host's
+catalog lifecycle.
+
+`signal_start_requires_event(source, *, bpmn_process_id=None)` reports whether a
+selected single process has a Signal Start and lacks a None Start. A manual
+start from such a definition raises `ValidationError` before creating an
+instance. If both starts are present, a manual start uses the None Start path.
+
 ### `ImportBpmnProcessDefinitionCommand`
 
 Stores BPMN XML, and optional DMN XML, as a process definition. One definition
@@ -180,6 +198,7 @@ It takes the following fields:
 | `process_xml_digest` | `str \| None` | No | Caller-owned deployment identity; defaults to SHA-256 of the BPMN source |
 | `created_at` | `datetime \| None` | No | |
 | `updated_at` | `datetime \| None` | No | |
+| `activate_signal_starts` | `bool` | No | Default `True`. A host that reconciles its own deployments can pass `False` to defer activation |
 
 Returns `BpmnProcessDefinitionModel`. Importing a definition with a timer start
 event also creates or refreshes its scheduler jobs.

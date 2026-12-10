@@ -18,6 +18,9 @@ and what each version part means.
 
 ### Added
 
+- Top-level Multiple and Parallel Multiple Signal Starts, durable partial
+  progress, and a host API for activating published Signal Starts.
+
 - Public persistent Data Store provider contract, tenant/session binding, BPMN
   associations, snapshot serialization, atomic outputs, and stale-write errors.
 

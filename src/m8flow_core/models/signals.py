@@ -135,3 +135,25 @@ class SignalDeliveryModel(M8fTenantScopedMixin, TenantScoped, Base):
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(String(2000))
     process_instance_id: Mapped[int | None] = mapped_column(Integer)
+
+
+class SignalStartProgressModel(M8fTenantScopedMixin, TenantScoped, Base):
+    """The first publication received for a member of a parallel start cycle."""
+
+    __tablename__ = "signal_start_progress"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["m8f_tenant_id", "subscription_id"],
+            ["signal_subscription.m8f_tenant_id", "signal_subscription.id"],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["m8f_tenant_id", "publication_id"],
+            ["signal_publication.m8f_tenant_id", "signal_publication.id"],
+        ),
+    )
+    m8f_tenant_id: Mapped[str] = mapped_column(
+        ForeignKey("m8flow_tenant.id"), primary_key=True
+    )
+    subscription_id: Mapped[int] = mapped_column(primary_key=True)
+    publication_id: Mapped[int] = mapped_column(Integer, nullable=False)
