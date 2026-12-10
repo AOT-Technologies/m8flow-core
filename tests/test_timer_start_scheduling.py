@@ -8,14 +8,19 @@ from __future__ import annotations
 import math
 from datetime import UTC, datetime
 
+import pytest
+from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
+from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
+from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
+from m8flow_core.services.workflow_engine import _restore_workflow
 
 TIMER_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions
@@ -41,6 +46,399 @@ TIMER_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
   </bpmn:process>
 </bpmn:definitions>
 """
+
+
+MIXED_MANUAL_TIMER_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  id="Definitions_Mixed_Timer_Start_Scheduling"
+  targetNamespace="http://m8flow.example/timers">
+  <bpmn:process id="Process_mixed_timer_start_scheduling" isExecutable="true">
+    <bpmn:startEvent id="ManualStart" />
+    <bpmn:startEvent id="TimerStart">
+      <bpmn:timerEventDefinition>
+        <bpmn:timeCycle xsi:type="bpmn:tFormalExpression">'R3/PT5M'</bpmn:timeCycle>
+      </bpmn:timerEventDefinition>
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow
+      id="ManualFlow"
+      sourceRef="ManualStart"
+      targetRef="ManualReview"
+    />
+    <bpmn:sequenceFlow
+      id="TimerFlow"
+      sourceRef="TimerStart"
+      targetRef="TimerReview"
+    />
+    <bpmn:userTask id="ManualReview" name="Manual Review" />
+    <bpmn:userTask id="TimerReview" name="Timer Review" />
+    <bpmn:sequenceFlow
+      id="ManualReviewFlow"
+      sourceRef="ManualReview"
+      targetRef="ManualEnd"
+    />
+    <bpmn:sequenceFlow
+      id="TimerReviewFlow"
+      sourceRef="TimerReview"
+      targetRef="TimerEnd"
+    />
+    <bpmn:endEvent id="ManualEnd" />
+    <bpmn:endEvent id="TimerEnd" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
+TIMER_AND_SIGNAL_START_BPMN = MIXED_MANUAL_TIMER_START_BPMN.replace(
+    '<bpmn:startEvent id="ManualStart" />',
+    '<bpmn:startEvent id="SignalStart">'
+    '<bpmn:signalEventDefinition signalRef="Notice" />'
+    "</bpmn:startEvent>",
+).replace('sourceRef="ManualStart"', 'sourceRef="SignalStart"')
+TIMER_AND_SIGNAL_START_BPMN = TIMER_AND_SIGNAL_START_BPMN.replace(
+    "  <bpmn:process", '  <bpmn:signal id="Notice" name="Notice" />\n  <bpmn:process'
+)
+
+MULTIPLE_TIMER_STARTS_BPMN = MIXED_MANUAL_TIMER_START_BPMN.replace(
+    '<bpmn:startEvent id="TimerStart">',
+    '<bpmn:startEvent id="TimerStart" name="Repeated timer">',
+).replace(
+    '    <bpmn:sequenceFlow\n      id="ManualFlow"',
+    '    <bpmn:startEvent id="TimerStart2" name="Repeated timer">'
+    "      <bpmn:timerEventDefinition>"
+    '        <bpmn:timeCycle xsi:type="bpmn:tFormalExpression">'
+    "'R3/PT5M'"
+    "</bpmn:timeCycle>"
+    "      </bpmn:timerEventDefinition>"
+    "    </bpmn:startEvent>\n"
+    '    <bpmn:sequenceFlow id="TimerFlow2" '
+    'sourceRef="TimerStart2" targetRef="TimerReview" />\n'
+    '    <bpmn:sequenceFlow id="ManualFlow"',
+)
+
+
+def _seed_timer_start_admin(session: Session, tenant_slug: str):
+    tenant = M8flowTenantModel(
+        id=f"tenant-{tenant_slug}",
+        name=f"Tenant {tenant_slug}",
+        slug=tenant_slug,
+    )
+    user = UserModel(
+        username=f"timer-start-admin-{tenant_slug}",
+        email=f"timer-start-admin-{tenant_slug}@example.com",
+        service=f"http://localhost:7002/realms/{tenant_slug}",
+        service_id=f"timer-start-admin-{tenant_slug}-keycloak",
+        display_name=f"Timer Start Admin {tenant_slug}",
+        created_at=datetime.fromtimestamp(1, UTC),
+        updated_at=datetime.fromtimestamp(1, UTC),
+    )
+    session.add_all([tenant, user])
+    session.flush()
+    ensure_v1_role(
+        session,
+        tenant_id=tenant.id,
+        role_name=ROLE_ADMIN,
+        user_ids=[user.id],
+    )
+    return tenant, user
+
+
+@pytest.mark.parametrize(
+    ("source_bpmn_xml", "timer_names"),
+    [
+        (MIXED_MANUAL_TIMER_START_BPMN, ["TimerStart"]),
+        (TIMER_AND_SIGNAL_START_BPMN, ["TimerStart"]),
+    ],
+    ids=["manual-and-timer-start", "signal-and-timer-start"],
+)
+def test_import_mixed_start_definition_schedules_each_timer(
+    session: Session, source_bpmn_xml: str, timer_names: list[str]
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "mixed-start-scheduling")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="mixed-start-process",
+            user_id=user.id,
+            source_bpmn_xml=source_bpmn_xml,
+            created_at=datetime.fromtimestamp(10, UTC),
+            updated_at=datetime.fromtimestamp(10, UTC),
+        ),
+    )
+
+    jobs = list(
+        session.scalars(
+            select(SchedulerJobModel).where(
+                SchedulerJobModel.m8f_tenant_id == tenant.id,
+                SchedulerJobModel.bpmn_process_definition_id == definition.id,
+                SchedulerJobModel.job_type == "timer_start",
+            )
+        )
+    )
+    assert [
+        job.payload_json["timer_task"]["task_spec_name"] for job in jobs
+    ] == timer_names
+
+
+@pytest.mark.parametrize(
+    "source_bpmn_xml",
+    [
+        MULTIPLE_TIMER_STARTS_BPMN.replace(' name="Repeated timer"', ""),
+        MULTIPLE_TIMER_STARTS_BPMN,
+    ],
+    ids=["missing-event-names", "repeated-event-names"],
+)
+def test_import_multiple_timer_starts_creates_distinct_jobs(
+    session: Session, source_bpmn_xml: str
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "multiple-timer-starts")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="multiple-timer-start-process",
+            user_id=user.id,
+            source_bpmn_xml=source_bpmn_xml,
+            created_at=datetime.fromtimestamp(10, UTC),
+            updated_at=datetime.fromtimestamp(10, UTC),
+        ),
+    )
+
+    jobs = list(
+        session.scalars(
+            select(SchedulerJobModel).where(
+                SchedulerJobModel.m8f_tenant_id == tenant.id,
+                SchedulerJobModel.bpmn_process_definition_id == definition.id,
+                SchedulerJobModel.job_type == "timer_start",
+            )
+        )
+    )
+    assert len(jobs) == 2
+    assert {job.payload_json["timer_task"]["task_spec_name"] for job in jobs} == {
+        "TimerStart",
+        "TimerStart2",
+    }
+    assert len({job.job_key for job in jobs}) == 2
+
+
+def test_manual_start_keeps_recurring_timer_and_timer_occurrence_starts_instance(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "mixed-start-runtime")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="mixed-start-runtime-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+            created_at=datetime.fromtimestamp(10, UTC),
+            updated_at=datetime.fromtimestamp(10, UTC),
+        ),
+    )
+    job = session.scalar(
+        select(SchedulerJobModel).where(
+            SchedulerJobModel.m8f_tenant_id == tenant.id,
+            SchedulerJobModel.bpmn_process_definition_id == definition.id,
+            SchedulerJobModel.job_type == "timer_start",
+        )
+    )
+    assert job is not None
+    original_run_at = job.run_at
+    original_payload = dict(job.payload_json)
+
+    manual_instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            started_at=datetime.fromtimestamp(20, UTC),
+        ),
+    )
+    assert manual_instance.status == api.ProcessInstanceStatus.user_input_required.value
+    manual_task = session.scalar(
+        select(WorkItemModel).where(
+            WorkItemModel.process_instance_id == manual_instance.id,
+        )
+    )
+    assert manual_task is not None
+    assert manual_task.task_name == "ManualReview"
+    session.refresh(job)
+    assert job.run_at == original_run_at
+    assert job.payload_json == original_payload
+
+    timer_task = dict(job.payload_json["timer_task"])
+    timer_event_value = dict(timer_task["event_value"])
+    timer_event_value["next"] = "1970-01-01T00:00:00+00:00"
+    timer_task["event_value"] = timer_event_value
+    timer_task["run_at_in_seconds"] = 0
+    job.payload_json = {**job.payload_json, "timer_task": timer_task}
+    job.run_at = datetime.fromtimestamp(0, UTC)
+    session.flush()
+
+    for _ in range(2):
+        assert (
+            api.run_due_scheduler_jobs(
+                session,
+                now=datetime.fromtimestamp(0, UTC),
+                tenant_id=tenant.id,
+            )
+            == 1
+        )
+    session.expire_all()
+
+    first_fire_job = session.get(SchedulerJobModel, job.id)
+    assert first_fire_job is not None
+    assert first_fire_job.run_at == datetime.fromtimestamp(300, UTC)
+    assert first_fire_job.payload_json["timer_task"]["event_value"]["next"] == (
+        "1970-01-01T00:05:00+00:00"
+    )
+
+    instances = list(
+        session.scalars(
+            select(ProcessInstanceModel).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+    )
+    assert len(instances) == 2
+    first_timer_instance = next(
+        instance for instance in instances if instance.id != manual_instance.id
+    )
+    first_timer_task = session.scalar(
+        select(WorkItemModel).where(
+            WorkItemModel.process_instance_id == first_timer_instance.id,
+        )
+    )
+    assert first_timer_task is not None
+    assert first_timer_task.task_name == "TimerReview"
+    assert {instance.status for instance in instances} == {
+        api.ProcessInstanceStatus.user_input_required.value
+    }
+
+    for _ in range(2):
+        assert (
+            api.run_due_scheduler_jobs(
+                session,
+                now=datetime.fromtimestamp(300, UTC),
+                tenant_id=tenant.id,
+            )
+            == 1
+        )
+    session.expire_all()
+
+    timer_instances = list(
+        session.scalars(
+            select(ProcessInstanceModel).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+                ProcessInstanceModel.id != manual_instance.id,
+            )
+        )
+    )
+    assert len(timer_instances) == 2
+    assert len({instance.id for instance in timer_instances}) == 2
+    assert all(
+        instance.status == api.ProcessInstanceStatus.user_input_required.value
+        for instance in timer_instances
+    )
+    timer_tasks = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id.in_(
+                    [instance.id for instance in timer_instances]
+                ),
+            )
+        )
+    )
+    assert len(timer_tasks) == 2
+    assert {task.task_name for task in timer_tasks} == {"TimerReview"}
+    next_timer_job = session.get(SchedulerJobModel, job.id)
+    assert next_timer_job is not None
+    assert next_timer_job.run_at == datetime.fromtimestamp(600, UTC)
+    assert next_timer_job.payload_json["timer_task"]["event_value"]["next"] == (
+        "1970-01-01T00:10:00+00:00"
+    )
+
+
+def test_timer_start_cancels_unselected_signal_start_in_instance(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "timer-and-signal-runtime")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="timer-and-signal-runtime-process",
+            user_id=user.id,
+            source_bpmn_xml=TIMER_AND_SIGNAL_START_BPMN,
+            created_at=datetime.fromtimestamp(10, UTC),
+            updated_at=datetime.fromtimestamp(10, UTC),
+        ),
+    )
+    job = session.scalar(
+        select(SchedulerJobModel).where(
+            SchedulerJobModel.m8f_tenant_id == tenant.id,
+            SchedulerJobModel.bpmn_process_definition_id == definition.id,
+            SchedulerJobModel.job_type == "timer_start",
+        )
+    )
+    assert job is not None
+    timer_task = dict(job.payload_json["timer_task"])
+    timer_event_value = dict(timer_task["event_value"])
+    timer_event_value["next"] = "1970-01-01T00:00:00+00:00"
+    timer_task["event_value"] = timer_event_value
+    timer_task["run_at_in_seconds"] = 0
+    job.payload_json = {**job.payload_json, "timer_task": timer_task}
+    job.run_at = datetime.fromtimestamp(0, UTC)
+    session.flush()
+
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=datetime.fromtimestamp(0, UTC),
+            tenant_id=tenant.id,
+        )
+        == 1
+    )
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=datetime.fromtimestamp(0, UTC),
+            tenant_id=tenant.id,
+        )
+        == 1
+    )
+    session.expire_all()
+
+    instances = list(
+        session.scalars(
+            select(ProcessInstanceModel).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+    )
+    assert len(instances) == 1
+    work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id,
+            )
+        )
+    )
+    assert {item.task_name for item in work_items} == {"TimerReview"}
+    workflow = _restore_workflow(instances[0].workflow_state_json)
+    signal_starts = [
+        task
+        for task in workflow.get_tasks()
+        if task.workflow is workflow and task.task_spec.name == "SignalStart"
+    ]
+    assert len(signal_starts) == 1
+    assert signal_starts[0].state == TaskState.CANCELLED
 
 
 def test_import_definition_schedules_timer_start_job(session: Session) -> None:

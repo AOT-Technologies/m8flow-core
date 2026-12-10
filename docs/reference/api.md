@@ -896,3 +896,53 @@ Catch and commit a handler failure to retain it for retry; rollback discards
 that transaction's compensation progress. This differs from the autonomous
 failure recovery used by non-compensation service-task workflows. See
 [Run compensation handlers](../how-to/run-compensation.md).
+
+
+## Persistent BPMN Data Stores
+
+Register a `DataStoreProvider` with
+`set_default_data_store_provider_factory(factory)` or temporarily select one
+with `data_store_provider_scope(provider)`. The factory returns an implementation
+of `read(context) -> DataStoreSnapshot` and
+`write(context, value, expected_version) -> DataStoreSnapshot`.
+`DataStoreProviderFactory` names that callable type.
+
+`DataStoreContext` is a frozen, slotted dataclass with fields, in order:
+`tenant_id`, `store_key`, `session`, `process_instance_id=None`,
+`process_definition_id=None`, `task_guid=None`. The session is the actual
+executing SQLAlchemy session; the core supplies the owning tenant rather than
+reading a tenant from script data. `DataStoreSnapshot` is frozen and slotted,
+with fields `value` (a strict JSON document) and `version` (a non-negative
+integer, excluding booleans). Provider reads are validated before recording a
+revision or loading task data, including output-only observations. Write-response
+revisions are validated inside the outputs' savepoint before updating observations
+and must be strictly greater than the corresponding observed revision.
+Malformed values or revisions raise `DataStoreExecutionError`; an invalid write
+response rolls back all outputs from that task and leaves observations unchanged.
+Missing stores return `{}` at revision `0`; a write returns an increased
+revision, which may advance by more than one. Providers must enforce expected
+revisions atomically.
+
+Providers must perform reads and writes through `context.session`. Every write
+must participate in that session's current transaction and the core's active
+savepoint. Providers must not use independent sessions, connections, or external
+stores, and must never commit or roll back. Multiple outputs from a task share
+a `context.session.begin_nested()` savepoint; rollback of all outputs on a
+conflict or invalid write response is guaranteed only when every provider write
+uses that same transaction and savepoint. An independently persisted output
+cannot be undone by the core's savepoint and violates the provider contract.
+
+The BPMN dataStore ID identifies both the tenant-wide store and the script
+variable. Input associations load it; output associations persist it. Output-only
+tasks observe a revision before executing. Observations survive workflow
+serialization, while provider instances and sessions are rebound on execution.
+
+`validate_data_store_bpmn(source)` validates declarations and references without
+calling provider read/write methods. A provider must be registered before
+importing a definition with stores. Store keys match
+`[A-Za-z_][A-Za-z0-9_.-]{0,254}`. Names are display labels, not implementation
+class names. Non-JSON values raise `DataStoreExecutionError` (`BpmnCoreError`).
+Stale writes raise `DataStoreConflictError` (`InvalidStateError`). No values are
+included in these errors. Callers may commit the failed workflow state, then
+explicitly retry with `RetryProcessInstanceCommand`; retry reloads store inputs
+and revisions. Rollback undoes workflow and store changes together.
