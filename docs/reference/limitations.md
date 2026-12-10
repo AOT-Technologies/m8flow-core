@@ -120,25 +120,25 @@ Missing:
 
 The library supports direct modeled Message Flows between top-level Message
 Events in executable pools of the same collaboration version. Delivery uses
-the scheduler. Intermediate catches use a caller-supplied instance key.
+the scheduler. Intermediate catches use the shared collaboration group key
+and can refine recipient selection with modeled BPMN correlation properties.
 
 The library supports tenant-scoped BPMN signal publication. Hosts run one
 signal delivery loop per tenant; multi-worker signal delivery and external
 broker delivery are not supported. See [Publish signals](../how-to/publish-signals.md).
 
-In single-process definitions, BPMN intermediate catches support synchronous
-external delivery by a modeled correlation key. See
+In single-process and collaboration definitions, supported BPMN catches
+accept synchronous external delivery by a modeled correlation key. Collaboration
+waits also require a group selector or explicit instance ID. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
 
 Missing:
 
 - **Signal starts for collaboration participants**. Signal starts are supported
   for single-process definitions.
-- **Model-defined payload mappings for cross-pool flows**. These flows use
-  the caller-supplied instance key.
-- **Other executable endpoints**, such as send and receive tasks, message
-  boundary events, message event subprocesses, and cross-pool messages to
-  events inside subprocesses.
+- **Other executable endpoints**, such as send and receive tasks and
+  cross-pool messages to catches inside ordinary subprocesses. Message
+  boundary events and top-level message event subprocesses are supported.
 - **External message starts** and **buffered external delivery** to catches
   that only start waiting after the message arrives.
 - **Webhook and event-bus transport**. The host calls the core API to
@@ -162,9 +162,10 @@ The following BPMN features aren't tested in the library:
 - **Event subprocesses**, triggered by events inside a running parent process,
   often for cancellation or exception handling. Timer, conditional, signal,
   Multiple and Parallel Multiple starts (interrupting and non-interrupting),
-  and error and escalation event subprocesses are covered; message ones
-  aren't. A condition is checked between steps, so a value that turns true and
-  back to false within one automatic run isn't seen.
+  plus error and escalation event subprocesses, are covered. See
+  [Messaging and correlation](#messaging-and-correlation) for message starts
+  inside a running process. A condition is checked between steps, so a value
+  that turns true and back to false within one automatic run isn't seen.
 - **Advanced compensation combinations.** Boundary handlers and scoped
   throws and end events are supported, as is Transaction cancellation.
   Compensation models that require event subprocesses, loops, multi-instance
@@ -210,6 +211,15 @@ commit can repeat and need connector idempotency. Existing single-poller and
 single-instance-writer constraints still apply. There is no multi-worker
 coordination or automatic retry/backoff policy for compensation.
 
+## Collaboration correlation expressions
+
+Collaboration receivers support complete BPMN correlation keys, properties,
+subscriptions and bindings alongside the shared collaboration grouping key.
+Relative paths and explicitly marked or inherited Python expressions are
+supported. See [message correlation](../how-to/correlate-messages.md#correlation-in-collaborations).
+This does not expand conversation/choreography routing or external message-start
+instantiation. Existing supported collaboration message destinations remain the
+boundary of this feature.
 
 ## Persistent Data Store boundaries
 

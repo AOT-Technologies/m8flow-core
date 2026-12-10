@@ -25,6 +25,7 @@ from m8flow_core.models.process_instance_event import ProcessLifecycleEventType
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.services.collaboration_events import CollaborationCatchDefinition
 from m8flow_core.services.message_registry import (
+    _key_digest,
     scope_accepts_event_subprocess,
     scope_data,
     seed_handler_data,
@@ -106,6 +107,7 @@ def execute_collaboration_message_job(
                 collaboration_correlation_key=key,
                 start_event_id=route["target_ref"],
                 started_at=occurred_at,
+                message_payload=payload.get("message_payload", {}),
             )
         else:
             diagnostic = _deliver_to_waiting_instance(
@@ -115,6 +117,8 @@ def execute_collaboration_message_job(
                 version_id=version_id,
                 key=key,
                 route=route,
+                message_payload=payload.get("message_payload", {}),
+                correlation_digest=payload.get("correlation_digest"),
                 occurred_at=occurred_at,
             )
             if diagnostic is not None:
@@ -136,11 +140,14 @@ def _deliver_to_waiting_instance(
     version_id: int,
     key: str,
     route: dict[str, Any],
+    message_payload: dict[str, Any],
+    correlation_digest: str | None,
     occurred_at: datetime,
 ) -> str | None:
     matches = []
     candidates = session.scalars(
-        select(ProcessInstanceModel).where(
+        select(ProcessInstanceModel)
+        .where(
             ProcessInstanceModel.m8f_tenant_id == tenant_id,
             ProcessInstanceModel.bpmn_process_definition_id == definition_id,
             ProcessInstanceModel.bpmn_version_id == version_id,
@@ -153,6 +160,9 @@ def _deliver_to_waiting_instance(
                 )
             ),
         )
+        .order_by(ProcessInstanceModel.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     for instance in candidates:
         # Check exact equality even on databases with case-insensitive collation.
@@ -199,6 +209,17 @@ def _deliver_to_waiting_instance(
                 )
             ]
         for recipient in recipients:
+            if route["target_kind"] == "event_subprocess":
+                event = recipient[1].event_definition
+                data = scope_data(workflow)
+            else:
+                event = recipient.task_spec.event_definition
+                data = recipient.data
+            if event.binding_paths and (
+                correlation_digest is None
+                or _key_digest(data, event.binding_paths) != correlation_digest
+            ):
+                continue
             matches.append((instance, workflow, recipient))
             if len(matches) > 1:
                 return "ambiguous_recipient"
@@ -218,7 +239,7 @@ def _deliver_to_waiting_instance(
         if task is None:
             return "waiting_for_recipient"
         seed_handler_data(task, scope_data(workflow))
-    _catch_collaboration_message(task)
+    _catch_collaboration_message(task, message_payload)
     rearm_boundary(task)
     _advance_waiting_workflow(
         session, process_instance=instance, workflow=workflow, occurred_at=occurred_at

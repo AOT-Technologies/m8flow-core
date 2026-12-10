@@ -65,6 +65,7 @@ EXPECTED_COMMAND_FIELDS = {
         "payload",
         "process_definition_id",
         "process_instance_id",
+        "collaboration_correlation_key",
     ],
     PublishSignalCommand: [
         "tenant_id",

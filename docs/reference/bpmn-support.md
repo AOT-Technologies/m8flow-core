@@ -38,7 +38,7 @@ The following elements are supported:
 | Start event (none) | |
 | End event (none) | |
 | Message Start Event | Starts a participant through a direct, modeled cross-pool Message Flow. |
-| Intermediate Message Catch Event | Waits for a modeled cross-pool message or, in a single-process definition, [an external message](../how-to/correlate-messages.md). Each uses its own correlation key. |
+| Intermediate Message Catch Event | Waits for a modeled cross-pool message or [an external message](../how-to/correlate-messages.md). A modeled route can deliver to an unkeyed collaboration catch within the shared group. |
 | Intermediate Message Throw Event and Message End Event | Queue a scheduler job for each modeled route to a supported event. |
 | Signal intermediate/end throw | Publishes successfully with zero or more listeners; local delivery is immediate |
 | Signal intermediate catch | Receives matching publications while waiting |
@@ -130,7 +130,7 @@ names that exist in the BPMN, and none of them may also be a key in
 The following elements and behaviors aren't covered:
 
 - Message routing beyond the supported collaboration event pairs
-- External message delivery to starts, boundary events, and event subprocesses
+- External message delivery that creates participant instances through top-level starts
 - Signal starts for collaboration participants
 - Event subprocesses, other than the documented timer, conditional, signal,
   Multiple, Parallel Multiple, error and escalation forms
@@ -160,6 +160,15 @@ multi-instance characteristics, call activities, or BPMN error
 handling are rejected. Standard timer date/duration literals and existing
 Spiff timer expressions are accepted in compensation models.
 
+## Collaboration correlation expressions
+
+Collaboration receivers support complete BPMN correlation keys, properties,
+subscriptions and bindings alongside the shared collaboration grouping key.
+Relative paths and explicitly marked or inherited Python expressions are
+supported. See [message correlation](../how-to/correlate-messages.md#correlation-in-collaborations).
+This does not expand conversation/choreography routing or external message-start
+instantiation. Existing supported collaboration message destinations remain the
+boundary of this feature.
 
 ## Persistent Data Store references
 

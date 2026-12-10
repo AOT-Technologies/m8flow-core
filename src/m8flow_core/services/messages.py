@@ -75,6 +75,14 @@ def _matching_subscription(
         conditions.append(
             subscription.process_instance_id == command.process_instance_id
         )
+    if command.collaboration_correlation_key is not None:
+        conditions.append(
+            instance.collaboration_correlation_key
+            == command.collaboration_correlation_key
+        )
+    elif command.process_instance_id is None:
+        # A name/key collision must never select a collaboration implicitly.
+        conditions.append(instance.collaboration_correlation_key.is_(None))
     ownership = and_(
         instance.m8f_tenant_id == subscription.m8f_tenant_id,
         instance.id == subscription.process_instance_id,
@@ -131,6 +139,11 @@ def _request_digest(command: CorrelateMessageCommand) -> str:
             raise ValidationError(
                 "Process definition and instance IDs must be positive integers"
             )
+    key = command.collaboration_correlation_key
+    if key is not None and (
+        not isinstance(key, str) or not key.strip() or len(key) > 255 or "\0" in key
+    ):
+        raise ValidationError("A correlation key must contain 1 to 255 characters")
     if not isinstance(command.payload, dict):
         raise ValidationError("Message payload must be a JSON object")
     try:
@@ -145,6 +158,11 @@ def _request_digest(command: CorrelateMessageCommand) -> str:
                 command.process_definition_id,
                 command.process_instance_id,
             ]
+            + (
+                [command.collaboration_correlation_key]
+                if command.collaboration_correlation_key is not None
+                else []
+            )
         )
     except (TypeError, ValueError, RecursionError) as exc:
         raise ValidationError("Message payload must be a JSON object") from exc
@@ -202,6 +220,13 @@ def correlate_message(
         if receipt.outcome is not None:
             return receipt
         instance_id, task_guid = _matching_subscription(session, command)
+        # Match the definition-before-instance lock order used by collaboration
+        # starts, scheduler delivery, task completion, and lifecycle operations.
+        from m8flow_core.services.collaborations import lock_collaboration_instance
+
+        candidate = session.get(ProcessInstanceModel, instance_id)
+        if candidate is not None:
+            lock_collaboration_instance(session, candidate)
         instance = session.scalar(
             select(ProcessInstanceModel)
             .where(
@@ -235,6 +260,12 @@ def _deliver(
     command: CorrelateMessageCommand,
     timestamp: datetime,
 ) -> str:
+    if (
+        command.collaboration_correlation_key is not None
+        and instance.collaboration_correlation_key
+        != command.collaboration_correlation_key
+    ):
+        raise NotFoundError("No waiting message subscription matches")
     state = instance.workflow_state_json
     if state is None:
         raise NotFoundError("The matching message subscription is no longer waiting")

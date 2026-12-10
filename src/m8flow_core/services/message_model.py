@@ -14,6 +14,11 @@ from typing import Any
 from lxml import etree
 
 from m8flow_core.errors import ValidationError
+from m8flow_core.services.correlation_expressions import (
+    CorrelationExpression,
+    CorrelationPaths,
+    python_expression,
+)
 
 BPMN = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
 SPIFF = "{http://spiffworkflow.org/bpmn/schema/1.0/core}"
@@ -29,8 +34,8 @@ _FIELD_PATH = re.compile(r"(?:\./)?[A-Za-z_][\w.-]*(?:/[A-Za-z_][\w.-]*)*", re.A
 @dataclass(frozen=True, slots=True)
 class MessageCatch:
     name: str
-    property_paths: dict[str, str]
-    binding_paths: dict[str, str]
+    property_paths: CorrelationPaths
+    binding_paths: CorrelationPaths
     message_var: str | None
 
 
@@ -46,18 +51,17 @@ def _ref(node: etree._Element, value: str | None) -> str:
     return identifier
 
 
-def _path(node: etree._Element, tag: str) -> str:
+def _path(node: etree._Element, tag: str) -> CorrelationExpression:
     expressions = node.findall(BPMN + tag)
     if len(expressions) != 1:
         raise ValidationError(f"BPMN message correlation requires one {tag}")
     expression = expressions[0]
     default_language = node.getroottree().getroot().get("expressionLanguage", _XPATH)
     value = (expression.text or "").strip()
-    if (
-        len(expression)
-        or expression.get("language", default_language) != _XPATH
-        or not _FIELD_PATH.fullmatch(value)
-    ):
+    language = expression.get("language", default_language)
+    if language == "python" and not len(expression):
+        return python_expression(value)
+    if len(expression) or language != _XPATH or not _FIELD_PATH.fullmatch(value):
         raise ValidationError(f"BPMN message {tag} must be a relative field path")
     return value.removeprefix("./")
 
@@ -75,8 +79,8 @@ def _index(nodes: list[etree._Element]) -> dict[str, etree._Element]:
 def _subscriptions(
     root: etree._Element,
     process: etree._Element,
-    properties: dict[str, dict[str, str]],
-) -> list[tuple[str, dict[str, str]]]:
+    properties: dict[str, CorrelationPaths],
+) -> list[tuple[str, CorrelationPaths]]:
     keys: list[etree._Element] = []
     for collaboration in root.findall(BPMN + "collaboration"):
         if any(
@@ -102,7 +106,7 @@ def _subscriptions(
         refs = [
             _ref(ref, ref.text) for ref in key.findall(BPMN + "correlationPropertyRef")
         ]
-        bindings: dict[str, str] = {}
+        bindings: CorrelationPaths = {}
         for binding in subscription.findall(BPMN + "correlationPropertyBinding"):
             prop = _ref(binding, binding.get("correlationPropertyRef"))
             if prop in bindings:
@@ -126,15 +130,44 @@ def _subscriptions(
 def compile_message_catches(
     root: etree._Element,
 ) -> dict[tuple[str, str], MessageCatch]:
+    parents = {
+        "correlationProperty": {"definitions"},
+        "correlationKey": {"collaboration", "conversation"},
+        "correlationPropertyRef": {"correlationKey"},
+        "correlationPropertyRetrievalExpression": {"correlationProperty"},
+        "correlationSubscription": {"process"},
+        "correlationPropertyBinding": {"correlationSubscription"},
+    }
+    for name, allowed in parents.items():
+        for node in root.iter(BPMN + name):
+            parent = node.getparent()
+            if parent is None or parent.tag not in {BPMN + tag for tag in allowed}:
+                raise ValidationError(f"Invalid BPMN correlation placement: {name}")
+    _index(
+        [
+            node
+            for node in root.iter()
+            if node.tag
+            in {BPMN + "message", BPMN + "correlationProperty", BPMN + "correlationKey"}
+        ]
+    )
     events = list(root.iter(BPMN + "messageEventDefinition"))
-    if not events:
-        return {}
+    # Collaboration throws and starts are routed by the modeled Message Flow.
+    # Ordinary models keep their existing external-catch restrictions.
+    from m8flow_core.services.collaborations import read_collaboration
+
+    executable = root.findall(BPMN + "process")
+    collaboration = (
+        read_collaboration(etree.tostring(root))
+        if sum(p.get("isExecutable") in {"true", "1"} for p in executable) > 1
+        else None
+    )
 
     message_nodes = root.findall(BPMN + "message")
     messages = _index(message_nodes)
-    properties: dict[str, dict[str, str]] = {}
+    properties: dict[str, CorrelationPaths] = {}
     for identifier, node in _index(root.findall(BPMN + "correlationProperty")).items():
-        paths: dict[str, str] = {}
+        paths: CorrelationPaths = {}
         for retrieval in node.findall(BPMN + "correlationPropertyRetrievalExpression"):
             message_ref = _ref(retrieval, retrieval.get("messageRef"))
             if message_ref not in messages or message_ref in paths:
@@ -148,8 +181,29 @@ def compile_message_catches(
             )
         properties[identifier] = paths
 
+    # Validate declarations even when a particular receiver never uses them.
+    declaration_keys = [
+        key
+        for collab in root.findall(BPMN + "collaboration")
+        for key in collab.findall(BPMN + "correlationKey")
+    ]
+    for key in _index(declaration_keys).values():
+        refs = [
+            _ref(ref, ref.text) for ref in key.findall(BPMN + "correlationPropertyRef")
+        ]
+        if (
+            not refs
+            or len(refs) != len(set(refs))
+            or not set(refs) <= properties.keys()
+        ):
+            raise ValidationError(
+                "BPMN correlation key requires valid unique properties"
+            )
+    process_subscriptions = {
+        process.get("id"): _subscriptions(root, process, properties)
+        for process in root.findall(BPMN + "process")
+    }
     catches: dict[tuple[str, str], MessageCatch] = {}
-    process_subscriptions: dict[str, list[tuple[str, dict[str, str]]]] = {}
     gateways = {item.get("id") for item in root.iter(BPMN + "eventBasedGateway")}
     gateway_targets = {
         _ref(flow, flow.get("targetRef"))
@@ -158,6 +212,12 @@ def compile_message_catches(
     }
     for event in events:
         catch = event.getparent()
+        if (
+            collaboration
+            and catch is not None
+            and catch.tag in {BPMN + "intermediateThrowEvent", BPMN + "endEvent"}
+        ):
+            continue
         if catch is None or catch.tag not in _CATCH_TAGS:
             raise ValidationError(
                 "Message events are supported only as Intermediate Catch Events, "
@@ -165,10 +225,14 @@ def compile_message_catches(
             )
         container = catch.getparent()
         is_esp_start = catch.tag == BPMN + "startEvent"
-        if is_esp_start and (
-            container is None
-            or container.tag != BPMN + "subProcess"
-            or container.get("triggeredByEvent") not in {"true", "1"}
+        if (
+            is_esp_start
+            and not collaboration
+            and (
+                container is None
+                or container.tag != BPMN + "subProcess"
+                or container.get("triggeredByEvent") not in {"true", "1"}
+            )
         ):
             raise ValidationError(
                 "Message Start Events are supported only in event subprocesses"
@@ -198,7 +262,13 @@ def compile_message_catches(
                 "A Message Catch Event must have a single event definition"
             )
         # An event subprocess start belongs to the scope that contains it.
-        scope = container.getparent() if is_esp_start else container
+        scope = (
+            container.getparent()
+            if is_esp_start
+            and container is not None
+            and container.tag == BPMN + "subProcess"
+            else container
+        )
         while scope is not None and scope.tag == BPMN + "subProcess":
             if scope.get("triggeredByEvent") in {"true", "1"}:
                 raise ValidationError(
@@ -219,11 +289,18 @@ def compile_message_catches(
             raise ValidationError("Message Catch Events require a named BPMN message")
         if process_id not in process_subscriptions:
             process_subscriptions[process_id] = _subscriptions(root, scope, properties)
-        keys = [
-            bindings
-            for _, bindings in process_subscriptions[process_id]
-            if all(message_ref in properties[prop] for prop in bindings)
-        ]
+        keys = []
+        for key_id, bindings in process_subscriptions[process_id]:
+            retrieval_count = sum(message_ref in properties[prop] for prop in bindings)
+            if retrieval_count == len(bindings):
+                keys.append(bindings)
+            elif collaboration and retrieval_count:
+                raise ValidationError(
+                    f"Message catch {catch_id!r} requires retrievals for all "
+                    f"properties of BPMN correlation key {key_id!r}"
+                )
+        if collaboration and not keys:
+            keys = [{}]
         if len(keys) != 1:
             raise ValidationError(
                 f"Message catch {catch_id!r} requires one complete correlation key"

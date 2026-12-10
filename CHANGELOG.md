@@ -69,6 +69,13 @@ and what each version part means.
 
 ### Added
 
+- BPMN correlation keys, properties, subscriptions and bindings now select
+  collaboration recipients within their shared group. Retrieval and binding
+  expressions support explicit/inherited Python in addition to legacy paths.
+  Internal jobs persist payloads and evaluated correlation digests across retries.
+  External delivery accepts `collaboration_correlation_key` or an explicit instance.
+  A process can mix keyed and unkeyed catches for different messages.
+
 - Standard BPMN call-activity input and output data associations with isolated
   directional mappings, persisted across child waits. Directions without
   associations retain the transitional implicit variable behavior; migration
