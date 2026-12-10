@@ -16,6 +16,12 @@ and what each version part means.
 
 ## [Unreleased]
 
+### Added
+
+- Public persistent Data Store provider contract, tenant/session binding, BPMN
+  associations, snapshot serialization, atomic outputs, and stale-write errors.
+
+
 ### Fixed
 
 - Reject event-based gateways with multiple timer catch branches during BPMN
@@ -32,6 +38,17 @@ and what each version part means.
   timer deadline can win if delayed timer processing has not consumed the timer.
   Gateways inside re-armed event subprocess handlers retain their own timer
   activations after the handler's start timer has fired.
+
+- Clarified that Data Store providers must use `context.session` and its current
+  transaction and savepoint, without independent persistence, commits, or
+  rollbacks, for atomic rollback of all outputs from a task.
+
+- Data Store write responses now reject invalid, unchanged, or decreasing revisions
+  inside the task output savepoint, rolling back all outputs before observations
+  can be updated.
+
+- Data Store provider reads now reject non-JSON documents and invalid revisions
+  before recording observations or exposing values to task scripts.
 
 - An interrupting timer event subprocess now cancels the rest of its scope, and
   every timer event subprocess runs with its scope's current data instead of the

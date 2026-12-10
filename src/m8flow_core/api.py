@@ -71,6 +71,8 @@ from m8flow_core.errors import (
     BpmnCoreError,
     CallActivityResolutionError,
     CompensationExecutionError,
+    DataStoreConflictError,
+    DataStoreExecutionError,
     InvalidStateError,
     MessageDeliveryConflictError,
     NotFoundError,
@@ -117,6 +119,15 @@ from m8flow_core.services.connector_proxy_service_tasks import (
     build_connector_proxy_service_task_connectors,
     build_connector_proxy_service_task_registry,
     fetch_connector_proxy_command_definitions,
+)
+from m8flow_core.services.data_stores import (
+    DataStoreContext,
+    DataStoreProvider,
+    DataStoreProviderFactory,
+    DataStoreSnapshot,
+    data_store_provider_scope,
+    set_default_data_store_provider_factory,
+    validate_data_store_bpmn,
 )
 from m8flow_core.services.lane_assignment import resolve_lane_assignment_id
 from m8flow_core.services.message_model import validate_message_bpmn
@@ -265,6 +276,15 @@ def run_due_scheduler_jobs(
 
 
 __all__ = [
+    "DataStoreConflictError",
+    "DataStoreExecutionError",
+    "DataStoreContext",
+    "DataStoreSnapshot",
+    "DataStoreProvider",
+    "DataStoreProviderFactory",
+    "data_store_provider_scope",
+    "set_default_data_store_provider_factory",
+    "validate_data_store_bpmn",
     "CorrelateMessageCommand",
     "MessageDeliveryReceiptModel",
     "AmbiguousMessageCorrelationError",

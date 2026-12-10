@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -22,8 +23,10 @@ from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.task_definition import TaskDefinitionModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
+from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.services import collaboration_delivery, tasks
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
+from m8flow_core.services.workflow_engine import _restore_workflow
 
 SOURCE = (
     Path(__file__).parent / "fixtures/order-fulfilment-collaboration.bpmn"
@@ -647,6 +650,49 @@ def test_collaboration_timers_target_participants_and_are_not_rearmed_on_reimpor
         == definition.id
     )
     assert _jobs(session) == []
+
+
+def test_collaboration_timer_start_does_not_activate_plain_start_path(session):
+    user_id = _tenant(session)
+    source = SOURCE.replace(
+        '<bpmn:startEvent id="OrderStart"/>',
+        '<bpmn:startEvent id="OrderStart"/>'
+        """<bpmn:startEvent id="OrderTimer">
+          <bpmn:timerEventDefinition>
+            <bpmn:timeDate>2031-01-01T00:00:00Z</bpmn:timeDate>
+          </bpmn:timerEventDefinition>
+        </bpmn:startEvent>
+        <bpmn:sequenceFlow id="OrderTimerFlow" sourceRef="OrderTimer"
+                           targetRef="TimerReview"/>
+        <bpmn:userTask id="TimerReview" name="Timer review"/>
+        <bpmn:sequenceFlow id="TimerReviewEndFlow" sourceRef="TimerReview"
+                           targetRef="OrderEnd"/>""",
+    )
+    _deploy(session, user_id, source=source)
+
+    assert api.run_due_scheduler_jobs(session, now=NOW) == 1
+    assert _instances(session) == []
+    assert api.run_due_scheduler_jobs(session, now=NOW) == 1
+
+    instances = _instances(session)
+    assert len(instances) == 1
+    assert instances[0].status == api.ProcessInstanceStatus.user_input_required
+    work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id
+            )
+        )
+    )
+    assert {item.task_name for item in work_items} == {"TimerReview"}
+    workflow = _restore_workflow(instances[0].workflow_state_json)
+    plain_start_tasks = [
+        task
+        for task in workflow.get_tasks()
+        if task.workflow is workflow and task.task_spec.name == "OrderStart"
+    ]
+    assert len(plain_start_tasks) == 1
+    assert plain_start_tasks[0].state == TaskState.CANCELLED
 
 
 def test_failed_collaboration_timer_start_preserves_errored_instance(session):
