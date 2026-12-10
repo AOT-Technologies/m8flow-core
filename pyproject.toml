@@ -9,7 +9,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "m8flow-core"
-version = "1.1.0"
+version = "1.2.0"
 description = "An embeddable BPMN and DMN workflow engine for Python applications, the workflow core of m8flow."
 readme = "README.md"
 license = "Apache-2.0"
@@ -35,6 +35,7 @@ dependencies = [
   "pydantic-settings>=2.3,<3.0",
   "SQLAlchemy>=2.0,<3.0",
   "spiffworkflow>=3.2.0,<4.0",
+  "croniter>=6,<7",
 ]
 
 [project.optional-dependencies]

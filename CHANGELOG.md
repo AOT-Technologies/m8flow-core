@@ -18,6 +18,8 @@ and what each version part means.
 
 ### Added
 
+- Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
+  calculation and durable recurrence state.
 - Public persistent Data Store provider contract, tenant/session binding, BPMN
   associations, snapshot serialization, atomic outputs, and stale-write errors.
 

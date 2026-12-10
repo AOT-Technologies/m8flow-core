@@ -78,10 +78,14 @@ Missing:
 
 ## Timers and scheduling
 
-Timer start events, recurring `timeCycle` timer starts, intermediate timers,
-interrupting boundary timers, and scheduled retries are stored as scheduler
-jobs. Your application runs them with `run_due_scheduler_jobs`, inline or
-from Celery.
+Timer start events, ISO 8601 and Camunda-style cron recurring `timeCycle` timer
+starts, intermediate timers, interrupting boundary timers, and scheduled retries
+are stored as scheduler jobs. Your application runs them with
+`run_due_scheduler_jobs`, inline or from Celery.
+
+Cron timers use UTC. The `L` modifier in the day-of-week field is unsupported
+and fails BPMN import with a validation error. The Camunda year field supports
+1970 through 2199.
 
 Missing:
 

@@ -31,6 +31,7 @@ from m8flow_core.services.collaboration_delivery import (
     execute_collaboration_message_job,
 )
 from m8flow_core.services.collaborations import lock_collaboration_definition
+from m8flow_core.services.cron_timers import next_cron_datetime
 from m8flow_core.services.process_instance_reactivation import (
     retry_process_instance,
 )
@@ -659,6 +660,23 @@ def _next_timer_start_task_payload_after_fire(
     next_due_value = current_event_value.get("next")
     if not isinstance(next_due_value, str) or not next_due_value:
         raise ValidationError("Recurring timer start payload is missing its next value")
+
+    cron_value = current_event_value.get("cron")
+    if isinstance(cron_value, str):
+        following_due_at = next_cron_datetime(
+            cron_value,
+            _parse_scheduler_job_due_at(next_due_value),
+        )
+        if following_due_at is None:
+            return None
+        cron_event_value = dict(current_event_value)
+        cron_event_value["next"] = following_due_at.isoformat()
+        next_payload = dict(timer_task_payload)
+        next_payload["event_value"] = cron_event_value
+        next_payload["run_at_in_seconds"] = _timer_event_run_at_in_seconds(
+            cron_event_value
+        )
+        return next_payload
 
     duration_value = current_event_value.get("duration")
     if not isinstance(duration_value, (int, float)) or duration_value <= 0:

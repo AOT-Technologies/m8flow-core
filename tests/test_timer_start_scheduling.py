@@ -19,8 +19,12 @@ from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.work_item import WorkItemModel
+from m8flow_core.services import cron_timers
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.workflow_engine import _restore_workflow
+from m8flow_core.services.workflow_runtime import (
+    _sync_timer_start_scheduler_jobs_for_definition,
+)
 
 TIMER_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions
@@ -46,6 +50,13 @@ TIMER_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
   </bpmn:process>
 </bpmn:definitions>
 """
+
+CRON_TIMER_START_BPMN = TIMER_START_BPMN.replace(
+    '<bpmn:timeDate\n          xsi:type="bpmn:tFormalExpression">'
+    "'2099-01-01T00:00:00+00:00'</bpmn:timeDate>",
+    '<bpmn:timeCycle xsi:type="bpmn:tFormalExpression">'
+    "'0 0/1 * * * ?'</bpmn:timeCycle>",
+)
 
 
 MIXED_MANUAL_TIMER_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
@@ -518,3 +529,109 @@ def test_import_definition_schedules_timer_start_job(session: Session) -> None:
             "task_spec_type": "StartEvent",
         },
     }
+
+
+def test_import_cron_timer_start_schedules_first_fire_from_fixed_clock(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "cron-start-import")
+    fixed_now = datetime(2026, 12, 9, 8, 0, tzinfo=UTC)
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: fixed_now)
+
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="cron-start-process",
+            user_id=user.id,
+            source_bpmn_xml=CRON_TIMER_START_BPMN,
+            created_at=fixed_now,
+            updated_at=fixed_now,
+        ),
+    )
+
+    job = session.scalar(
+        select(SchedulerJobModel).where(
+            SchedulerJobModel.m8f_tenant_id == tenant.id,
+            SchedulerJobModel.bpmn_process_definition_id == definition.id,
+            SchedulerJobModel.job_type == "timer_start",
+        )
+    )
+    assert job is not None
+    assert job.run_at == datetime(2026, 12, 9, 8, 1, tzinfo=UTC)
+    assert job.payload_json["timer_task"]["event_value"] == {
+        "cycles": -1,
+        "cron": "0 0/1 * * * *",
+        "next": "2026-12-09T08:01:00+00:00",
+        "timezone": "UTC",
+    }
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["0 * * * ?", "60 0/1 * * * ?", "0 0 9 ? * 8", "@daily"],
+)
+def test_import_invalid_cron_timer_fails_with_validation_error(
+    session: Session,
+    expression: str,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "cron-start-invalid")
+    source = CRON_TIMER_START_BPMN.replace("0 0/1 * * * ?", expression)
+
+    with pytest.raises(api.ValidationError, match="(?i)cron"):
+        api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier=f"cron-start-invalid-{expression}",
+                user_id=user.id,
+                source_bpmn_xml=source,
+                created_at=datetime(2026, 12, 9, 8, 0, tzinfo=UTC),
+                updated_at=datetime(2026, 12, 9, 8, 0, tzinfo=UTC),
+            ),
+        )
+
+
+def test_cron_timer_job_is_removed_by_existing_schedule_cleanup(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "cron-start-cleanup")
+    fixed_now = datetime(2026, 12, 9, 8, 0, tzinfo=UTC)
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: fixed_now)
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="cron-start-cleanup-process",
+            user_id=user.id,
+            source_bpmn_xml=CRON_TIMER_START_BPMN,
+            created_at=fixed_now,
+            updated_at=fixed_now,
+        ),
+    )
+    assert (
+        session.scalar(
+            select(SchedulerJobModel).where(
+                SchedulerJobModel.bpmn_process_definition_id == definition.id,
+                SchedulerJobModel.job_type == "timer_start",
+            )
+        )
+        is not None
+    )
+
+    _sync_timer_start_scheduler_jobs_for_definition(
+        session,
+        process_definition=definition,
+        occurred_at=fixed_now,
+        timer_start_payloads=[],
+    )
+
+    assert (
+        session.scalar(
+            select(SchedulerJobModel).where(
+                SchedulerJobModel.bpmn_process_definition_id == definition.id,
+                SchedulerJobModel.job_type == "timer_start",
+            )
+        )
+        is None
+    )
