@@ -18,6 +18,7 @@ from SpiffWorkflow.bpmn.parser.ValidationException import (
 from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
 from SpiffWorkflow.bpmn.script_engine.python_environment import TaskDataEnvironment
 from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
+from SpiffWorkflow.bpmn.serializer.helpers import BpmnDataSpecificationConverter
 from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.dmn.specs.model import DecisionTable
@@ -25,6 +26,7 @@ from SpiffWorkflow.spiff.serializer.config import SPIFF_CONFIG
 from SpiffWorkflow.spiff.serializer.event_definition import (
     MessageEventDefinitionConverter,
 )
+from sqlalchemy.orm import Session
 
 from m8flow_core.errors import (
     CallActivityResolutionError,
@@ -56,6 +58,10 @@ from m8flow_core.services.compensation_parser import (
 from m8flow_core.services.compensation_runtime import (
     CompensationCoordinator,
     connector_compensation_metadata,
+)
+from m8flow_core.services.data_stores import (
+    PersistentDataStore,
+    bind_data_store_specs,
 )
 from m8flow_core.services.error_escalation_runtime import (
     install_scoped_error_escalation_throw,
@@ -92,6 +98,7 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
     registry=BpmnWorkflowSerializer.configure(
         {
             **SPIFF_CONFIG,
+            PersistentDataStore: BpmnDataSpecificationConverter,
             CollaborationCatchDefinition: MessageEventDefinitionConverter,
             CollaborationThrowDefinition: MessageEventDefinitionConverter,
             CompensationThrow: CompensationEventConverter,
@@ -282,6 +289,7 @@ def _build_workflow(
     dmn_xml: str | bytes | None,
     bpmn_process_id: str | None,
     service_task_context: ServiceTaskContext | None = None,
+    data_store_session: Session | None = None,
     call_activity_resolver: CallActivityResolver | None = None,
     call_activity_context: CallActivityContext | None = None,
     collaboration: Mapping[str, Any] | None = None,
@@ -332,6 +340,9 @@ def _build_workflow(
         _bind_collaboration_events(
             spec, subprocess_specs, selected_process_id, collaboration
         )
+    bind_data_store_specs(
+        [spec, *subprocess_specs.values()], data_store_session, service_task_context
+    )
     arm_event_subprocesses(spec, subprocess_specs)
     workflow = BpmnWorkflow(
         spec,
@@ -341,6 +352,7 @@ def _build_workflow(
     adapt_signal_definitions(spec, subprocess_specs)
     adapt_multi_instance_specs(spec, subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
+    workflow._m8f_data_store_binding = (data_store_session, service_task_context)
     install_event_subprocess_handlers(workflow)
     if parser.has_compensation:
         comp = CompensationCoordinator(workflow, _WORKFLOW_SERIALIZER)
@@ -517,14 +529,21 @@ def _restore_workflow(
     serialized_state: str,
     *,
     service_task_context: ServiceTaskContext | None = None,
+    data_store_session: Session | None = None,
 ) -> BpmnWorkflow:
     payload = json.loads(serialized_state, cls=_WORKFLOW_SERIALIZER.json_decoder_cls)
     compensation = payload.pop("m8f_compensation", None)
     _WORKFLOW_SERIALIZER.migrate(payload)
     workflow = _WORKFLOW_SERIALIZER.from_dict(payload)
+    bind_data_store_specs(
+        [workflow.spec, *workflow.subprocess_specs.values()],
+        data_store_session,
+        service_task_context,
+    )
     workflow.script_engine = _service_task_script_engine(service_task_context)
     adapt_signal_definitions(workflow.spec, workflow.subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
+    workflow._m8f_data_store_binding = (data_store_session, service_task_context)
     install_event_subprocess_handlers(workflow)
     if compensation is not None:
         handlers = compensation.pop("handlers", {})

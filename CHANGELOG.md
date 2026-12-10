@@ -16,6 +16,12 @@ and what each version part means.
 
 ## [Unreleased]
 
+### Added
+
+- Public persistent Data Store provider contract, tenant/session binding, BPMN
+  associations, snapshot serialization, atomic outputs, and stale-write errors.
+
+
 ### Fixed
 
 - Embedded compensation event subprocesses now compile as private undo handlers,
@@ -23,6 +29,17 @@ and what each version part means.
   Journal recovery, human/timer waits, retry, and caller-owned transactions are
   preserved. Termination also closes handler work items created after the
   instance task collection was loaded.
+
+- Clarified that Data Store providers must use `context.session` and its current
+  transaction and savepoint, without independent persistence, commits, or
+  rollbacks, for atomic rollback of all outputs from a task.
+
+- Data Store write responses now reject invalid, unchanged, or decreasing revisions
+  inside the task output savepoint, rolling back all outputs before observations
+  can be updated.
+
+- Data Store provider reads now reject non-JSON documents and invalid revisions
+  before recording observations or exposing values to task scripts.
 
 - An interrupting timer event subprocess now cancels the rest of its scope, and
   every timer event subprocess runs with its scope's current data instead of the

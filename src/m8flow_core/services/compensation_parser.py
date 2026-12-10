@@ -138,11 +138,22 @@ class CompensationBpmnParser(SpiffBpmnParser):
         self.compensation_handlers: dict[str, str] = {}
         self.has_compensation = False
 
+    def _add_data_stores(self, bpmn: Any) -> None:
+        from m8flow_core.services.data_stores import PersistentDataStore
+
+        for store in bpmn.xpath(".//bpmn:dataStore", namespaces=self.namespaces):
+            self.data_stores[store.get("id")] = PersistentDataStore(
+                store.get("id"), store.get("name")
+            )
+
     def get_process_ids(self) -> list[str]:
         helpers = set(self.compensation_handlers.values())
         return [name for name in super().get_process_ids() if name not in helpers]
 
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
+        from m8flow_core.services.data_stores import validate_data_store_bpmn
+
+        validate_data_store_bpmn(bpmn_str)
         root = ElementTree.fromstring(bpmn_str)
         if any(
             node.get("isForCompensation") not in {None, "true", "false", "0", "1"}

@@ -164,3 +164,14 @@ rejects other event-subprocess combinations, loop or multi-instance
 characteristics, call activities, and BPMN error handling in compensation
 models. Standard timer date/duration literals and existing Spiff timer
 expressions are accepted in compensation models.
+
+
+## Persistent Data Store references
+
+BPMN `dataStore`, `dataStoreReference`, input associations and output associations
+are supported with a registered `DataStoreProvider`. One strictly JSON-compatible
+document is shared by key within a tenant across definitions and instances.
+The key is the declaration ID; its name and a reference ID are display/modeling
+metadata. An unwritten store reads as `{}`. Stale writes fail rather than losing
+another instance's update. See the public API reference and
+`examples/persistent_data_store.bpmn`.
