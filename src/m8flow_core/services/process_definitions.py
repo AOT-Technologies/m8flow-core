@@ -36,7 +36,7 @@ from m8flow_core.services.lane_assignment import (
     enroll_definition_lane_owners,
     validate_initiator_lanes,
 )
-from m8flow_core.services.message_model import validate_message_bpmn
+from m8flow_core.services.message_model import BPMN, validate_message_bpmn
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_runtime import (
     _collect_timer_start_payloads_for_definition,
@@ -80,6 +80,15 @@ def import_bpmn_process_definition(
     )
     source_bytes = source_bpmn_xml_text.encode("utf-8")
     collaboration = read_collaboration(source_bytes)
+    if (
+        collaboration is not None
+        and "receiveTask" in source_bpmn_xml_text
+        and next(ElementTree.fromstring(source_bytes).iter(BPMN + "receiveTask"), None)
+        is not None
+    ):
+        raise ValidationError(
+            "External Receive Task messages require a single-process definition"
+        )
     parser_source = (
         collaboration_parser_source(source_bytes) if collaboration else source_bytes
     )

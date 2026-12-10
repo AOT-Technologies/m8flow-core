@@ -29,7 +29,9 @@ and what each version part means.
   variables. Models with one executable receiver and a black-box sender import
   as single-process definitions. The tenant-scoped message maintenance command
   also upgrades compatible legacy Receive Task snapshots without replaying
-  workflow steps.
+  workflow steps, including called processes when the original child BPMN is
+  supplied. Import reports incomplete correlation and rejects unsupported
+  Receive Task start and collaboration configurations.
 
 - Clarified that Data Store providers must use `context.session` and its current
   transaction and savepoint, without independent persistence, commits, or

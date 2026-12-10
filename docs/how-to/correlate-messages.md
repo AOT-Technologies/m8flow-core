@@ -97,3 +97,21 @@ work and is safe to rerun. Suspended instances are upgraded without becoming
 eligible until resumed; terminal instances are left untouched. It does not
 execute workflow tasks. Stop all workflow writers and run it separately for
 each tenant after deploying the fixed core release.
+
+For waits inside externally resolved Call Activities, run the maintenance
+function from the host with the original child BPMN for each instance:
+
+```python
+from m8flow_core.message_upgrade import reindex_message_subscriptions
+
+with session.begin():
+    upgraded = reindex_message_subscriptions(
+        session, tenant_id, call_activity_resolver=resolve_original_child
+    )
+```
+
+The resolver receives the tenant, parent instance and definition IDs, and
+the `calledElement`. Return the exact historical `CallActivityDefinition` used
+when the instance started, or `None` when it cannot be established. Maintenance
+logs unresolved called-process waits and leaves their native message specs in
+place. Use archived BPMN to address those waits before rerunning maintenance.

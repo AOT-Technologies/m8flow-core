@@ -8,9 +8,18 @@
 from __future__ import annotations
 
 import argparse
+import logging
+from collections.abc import Sequence
+from typing import Any
 
+from SpiffWorkflow.bpmn.specs.mixins.events.event_types import CatchingEvent
+from SpiffWorkflow.bpmn.specs.mixins.subworkflow_task import (
+    CallActivity,
+    SubWorkflowTask,
+)
+from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core.db import build_engine
@@ -20,18 +29,74 @@ from m8flow_core.models.bpmn_process_definition import (
     BpmnProcessDefinitionModel,
 )
 from m8flow_core.models.process_instance import ProcessInstanceModel
-from m8flow_core.services.message_model import read_message_catches
+from m8flow_core.services.call_activities import (
+    CallActivityContext,
+    CallActivityDefinition,
+    CallActivityResolver,
+)
+from m8flow_core.services.message_model import MessageCatch, read_message_catches
 from m8flow_core.services.message_registry import sync_instance_messages
 from m8flow_core.services.message_runtime import RuntimeMessageDefinition
-from m8flow_core.services.signal_registry import lock_event_instance
 from m8flow_core.services.workflow_engine import _restore_workflow
 from m8flow_core.services.workflow_state import _persist_workflow_recovery_state
 
+_LOGGER = logging.getLogger(__name__)
 
-def reindex_message_subscriptions(session: Session, tenant_id: str) -> int:
-    """Update compatible stored waits in a maintenance transaction."""
+
+def _legacy_catches(workflow: BpmnWorkflow) -> dict[str, list[Any]]:
+    """Group native catch specs by their BPMN process, including embedded scopes."""
+    pending = [(workflow.spec, workflow.spec.name)]
+    seen: set[str] = set()
+    catches: dict[str, list[Any]] = {}
+    while pending:
+        spec, process_id = pending.pop()
+        if spec.name in seen:
+            continue
+        seen.add(spec.name)
+        for task in spec.task_specs.values():
+            if isinstance(task, SubWorkflowTask):
+                child = workflow.subprocess_specs.get(task.spec)
+                if child is not None:
+                    owner = child.name if isinstance(task, CallActivity) else process_id
+                    pending.append((child, owner))
+            if (
+                isinstance(task, CatchingEvent)
+                and type(task.event_definition) is MessageEventDefinition
+            ):
+                catches.setdefault(process_id, []).append(task)
+    return catches
+
+
+def _called_message_catches(
+    resolver: CallActivityResolver | None,
+    context: CallActivityContext,
+) -> dict[tuple[str, str], MessageCatch]:
+    if resolver is None:
+        return {}
+    result = resolver(context)
+    if isinstance(result, Sequence) and not isinstance(result, (str, bytes)):
+        result = result[0] if len(result) == 1 else None
+    if (
+        not isinstance(result, CallActivityDefinition)
+        or result.process_id != context.called_element
+    ):
+        return {}
+    return read_message_catches(result.bpmn_xml)
+
+
+def reindex_message_subscriptions(
+    session: Session,
+    tenant_id: str,
+    *,
+    call_activity_resolver: CallActivityResolver | None = None,
+) -> int:
+    """Update compatible waits with their original BPMN in a caller transaction."""
+    session.flush()
     instance_model = ProcessInstanceModel
     definition_model = BpmnProcessDefinitionModel
+    source_column = definition_model.properties_json[
+        SOURCE_BPMN_XML_PROPERTY_KEY
+    ].as_string()
     instances = session.scalars(
         select(instance_model)
         .join(
@@ -44,27 +109,31 @@ def reindex_message_subscriptions(session: Session, tenant_id: str) -> int:
             instance_model.status.in_(
                 ("waiting", "user_input_required", "running", "suspended")
             ),
-            or_(
-                definition_model.properties_json[SOURCE_BPMN_XML_PROPERTY_KEY]
-                .as_string()
-                .contains("messageEventDefinition"),
-                definition_model.properties_json[SOURCE_BPMN_XML_PROPERTY_KEY]
-                .as_string()
-                .contains("receiveTask"),
-            ),
+            source_column.contains("messageEventDefinition")
+            | source_column.contains("receiveTask")
+            | source_column.contains("callActivity"),
         )
         .order_by(instance_model.id)
+        .with_for_update(of=instance_model)
+        .execution_options(populate_existing=True)
     ).all()
     count = 0
     for instance in instances:
         definition = instance.bpmn_process_definition
         if definition is None or definition.collaboration_metadata is not None:
             continue
-        lock_event_instance(session, instance)
+        if instance.bpmn_process is not None:
+            session.refresh(instance.bpmn_process)
         state = instance.workflow_state_json
-        definition = instance.bpmn_process_definition
-        source = definition.source_bpmn_xml if definition is not None else None
-        if not state or not source or instance.has_terminal_status():
+        source = definition.source_bpmn_xml
+        if (
+            not state
+            or not source
+            or (
+                "RuntimeMessageDefinition" not in state
+                and "MessageEventDefinition" not in state
+            )
+        ):
             continue
         try:
             catches = read_message_catches(source)
@@ -72,17 +141,35 @@ def reindex_message_subscriptions(session: Session, tenant_id: str) -> int:
             continue
         workflow = _restore_workflow(state)
         changed = False
-        for spec in [workflow.spec, *workflow.subprocess_specs.values()]:
-            for task_spec in spec.task_specs.values():
-                catch = catches.get((spec.name, task_spec.name)) or catches.get(
-                    (workflow.spec.name, task_spec.name)
-                )
-                event = getattr(task_spec, "event_definition", None)
-                if catch is not None and type(event) is MessageEventDefinition:
+        for process_id, task_specs in _legacy_catches(workflow).items():
+            process_catches = catches
+            if process_id != workflow.spec.name and not any(
+                (process_id, task.name) in catches for task in task_specs
+            ):
+                try:
+                    process_catches = _called_message_catches(
+                        call_activity_resolver,
+                        CallActivityContext(
+                            tenant_id, process_id, instance.id, definition.id
+                        ),
+                    )
+                except ValidationError:
+                    process_catches = {}
+            for task_spec in task_specs:
+                catch = process_catches.get((process_id, task_spec.name))
+                if catch is not None and catch.name == task_spec.event_definition.name:
                     task_spec.event_definition = RuntimeMessageDefinition.from_catch(
                         catch
                     )
                     changed = True
+                elif process_id != workflow.spec.name:
+                    _LOGGER.warning(
+                        "No matching original BPMN message declaration for task %r in "
+                        "called process %r of instance %s",
+                        task_spec.name,
+                        process_id,
+                        instance.id,
+                    )
         if changed:
             _persist_workflow_recovery_state(session, instance, workflow)
             count += 1

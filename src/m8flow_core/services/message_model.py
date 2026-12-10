@@ -228,6 +228,10 @@ def compile_message_catches(
             scope = scope.getparent()
         if scope is None or scope.tag != BPMN + "process":
             raise ValidationError("Message catches require an ordinary process scope")
+        if is_receive and scope.find(BPMN + "startEvent") is None:
+            raise ValidationError(
+                "A process with a Receive Task requires a Start Event"
+            )
         process_id, catch_id = scope.get("id"), catch.get("id")
         if not process_id or not catch_id or (process_id, catch_id) in catches:
             raise ValidationError("Message catches require unique BPMN IDs")
@@ -249,7 +253,8 @@ def compile_message_catches(
             if message_ref in correlated_messages:
                 raise ValidationError(
                     f"Receive task {catch_id!r} requires complete "
-                    "correlation declarations"
+                    "correlation declarations, including a subscription with "
+                    "bindings for the message's correlation key"
                 )
             keys = [{}]
         if len(keys) != 1:

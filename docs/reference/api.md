@@ -108,6 +108,12 @@ The two conflict errors inherit from `InvalidStateError`.
 `ValidationError` for unsupported or invalid message constructs. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
 
+The maintenance function `m8flow_core.message_upgrade.reindex_message_subscriptions`
+accepts a caller-owned session and tenant ID. For Call Activities, pass
+`call_activity_resolver=` with the historical child definitions for each parent
+instance. The function returns the number of snapshots upgraded in the caller's
+transaction.
+
 ### Signal publication and delivery
 
 The following signal commands are frozen, slotted dataclasses. Their field

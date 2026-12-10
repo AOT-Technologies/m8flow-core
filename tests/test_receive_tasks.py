@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
+from lxml import etree
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -26,6 +27,7 @@ from m8flow_core.services.workflow_state import _persist_workflow_recovery_state
 from test_signal_publication import deploy, seed_actor
 
 FIXTURES = Path(__file__).parent / "fixtures" / "receive_tasks"
+PARENT = (FIXTURES.parent / "simple-call-activity.bpmn").read_text(encoding="utf-8")
 SIMPLE = (FIXTURES / "row47b-receive-task-simple.bpmn").read_text(encoding="utf-8")
 CORRELATED = (FIXTURES / "row47-receive-task-correlation.bpmn").read_text(
     encoding="utf-8"
@@ -65,13 +67,14 @@ def mixed_receive_xml():
     )
 
 
-def start(session, actor, definition, order=None):
+def start(session, actor, definition, order=None, *, resolver=None):
     instance = api.execute_command(
         session,
         api.InitializeProcessInstanceFromDefinitionCommand(
             tenant_id=actor[0],
             bpmn_process_definition_id=definition.id,
             process_initiator_id=actor[1],
+            call_activity_resolver=resolver,
         ),
     )
     if order is not None:
@@ -217,6 +220,38 @@ def test_missing_ambiguous_and_explicit_selectors(session, actor, correlated):
     )
     assert receipt.process_instance_id == second.id
     assert first.status == "waiting"
+
+
+@pytest.mark.parametrize("no_match", [False, True], ids=["ambiguous", "not-found"])
+def test_uncorrelated_delivery_retries_by_instance_only(session, actor, no_match):
+    definition = deploy(session, actor, SIMPLE)
+    first, second = [start(session, actor, definition) for _ in range(2)]
+    other = seed_actor(session, "other-retry-tenant")
+    foreign = start(session, other, deploy(session, other, SIMPLE))
+    waits = [first, second, foreign]
+    initial = [instance.workflow_state_json for instance in waits]
+    request = message(actor)
+    attempt = replace(request, message_name=request.message_name.upper())
+    if no_match:
+        with pytest.raises(api.NotFoundError):
+            api.execute_command(session, attempt)
+    else:
+        with pytest.raises(api.AmbiguousMessageCorrelationError):
+            api.execute_command(session, request)
+    assert [instance.workflow_state_json for instance in waits] == initial
+    assert all(instance.status == "waiting" for instance in waits)
+    assert (
+        session.get(MessageDeliveryReceiptModel, (actor[0], request.delivery_id))
+        is None
+    )
+
+    retry = replace(request, process_instance_id=second.id)
+    assert api.execute_command(session, retry).process_instance_id == second.id
+    assert second.status == "complete"
+    assert [first.workflow_state_json, foreign.workflow_state_json] == [
+        initial[0],
+        initial[2],
+    ]
 
 
 def test_uncorrelated_receive_can_be_selected_by_definition(session, actor):
@@ -384,6 +419,87 @@ def test_legacy_receive_recovery_preserves_snapshot_and_completed_work(
     assert instance.status == "complete"
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["called", "nested"])
+def test_legacy_called_receive_recovery_uses_original_bpmn(
+    session, actor, caplog, nested
+):
+    original = CORRELATED.replace("bpmn2_row47_receive_task", "child_process")
+    bridge = PARENT.replace('calledElement="child_process"', 'calledElement="bridge"')
+    bridge = bridge if nested else PARENT
+    definitions = {"child_process": original}
+    if nested:
+        definitions["bridge"] = (
+            PARENT.replace("parent_process", "bridge")
+            .replace('id="parent_', 'id="bridge_')
+            .replace('Ref="parent_', 'Ref="bridge_')
+        )
+
+    def resolver(context):
+        return api.CallActivityDefinition(
+            context.called_element, definitions[context.called_element]
+        )
+
+    instance = start(
+        session, actor, deploy(session, actor, bridge), 502, resolver=resolver
+    )
+    workflow = _restore_workflow(instance.workflow_state_json)
+    task = workflow.subprocess_specs["child_process"].task_specs["Task_receive"]
+    task.event_definition = MessageEventDefinition(
+        task.event_definition.name, message_var=task.event_definition.message_var
+    )
+    task_states = {entry.id: entry.state for entry in workflow.get_tasks()}
+    _persist_workflow_recovery_state(session, instance, workflow)
+    session.execute(
+        delete(MessageSubscriptionModel).where(
+            MessageSubscriptionModel.m8f_tenant_id == actor[0]
+        )
+    )
+    session.flush()
+
+    # A new published revision binds a different variable. Recovery must use
+    # the original release supplied for this exact instance.
+    deploy(
+        session,
+        actor,
+        original.replace(">order_id<", ">replacement_order<"),
+        "new-child",
+    )
+    assert reindex_message_subscriptions(session, actor[0]) == 0
+    assert "No matching original BPMN" in caplog.text
+    with pytest.raises(api.NotFoundError):
+        api.execute_command(session, message(actor, order=502))
+
+    def archived(context):
+        assert context == api.CallActivityContext(
+            actor[0], "child_process", instance.id, instance.bpmn_process_definition_id
+        )
+        return api.CallActivityDefinition("child_process", original)
+
+    assert (
+        reindex_message_subscriptions(session, "other", call_activity_resolver=archived)
+        == 0
+    )
+    assert (
+        reindex_message_subscriptions(
+            session, actor[0], call_activity_resolver=archived
+        )
+        == 1
+    )
+    assert (
+        reindex_message_subscriptions(
+            session, actor[0], call_activity_resolver=archived
+        )
+        == 0
+    )
+    restored = _restore_workflow(instance.workflow_state_json)
+    assert {entry.id: entry.state for entry in restored.get_tasks()} == task_states
+    assert (
+        api.execute_command(session, message(actor, order=502)).process_instance_id
+        == instance.id
+    )
+    assert instance.status == "complete"
+
+
 @pytest.mark.parametrize(
     "source, old, new, error",
     [
@@ -421,20 +537,77 @@ def test_legacy_receive_recovery_preserves_snapshot_and_completed_work(
         ),
     ],
 )
-def test_invalid_receive_contracts_fail_validation(source, old, new, error):
+def test_invalid_receive_contracts_fail_validation(
+    session, actor, source, old, new, error
+):
+    xml = source.replace(old, new, 1)
     with pytest.raises(api.ValidationError, match=error):
-        api.validate_message_bpmn(source.replace(old, new, 1))
+        api.validate_message_bpmn(xml)
+    with pytest.raises(api.ValidationError, match=error):
+        deploy(session, actor, xml)
 
 
-def test_partial_correlation_is_not_treated_as_uncorrelated():
-    from lxml import etree
-
+def test_partial_correlation_is_not_treated_as_uncorrelated(session, actor):
     root = etree.fromstring(CORRELATED.encode())
     ns = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
     subscription = next(root.iter(ns + "correlationSubscription"))
     subscription.getparent().remove(subscription)
     with pytest.raises(api.ValidationError, match="complete correlation declarations"):
         read_message_catches(etree.tostring(root))
+    with pytest.raises(
+        api.ValidationError, match="correlation declarations.*subscription"
+    ):
+        deploy(session, actor, etree.tostring(root))
+
+
+def test_black_box_receive_without_correlation(session, actor):
+    root = etree.fromstring(CORRELATED.encode())
+    ns = {"bpmn": "http://www.omg.org/spec/BPMN/20100524/MODEL"}
+    for name in ("correlationProperty", "correlationKey", "correlationSubscription"):
+        for declaration in root.findall(f".//bpmn:{name}", ns):
+            declaration.getparent().remove(declaration)
+    definition = deploy(session, actor, etree.tostring(root))
+    assert definition.collaboration_metadata is None
+    instance = start(session, actor, definition, 502)
+    assert (
+        api.execute_command(session, message(actor, order=502)).process_instance_id
+        == instance.id
+    )
+    assert instance.status == "complete"
+
+
+def test_receive_cannot_replace_the_process_start(session, actor):
+    xml = SIMPLE.replace('<bpmn:startEvent id="Start_47b" name="Start" />', "").replace(
+        '<bpmn:sequenceFlow id="Flow_Start_47b_Task_receive" '
+        'sourceRef="Start_47b" targetRef="Task_receive" />',
+        "",
+    )
+    with pytest.raises(api.ValidationError, match="requires a Start Event"):
+        deploy(session, actor, xml)
+
+
+@pytest.mark.parametrize("variant", ["ordinary", "instantiating", "gateway"])
+def test_external_receives_are_rejected_in_executable_collaborations(
+    session, actor, variant
+):
+    xml = CORRELATED.replace(
+        'id="Participant_row47_sender" name="Payment system"',
+        'id="Participant_row47_sender" processRef="sender_process"',
+    ).replace(
+        "  <bpmndi:BPMNDiagram",
+        '  <bpmn:process id="sender_process" isExecutable="true">'
+        '<bpmn:startEvent id="sender_start" /></bpmn:process>\n  <bpmndi:BPMNDiagram',
+    )
+    if variant == "instantiating":
+        xml = xml.replace("<bpmn:receiveTask ", '<bpmn:receiveTask instantiate="true" ')
+    elif variant == "gateway":
+        xml = xml.replace("<bpmn:userTask ", "<bpmn:eventBasedGateway ", 1).replace(
+            "</bpmn:userTask>", "</bpmn:eventBasedGateway>", 1
+        )
+    with pytest.raises(
+        api.ValidationError, match="require a single-process definition"
+    ):
+        deploy(session, actor, xml)
 
 
 def test_receive_task_retains_payload_when_downstream_script_retries(session, actor):
