@@ -167,8 +167,10 @@ The following BPMN features aren't tested in the library:
   back to false within one automatic run isn't seen.
 - **Advanced compensation combinations.** Boundary handlers and scoped
   throws and end events are supported, as is Transaction cancellation.
-  Compensation models that require event subprocesses, loops, multi-instance
-  activities, call activities, nested Transactions inside a cancellable
+  Inline compensation event subprocesses in completed regular embedded
+  subprocesses are supported. Root-process inline handlers, recursive throws
+  inside inline handlers, other event-subprocess combinations, loops,
+  multi-instance activities, call activities, nested Transactions inside a cancellable
   Transaction, or automatic compensation from BPMN errors are rejected. See
   [Run compensation handlers](../how-to/run-compensation.md).
 - **Errors raised by task code, in event subprocesses.** A script's

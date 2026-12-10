@@ -24,6 +24,13 @@ and what each version part means.
 
 ### Fixed
 
+- Embedded compensation event subprocesses now compile as private undo handlers,
+  register on parent completion, and execute with occurrence-specific snapshots.
+  Journal recovery, human/timer waits, retry, and caller-owned transactions are
+  preserved. Termination also closes handler work items created after the
+  instance task collection was loaded. A mixed compensation start reports the
+  offending event and requires exactly one compensation event definition.
+
 - Clarified that Data Store providers must use `context.session` and its current
   transaction and savepoint, without independent persistence, commits, or
   rollbacks, for atomic rollback of all outputs from a task.
