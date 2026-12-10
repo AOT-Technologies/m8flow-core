@@ -30,6 +30,7 @@ from typing import Any, cast
 from defusedxml import ElementTree
 from SpiffWorkflow.bpmn.specs.event_definitions.timer import TimerEventDefinition
 from sqlalchemy import CursorResult, delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import BpmnCoreError, ValidationError
@@ -337,7 +338,9 @@ def write_process_model_facts(
 
     Values written together are evaluated together, so a condition over two
     facts never fires on a half-written pair. Unchanged values do nothing.
-    Repeating a ``delivery_id`` returns the first write's result.
+    Only starts whose key mode matches the write are evaluated: a keyed write
+    never fires an unkeyed start, nor the reverse. Repeating a ``delivery_id``
+    returns the first write's result, also when the two run concurrently.
     """
     timestamp = _timestamp(timestamp)
     if source not in FACT_SOURCES:
@@ -347,22 +350,24 @@ def write_process_model_facts(
     names = _fact_values(values)
     if delivery_id is not None:
         delivery_id = _text(delivery_id, "Delivery id")
-        replay = session.scalar(
-            select(ProcessModelFactLogModel).where(
-                ProcessModelFactLogModel.m8f_tenant_id == tenant_id,
-                ProcessModelFactLogModel.process_model_identifier == model,
-                ProcessModelFactLogModel.delivery_id == delivery_id,
-            )
-        )
-        if replay is not None:
-            return FactWriteResult(
-                changed=sorted(replay.changes_json),
-                starts=list(replay.outcome_json),
-                replayed=True,
-            )
 
     active = _active_starts(session, tenant_id, model, lock=True)
     _check_key(active, fact_key)
+    log = ProcessModelFactLogModel(
+        m8f_tenant_id=tenant_id,
+        process_model_identifier=model,
+        fact_key=fact_key,
+        changes_json={},
+        source=source,
+        source_ref=_text(str(source_ref), "Fact source reference"),
+        delivery_id=delivery_id,
+        outcome_json=[],
+        recorded_at=timestamp,
+    )
+    if delivery_id is not None:
+        replay = _claim_delivery(session, log)
+        if replay is not None:
+            return replay
 
     stored = {
         fact.name: fact
@@ -394,6 +399,7 @@ def write_process_model_facts(
         fact.updated_at = timestamp
         fact.updated_by = updated_by[:_MAX_TEXT]
     if not changes:
+        # A claimed delivery keeps its empty entry, so a repeat replays this.
         return FactWriteResult(changed=[])
     session.flush()
 
@@ -402,22 +408,44 @@ def write_process_model_facts(
         _evaluate_and_transition(session, row, fact_key, facts, timestamp, depth)
         for row in active
         if set(row.fact_names) & set(changes)
+        and (row.key_name is None) == (fact_key == NO_KEY)
     ]
-    session.add(
-        ProcessModelFactLogModel(
-            m8f_tenant_id=tenant_id,
-            process_model_identifier=model,
-            fact_key=fact_key,
-            changes_json=changes,
-            source=source,
-            source_ref=_text(str(source_ref), "Fact source reference"),
-            delivery_id=delivery_id,
-            outcome_json=outcomes,
-            recorded_at=timestamp,
-        )
-    )
+    log.changes_json = changes
+    log.outcome_json = outcomes
+    session.add(log)
     session.flush()
     return FactWriteResult(changed=sorted(changes), starts=outcomes)
+
+
+def _claim_delivery(
+    session: Session, log: ProcessModelFactLogModel
+) -> FactWriteResult | None:
+    """Claim the delivery id, or return the result of the write that holds it.
+
+    The claim is the log entry itself, so a concurrent repeat waits on its
+    unique constraint and then replays the first write instead of applying.
+    """
+    try:
+        with session.begin_nested():
+            session.add(log)
+            session.flush()
+    except IntegrityError:
+        replay = session.scalar(
+            select(ProcessModelFactLogModel).where(
+                ProcessModelFactLogModel.m8f_tenant_id == log.m8f_tenant_id,
+                ProcessModelFactLogModel.process_model_identifier
+                == log.process_model_identifier,
+                ProcessModelFactLogModel.delivery_id == log.delivery_id,
+            )
+        )
+        if replay is None:
+            raise
+        return FactWriteResult(
+            changed=sorted(replay.changes_json),
+            starts=list(replay.outcome_json),
+            replayed=True,
+        )
+    return None
 
 
 def bind_fact_runtime(
@@ -558,7 +586,8 @@ def _queue_start(
     if row.single_active and _has_open_instance(session, state):
         return "skipped_active"
     state.last_fired_at = timestamp
-    snapshot = {name: facts[name] for name in row.fact_names}
+    # Every fact of the key, not only the condition's: the process may need more.
+    snapshot = dict(facts)
     upsert_scheduler_job(
         session,
         tenant_id=row.m8f_tenant_id,
@@ -901,7 +930,7 @@ def _forget_unlisted_keys(
     active = [
         row
         for row in _active_starts(session, tenant_id, model, lock=True)
-        if source.name in row.fact_names
+        if row.key_name is not None and source.name in row.fact_names
     ]
     for fact in gone:
         outcomes = []
