@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -26,11 +27,21 @@ from m8flow_core.models.user import UserModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.services import collaboration_delivery, tasks
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
-from m8flow_core.services.workflow_engine import _restore_workflow
+from m8flow_core.services.collaborations import read_collaboration
+from m8flow_core.services.workflow_engine import (
+    _WORKFLOW_SERIALIZER,
+    _build_workflow,
+    _restore_workflow,
+)
 
 SOURCE = (
     Path(__file__).parent / "fixtures/order-fulfilment-collaboration.bpmn"
 ).read_text(encoding="utf-8")
+GATEWAY_SAMPLE = (
+    Path(__file__).resolve().parents[1]
+    / "examples/template_packages/signal_collaboration_gateway"
+    / "signal-collaboration-race.bpmn"
+)
 NOW = datetime(2031, 1, 1, tzinfo=UTC)
 
 
@@ -213,6 +224,74 @@ def test_signal_gateway_races_modeled_message_across_sessions(session, winner):
             t.task_spec.name for t in workflow.get_tasks(state=TaskState.READY)
         ] == [expected]
         fresh.commit()
+
+
+def test_gateway_routes_same_named_messages_to_exact_catch(session):
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=GATEWAY_SAMPLE.read_text("utf-8"))
+    receiver = _start(session, definition, user_id, "receiver")
+    sender = _start(session, definition, user_id, "sender")
+    receiver_id = receiver.id
+    sender_id = sender.id
+
+    def complete_send(db, process_id, task_name):
+        task = next(
+            task
+            for task in api.get_pending_tasks(db, tenant_id="orders", user_id=user_id)
+            if task.task_name == task_name and task.process_instance_id == process_id
+        )
+        api.execute_command(db, api.ClaimTaskCommand("orders", task.id, user_id))
+        api.execute_command(
+            db, api.CompleteTaskCommand("orders", task.id, user_id, completed_at=NOW)
+        )
+
+    complete_send(session, sender_id, "send_b")
+    session.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        complete_send(fresh, sender_id, "send_a")
+        complete_send(fresh, receiver_id, "send_signal")
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 0
+        pending = api.get_pending_tasks(fresh, tenant_id="orders", user_id=user_id)
+        assert [
+            task.task_name
+            for task in pending
+            if task.process_instance_id == receiver_id
+        ] == ["won_b"]
+        (late_job,) = _jobs(fresh)
+        assert late_job.payload_json["delivery_status"] == "waiting_for_recipient"
+
+
+def test_gateway_restores_exact_message_output_after_selection():
+    source = GATEWAY_SAMPLE.read_bytes()
+    workflow = _build_workflow(
+        bpmn_xml=source,
+        dmn_xml=None,
+        bpmn_process_id="receiver",
+        collaboration=read_collaboration(source),
+    )
+    workflow.do_engine_steps()
+    (gateway,) = workflow.get_tasks(state=TaskState.WAITING, spec_name="wait")
+    definitions = gateway.task_spec.event_definition.event_definitions
+    outputs = [output.name for output in gateway.task_spec.outputs]
+    first = definitions[outputs.index("catch_a")]
+    second = definitions[outputs.index("catch_b")]
+    assert first == second and first is not second
+    gateway.task_spec.catch(gateway, BpmnEvent(second, payload={}))
+    gateway.task_spec._update(gateway)
+
+    restored = _restore_workflow(_WORKFLOW_SERIALIZER.serialize_json(workflow))
+    restored.do_engine_steps()
+    assert {
+        task.task_spec.name for task in restored.get_tasks(state=TaskState.READY)
+    } == {"send_signal", "won_b"}
 
 
 def _instances(session):

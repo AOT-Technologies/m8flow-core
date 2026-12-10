@@ -132,16 +132,19 @@ Each event-based gateway supports at most one timer catch branch. Imports and
 initialization reject multiple timer branches with `ValidationError`, naming the
 gateway. Separate gateways may each have their own timer.
 
-Exclusive event-based gateways support signal catches racing a timer or a
-modeled collaboration message catch. The first event consumed by the runtime
+Exclusive event-based gateways support signal catches racing another signal,
+a timer, or a catch targeted by a modeled message flow from another pool in the
+same BPMN diagram. The flow selects its exact catch even when messages share a
+display name. The first event consumed by the runtime
 selects one branch, even if another event is already due. If timer processing is
 delayed, a signal published after the timer deadline still wins when the runtime
 consumes that signal first. If the runtime consumes the timer first, later signal
 delivery cannot change the winner. Losing signal
 subscriptions are retired and the gateway timer job is removed. Late events
-cannot reopen that gateway activation. Publication time does not arbitrate
-queued deliveries against timers. External message correlation after an
-event-based gateway remains unsupported.
+cannot reopen that gateway activation after a restart. Signal delivery is
+tenant-scoped. Publication time does not arbitrate queued deliveries against
+timers. External `CorrelateMessageCommand` delivery and Receive Tasks after an
+event-based gateway are outside this support.
 
 The runner serializes overlapping calls for a tenant through the caller's
 transaction before selecting a bounded batch of due candidates. All

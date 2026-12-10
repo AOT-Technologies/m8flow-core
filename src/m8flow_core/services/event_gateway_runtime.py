@@ -65,13 +65,14 @@ class RuntimeEventBasedGateway(EventBasedGateway):
         ):
             # Routed collaboration messages deliberately reject broadcasts.
             # Their trusted delivery path supplies the exact nested definition.
-            if any(
-                event.event_definition is definition
-                for definition in self.event_definition.event_definitions
+            for output, definition in zip(
+                self.outputs, self.event_definition.event_definitions, strict=True
             ):
-                my_task.internal_data["seen_events"] = [event]
-            else:
-                super().catch(my_task, event)
+                if event.event_definition is definition:
+                    my_task.internal_data["seen_events"] = [event]
+                    my_task.internal_data["selected_output_id"] = output.name
+                    return
+            super().catch(my_task, event)
 
     def _update_hook(self, my_task: Any) -> Any:
         # Once an event is consumed, checking a now-due timer must not add a
@@ -82,10 +83,26 @@ class RuntimeEventBasedGateway(EventBasedGateway):
 
     def _run_hook(self, my_task: Any) -> Any:
         # Also handle previously serialized gateways with several seen events.
-        my_task.internal_data["seen_events"] = my_task.internal_data.get(
-            "seen_events", []
-        )[:1]
-        return super()._run_hook(my_task)
+        seen_events = my_task.internal_data.get("seen_events", [])[:1]
+        my_task.internal_data["seen_events"] = seen_events
+        selected_output_id = my_task.internal_data.pop("selected_output_id", None)
+        if selected_output_id is None:
+            return super()._run_hook(my_task)
+
+        # Spiff's equality-based lookup can confuse distinct, same-named messages.
+        outputs = self.outputs
+        index = next(
+            i for i, output in enumerate(outputs) if output.name == selected_output_id
+        )
+        definition = self.event_definition.event_definitions[index]
+        definition.catch(my_task, seen_events[0])
+        definition.update_task_data(my_task)
+        my_task._sync_children([outputs[index]], TaskState.FUTURE)
+        for child in my_task.children:
+            child.task_spec._predict(
+                child, mask=TaskState.FUTURE | TaskState.PREDICTED_MASK
+            )
+        return True
 
 
 def configure_event_gateway_serializer(registry: Any) -> None:

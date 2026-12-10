@@ -36,6 +36,12 @@ The repository has the following examples:
 
 The BPMN and DMN files they use are in `tests/fixtures/`.
 
+The [signal/collaboration gateway ZIP](../../examples/template_packages/signal-collaboration-gateway-template.zip)
+imports into M8Flow Templates. Its
+[test guide](../../examples/template_packages/signal_collaboration_gateway/README.md)
+covers two same-named messages with distinct routes, a signal winner, and late
+delivery.
+
 ## Run the SQLite examples
 
 The SQLite examples need nothing beyond `uv sync`. They print each step.

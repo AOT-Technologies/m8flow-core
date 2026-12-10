@@ -56,7 +56,7 @@ The following elements are supported:
 | Service task | Runs through a registered connector, synchronously. Uses the `spiffworkflow:serviceTaskOperator` extension. See [Call external services](../how-to/call-external-services.md). |
 | Exclusive gateway | Split and merge |
 | Parallel gateway | Split and join |
-| Exclusive event-based gateway | At most one timer catch branch per gateway; models with multiple timer branches are rejected. Signal/signal, signal/timer, and signal/modeled collaboration-message races; first event consumed wins and competing outcomes are cancelled. A signal published after a timer deadline can win if consumed before the overdue timer. External message correlation behind the gateway remains unsupported. |
+| Exclusive event-based gateway | Races a signal against another signal, a timer, or a modeled message flow from another pool in the same collaboration diagram. The runtime consumes one event and cancels the competing branches. At most one timer catch branch per gateway. |
 | Lane and lane set | Drive task assignment, together with `lane_owners` and `initiator_lanes` |
 | Timer start event | `timeDate`, or a finite recurring `timeCycle` such as `R3/PT20S`. Each firing creates a new process instance. |
 | Timer intermediate catch event | The instance waits until the scheduler fires the timer |
@@ -91,8 +91,14 @@ boundary, are preserved as metadata.
 
 - An exclusive event-based gateway with signal and timer catch branches deploys
   when it has at most one timer catch branch.
+- A signal catch can also race another signal catch or an Intermediate Message
+  Catch Event targeted by a modeled message flow from another pool in the same
+  BPMN diagram. The message flow targets the exact catch even when multiple
+  messages have the same display name.
 - The first event consumed by the runtime wins. Competing branches are cancelled
   and their signal subscriptions and timer waits are retired.
+- Late signals, timers, and modeled messages cannot reopen the resolved gateway,
+  including after a restart. Signals from another tenant cannot affect the race.
 - If timer processing is delayed, a signal published after the timer's due time
   can still win when consumed first. Once the timer is consumed, a later signal
   cannot change the selected branch. Occurrence timestamps do not select the
@@ -104,6 +110,8 @@ boundary, are preserved as metadata.
   concurrently in one instance. Resolving one gateway preserves another
   gateway's pending timer and signal subscription across restarts. Independent
   timer catches remain supported.
+- External delivery through `CorrelateMessageCommand` and Receive Tasks are
+  outside the supported gateway branch types.
 
 ## Task assignment
 

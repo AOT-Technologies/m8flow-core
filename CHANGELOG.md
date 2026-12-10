@@ -30,7 +30,8 @@ and what each version part means.
   have its own timer.
 
 - Exclusive event-based gateways now schedule nested timers and receive modeled
-  collaboration messages. Signal/timer and signal/message races consume only
+  cross-pool messages. Modeled message flows select their exact gateway catch
+  even when messages share a display name. Gateway races consume only
   the first event, cancel competing outcomes and retire losing signal listeners
   and timer jobs, including after workflow restoration. External message
   correlation after event-based gateways remains unsupported.
