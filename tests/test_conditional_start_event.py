@@ -134,3 +134,35 @@ def test_none_start_ignores_start_conditions(session) -> None:
     instance = _start(session, definition_id, user_id, {"stock_level": "50"})
 
     assert instance.status == "user_input_required"
+
+
+def _two_conditional_starts() -> str:
+    """StockLow (stock_level < 10) and StockHigh (stock_level > 100) both lead
+    to Reorder."""
+    high = CONDITIONAL.replace("stock_level &lt; 10", "stock_level &gt; 100")
+    return model(CONDITIONAL).replace(
+        '<scriptTask id="Reorder">',
+        f'<startEvent id="StockHigh">{high}</startEvent>'
+        '<sequenceFlow id="f0" sourceRef="StockHigh" targetRef="Reorder"/>'
+        '<scriptTask id="Reorder">',
+    )
+
+
+@pytest.mark.parametrize("stock_level", ["5", "500"])
+def test_one_matching_conditional_start_of_several_starts(session, stock_level) -> None:
+    definition_id, user_id = _definition(session, _two_conditional_starts())
+
+    instance = _start(session, definition_id, user_id, {"stock_level": stock_level})
+
+    assert instance.status == "user_input_required"
+    assert _instance_count(session) == 1
+
+
+def test_no_matching_conditional_start_of_several_starts_nothing(session) -> None:
+    definition_id, user_id = _definition(session, _two_conditional_starts())
+
+    with pytest.raises(api.StartConditionNotMetError):
+        _start(session, definition_id, user_id, {"stock_level": "50"})
+
+    session.rollback()
+    assert _instance_count(session) == 0
