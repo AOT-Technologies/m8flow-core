@@ -1,0 +1,12 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TIMER won",
+  "description": "The scheduler consumed the timer first. Complete the still-open Publish signal task; Confirm SIGNAL won must never appear.",
+  "type": "object",
+  "properties": {
+    "tester_note": {
+      "type": "string",
+      "title": "Optional test note"
+    }
+  }
+}

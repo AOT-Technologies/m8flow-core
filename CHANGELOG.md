@@ -24,6 +24,24 @@ and what each version part means.
 
 ### Fixed
 
+- Reject event-based gateways with multiple timer catch branches during BPMN
+  import and initialization instead of scheduling only the first timer. Restoring
+  an unsupported gateway also fails explicitly. Each separate gateway may still
+  have its own timer.
+
+- Exclusive event-based gateways now schedule nested timers and receive modeled
+  cross-pool messages. Modeled message flows select their exact gateway catch
+  even when messages share a display name. Gateway races consume only
+  the first event, cancel competing outcomes and retire losing signal listeners
+  and timer jobs, including after workflow restoration. External message
+  correlation after event-based gateways remains unsupported.
+  Arbitration uses runtime consumption order: a signal published after the
+  timer deadline can win if delayed timer processing has not consumed the timer.
+  Gateways inside re-armed event subprocess handlers retain their own timer
+  activations after the handler's start timer has fired.
+  The scheduler retires queued modeled messages for a resolved activation so
+  they cannot win a later loop iteration, including after a restart.
+
 - Clarified that Data Store providers must use `context.session` and its current
   transaction and savepoint, without independent persistence, commits, or
   rollbacks, for atomic rollback of all outputs from a task.
@@ -120,6 +138,11 @@ and what each version part means.
   `nrOfCompletedInstances`, and a `completionCondition` can use them.
 
 ### Changed
+
+- Explicit acceptance criteria now document exclusive event-based gateway
+  arbitration by runtime consumption order and the one-timer limit per gateway.
+  Regression coverage verifies independent timers and signal subscriptions on
+  concurrent gateways across restarts.
 
 - Message and compensation migration revisions now use `message_correlation`
   and `compensation_journal`. Updated migration tooling translates legacy

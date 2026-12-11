@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -26,11 +27,21 @@ from m8flow_core.models.user import UserModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.services import collaboration_delivery, tasks
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
-from m8flow_core.services.workflow_engine import _restore_workflow
+from m8flow_core.services.collaborations import read_collaboration
+from m8flow_core.services.workflow_engine import (
+    _WORKFLOW_SERIALIZER,
+    _build_workflow,
+    _restore_workflow,
+)
 
 SOURCE = (
     Path(__file__).parent / "fixtures/order-fulfilment-collaboration.bpmn"
 ).read_text(encoding="utf-8")
+GATEWAY_SAMPLE = (
+    Path(__file__).resolve().parents[1]
+    / "examples/template_packages/signal_collaboration_gateway"
+    / "signal-collaboration-race.bpmn"
+)
 NOW = datetime(2031, 1, 1, tzinfo=UTC)
 
 
@@ -114,6 +125,306 @@ def _jobs(session):
     return list(
         session.scalars(select(SchedulerJobModel).order_by(SchedulerJobModel.id))
     )
+
+
+def _signal_gateway_source():
+    source = SOURCE.replace(
+        '<bpmn:message id="NewOrder"',
+        '<bpmn:signal id="notice" name="Notice"/><bpmn:message id="NewOrder"',
+        1,
+    ).replace(
+        'sourceRef="PrepareFulfilment" targetRef="FulfilmentCatch"',
+        'sourceRef="PrepareFulfilment" targetRef="wait_race"',
+    )
+    source = source.replace(
+        '<bpmn:intermediateCatchEvent id="FulfilmentCatch">',
+        '<bpmn:eventBasedGateway id="wait_race"/>'
+        '<bpmn:sequenceFlow id="race_message" sourceRef="wait_race" '
+        'targetRef="FulfilmentCatch"/>'
+        '<bpmn:sequenceFlow id="race_signal" sourceRef="wait_race" '
+        'targetRef="signal_catch"/>'
+        '<bpmn:intermediateCatchEvent id="signal_catch">'
+        '<bpmn:signalEventDefinition signalRef="notice"/>'
+        "</bpmn:intermediateCatchEvent>"
+        '<bpmn:sequenceFlow id="signal_outcome" sourceRef="signal_catch" '
+        'targetRef="signal_won"/><bpmn:userTask id="signal_won"/>'
+        '<bpmn:sequenceFlow id="signal_end_flow" sourceRef="signal_won" '
+        'targetRef="signal_end"/><bpmn:endEvent id="signal_end"/>'
+        '<bpmn:userTask id="message_won"/>'
+        '<bpmn:sequenceFlow id="message_end" sourceRef="message_won" '
+        'targetRef="FulfilmentComplete"/>'
+        '<bpmn:intermediateCatchEvent id="FulfilmentCatch">',
+    )
+    return source.replace(
+        'sourceRef="FulfilmentCatch" targetRef="FulfilmentComplete"',
+        'sourceRef="FulfilmentCatch" targetRef="message_won"',
+    )
+
+
+@pytest.mark.parametrize("winner", ["signal", "message"])
+def test_signal_gateway_races_modeled_message_across_sessions(session, winner):
+    from m8flow_core.models import SignalSubscriptionModel
+    from m8flow_core.services.workflow_runtime import _restore_workflow
+
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=_signal_gateway_source())
+    receiver = _start(session, definition, user_id, "Fulfilment")
+    sender = _start(session, definition, user_id, "Order")
+    _complete(session, receiver, user_id)
+    _complete(session, sender, user_id)
+    receiver_id = receiver.id
+    api.publish_signal(
+        session,
+        tenant_id="orders",
+        signal_name="Notice",
+        user_id=user_id,
+        occurrence_id="race",
+        published_at=NOW,
+    )
+    session.commit()
+    with Session(session.get_bind()) as fresh:
+        if winner == "message":
+            assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+        else:
+            assert [
+                r.status
+                for r in api.run_signal_deliveries(fresh, tenant_id="orders", now=NOW)
+            ] == ["delivered"]
+        fresh.commit()
+    with Session(session.get_bind()) as fresh:
+        instance = fresh.get(ProcessInstanceModel, receiver_id)
+        expected = f"{winner}_won"
+        pending = api.get_pending_tasks(fresh, tenant_id="orders", user_id=user_id)
+        assert {item.task_name for item in pending} == {expected}
+        assert (
+            fresh.scalar(
+                select(SignalSubscriptionModel).where(
+                    SignalSubscriptionModel.process_instance_id == receiver_id,
+                    SignalSubscriptionModel.active.is_(True),
+                )
+            )
+            is None
+        )
+        if winner == "message":
+            assert [
+                r.status
+                for r in api.run_signal_deliveries(fresh, tenant_id="orders", now=NOW)
+            ] == ["skipped"]
+        else:
+            assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+            assert _jobs(fresh) == []
+        fresh.refresh(instance)
+        workflow = _restore_workflow(instance.workflow_state_json)
+        from SpiffWorkflow.util.task import TaskState
+
+        assert [
+            t.task_spec.name for t in workflow.get_tasks(state=TaskState.READY)
+        ] == [expected]
+        fresh.commit()
+
+
+def test_gateway_routes_same_named_messages_to_exact_catch(session):
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=GATEWAY_SAMPLE.read_text("utf-8"))
+    receiver = _start(session, definition, user_id, "receiver")
+    sender = _start(session, definition, user_id, "sender")
+    receiver_id = receiver.id
+    sender_id = sender.id
+
+    def complete_send(db, process_id, task_name):
+        task = next(
+            task
+            for task in api.get_pending_tasks(db, tenant_id="orders", user_id=user_id)
+            if task.task_name == task_name and task.process_instance_id == process_id
+        )
+        api.execute_command(db, api.ClaimTaskCommand("orders", task.id, user_id))
+        api.execute_command(
+            db, api.CompleteTaskCommand("orders", task.id, user_id, completed_at=NOW)
+        )
+
+    complete_send(session, sender_id, "send_b")
+    complete_send(session, sender_id, "send_a")
+    session.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert (
+            api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW, limit=1) == 1
+        )
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        complete_send(fresh, receiver_id, "send_signal")
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+        pending = api.get_pending_tasks(fresh, tenant_id="orders", user_id=user_id)
+        assert [
+            task.task_name
+            for task in pending
+            if task.process_instance_id == receiver_id
+        ] == ["won_b"]
+        assert _jobs(fresh) == []
+
+
+@pytest.mark.parametrize(
+    "enqueue", ["before_wait", "while_waiting", "after_win", "legacy"]
+)
+def test_queued_message_cannot_win_a_later_gateway_activation(session, enqueue):
+    user_id = _tenant(session)
+    source = _signal_gateway_source().replace(
+        'sourceRef="signal_won" targetRef="signal_end"',
+        'sourceRef="signal_won" targetRef="wait_race"',
+    )
+    definition = _deploy(session, user_id, source=source)
+    receiver = _start(session, definition, user_id, "Fulfilment")
+    sender = _start(session, definition, user_id, "Order")
+    receiver_id, definition_id = receiver.id, definition.id
+    if enqueue == "before_wait":
+        _complete(session, sender, user_id)
+    _complete(session, receiver, user_id)
+    if enqueue in {"while_waiting", "legacy"}:
+        _complete(session, sender, user_id)
+    if enqueue == "legacy":
+        (job,) = _jobs(session)
+        job.payload_json = {
+            name: value
+            for name, value in job.payload_json.items()
+            if name != "gateway_activations"
+        }
+    api.publish_signal(
+        session,
+        tenant_id="orders",
+        signal_name="Notice",
+        user_id=user_id,
+        occurrence_id="first-activation",
+        published_at=NOW,
+    )
+    deliveries = api.run_signal_deliveries(session, tenant_id="orders", now=NOW)
+    assert [delivery.status for delivery in deliveries] == ["delivered"]
+    if enqueue == "after_win":
+        _complete(session, sender, user_id)
+    session.commit()
+
+    with Session(session.get_bind()) as fresh:
+        receiver = fresh.get(ProcessInstanceModel, receiver_id)
+        _complete(fresh, receiver, user_id)
+        assert receiver.status == "waiting"
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+        assert _jobs(fresh) == []
+        assert fresh.get(ProcessInstanceModel, receiver_id).status == "waiting"
+        assert api.get_pending_tasks(fresh, tenant_id="orders", user_id=user_id) == []
+        definition = fresh.get(BpmnProcessDefinitionModel, definition_id)
+        new_sender = _start(fresh, definition, user_id, "Order")
+        _complete(fresh, new_sender, user_id)
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+        assert _jobs(fresh) == []
+        pending = api.get_pending_tasks(fresh, tenant_id="orders", user_id=user_id)
+        assert [
+            task.task_name
+            for task in pending
+            if task.process_instance_id == receiver_id
+        ] == ["message_won"]
+
+
+def test_early_gateway_message_waits_for_first_activation(session):
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=_signal_gateway_source())
+    receiver = _start(session, definition, user_id, "Fulfilment")
+    sender = _start(session, definition, user_id, "Order")
+    _complete(session, sender, user_id)
+    assert api.run_due_scheduler_jobs(session, tenant_id="orders", now=NOW) == 0
+    assert _jobs(session)[0].payload_json["delivery_status"] == "waiting_for_recipient"
+    _complete(session, receiver, user_id)
+    assert (
+        api.run_due_scheduler_jobs(
+            session, tenant_id="orders", now=NOW + timedelta(seconds=5)
+        )
+        == 1
+    )
+    assert _jobs(session) == []
+    assert [
+        task.task_name
+        for task in api.get_pending_tasks(session, tenant_id="orders", user_id=user_id)
+    ] == ["message_won"]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_gateway_message_retries_while_its_activation_is_suspended_or_ambiguous(
+    session, ambiguous
+):
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=_signal_gateway_source())
+    recipient = _start(session, definition, user_id, "Fulfilment")
+    _complete(session, recipient, user_id)
+    if ambiguous:
+        other = _start(session, definition, user_id, "Fulfilment")
+        _complete(session, other, user_id)
+    sender = _start(session, definition, user_id, "Order")
+    _complete(session, sender, user_id)
+
+    if ambiguous:
+        assert api.run_due_scheduler_jobs(session, tenant_id="orders", now=NOW) == 0
+        assert (
+            _jobs(session)[0].payload_json["delivery_status"] == "ambiguous_recipient"
+        )
+        api.execute_command(
+            session, api.SuspendProcessInstanceCommand("orders", other.id, user_id)
+        )
+    else:
+        api.execute_command(
+            session, api.SuspendProcessInstanceCommand("orders", recipient.id, user_id)
+        )
+        assert api.run_due_scheduler_jobs(session, tenant_id="orders", now=NOW) == 0
+        assert (
+            _jobs(session)[0].payload_json["delivery_status"] == "waiting_for_recipient"
+        )
+        api.execute_command(
+            session, api.ResumeProcessInstanceCommand("orders", recipient.id, user_id)
+        )
+
+    assert (
+        api.run_due_scheduler_jobs(
+            session, tenant_id="orders", now=NOW + timedelta(seconds=5)
+        )
+        == 1
+    )
+    assert _jobs(session) == []
+    pending = api.get_pending_tasks(session, tenant_id="orders", user_id=user_id)
+    assert [(task.process_instance_id, task.task_name) for task in pending] == [
+        (recipient.id, "message_won")
+    ]
+
+
+def test_gateway_restores_exact_message_output_after_selection():
+    source = GATEWAY_SAMPLE.read_bytes()
+    workflow = _build_workflow(
+        bpmn_xml=source,
+        dmn_xml=None,
+        bpmn_process_id="receiver",
+        collaboration=read_collaboration(source),
+    )
+    workflow.do_engine_steps()
+    (gateway,) = workflow.get_tasks(state=TaskState.WAITING, spec_name="wait")
+    definitions = gateway.task_spec.event_definition.event_definitions
+    outputs = [output.name for output in gateway.task_spec.outputs]
+    first = definitions[outputs.index("catch_a")]
+    second = definitions[outputs.index("catch_b")]
+    assert first == second and first is not second
+    gateway.task_spec.catch(gateway, BpmnEvent(second, payload={}))
+    gateway.task_spec._update(gateway)
+
+    restored = _restore_workflow(_WORKFLOW_SERIALIZER.serialize_json(workflow))
+    restored.do_engine_steps()
+    assert {
+        task.task_spec.name for task in restored.get_tasks(state=TaskState.READY)
+    } == {"send_signal", "won_b"}
 
 
 def _instances(session):

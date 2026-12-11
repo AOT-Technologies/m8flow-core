@@ -32,6 +32,7 @@ from types import MethodType
 from typing import Any
 
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
+from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
 from SpiffWorkflow.bpmn.specs.event_definitions.base import EventDefinition
 from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
     ConditionalEventDefinition,
@@ -51,6 +52,7 @@ from m8flow_core.services.error_escalation_runtime import (
     _INTERRUPTING_EXTENSION,
     _interrupt,
 )
+from m8flow_core.services.event_gateway_runtime import timer_event_definition
 
 _CONDITION_STATE = "m8f_condition_true"
 _TIMER_SPENT = "m8f_timer_spent"
@@ -194,6 +196,10 @@ def pending_timer(task: Any) -> TimerEventDefinition | None:
     definition = getattr(task.task_spec, "event_definition", None)
     if isinstance(definition, TimerEventDefinition):
         return definition
+    if isinstance(task.task_spec, EventBasedGateway):
+        # A gateway has its own timer activation, even inside a handler whose
+        # start timer has already fired. Preserve gateway timer validation too.
+        return timer_event_definition(task)
     if not isinstance(definition, MultipleEventDefinition) or _timer_spent(task):
         return None
     seen = [

@@ -20,6 +20,7 @@ The repository has the following examples:
 | `compensation.py` | Interactive inventory, payment, and shipment undo in reverse order, with a restart after shipment undo commits | Temporary SQLite |
 | `signal_broadcast.py` | One signal reaches three waiting instances and one Signal Start exactly once | In-memory SQLite |
 | `signal_event_gateway.py` | A signal resumes an event-based gateway locally and in another instance, with tenant isolation and idempotent queued delivery | In-memory SQLite |
+| `signal_event_races.py --winner signal` (or `timer`) | Signal/timer gateway races with winner-only work items, committed waits and late-event cancellation | In-memory SQLite |
 | `parallel_review.py` | A purchase order through a parallel gateway, script tasks, and an exclusive gateway, across three lanes | In-memory SQLite |
 | `errors_demo.py` | Validation, lookup, tenant, and state errors through public calls | In-memory SQLite |
 | `order_fulfilment_collaboration.py` | Two executable pools from one BPMN file, with message starts and correlated catches | In-memory SQLite |
@@ -35,6 +36,12 @@ The repository has the following examples:
 
 The BPMN and DMN files they use are in `tests/fixtures/`.
 
+The [signal/collaboration gateway ZIP](../../examples/template_packages/signal-collaboration-gateway-template.zip)
+imports into M8Flow Templates. Its
+[test guide](../../examples/template_packages/signal_collaboration_gateway/README.md)
+covers two same-named messages with distinct routes, a signal winner, and late
+delivery.
+
 ## Run the SQLite examples
 
 The SQLite examples need nothing beyond `uv sync`. They print each step.
@@ -48,6 +55,8 @@ uv run python examples/order_fulfilment_collaboration.py
 uv run python examples/compensation.py
 uv run python examples/signal_broadcast.py
 uv run python examples/signal_event_gateway.py
+uv run python examples/signal_event_races.py --winner signal
+uv run python examples/signal_event_races.py --winner timer
 ```
 
 The compensation walkthrough pauses before each undo and before the engine

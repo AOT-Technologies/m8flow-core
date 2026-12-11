@@ -252,6 +252,25 @@ def _message_event_definition(node: Any) -> Any:
     return None
 
 
+def collaboration_gateway_targets(source: str | None) -> set[tuple[str, str]]:
+    """Return participant and catch IDs reachable directly from a gateway."""
+    if source is None:
+        return set()
+    root = _parse_xml(source.encode("utf-8"))
+    namespace = root.get("targetNamespace")
+    targets = set()
+    for process in root.findall(_BPMN + "process"):
+        gateways = {
+            gateway.get("id")
+            for gateway in process.findall(_BPMN + "eventBasedGateway")
+        }
+        for flow in process.findall(_BPMN + "sequenceFlow"):
+            target = _local_ref(flow, "targetRef", namespace)
+            if target and _local_ref(flow, "sourceRef", namespace) in gateways:
+                targets.add((process.get("id"), target))
+    return targets
+
+
 def collaboration_parser_source(source: bytes) -> bytes:
     """Normalize local QName references for Spiff while retaining the stored XML."""
     root = _parse_xml(source)

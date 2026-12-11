@@ -56,6 +56,7 @@ The following elements are supported:
 | Service task | Runs through a registered connector, synchronously. Uses the `spiffworkflow:serviceTaskOperator` extension. See [Call external services](../how-to/call-external-services.md). |
 | Exclusive gateway | Split and merge |
 | Parallel gateway | Split and join |
+| Exclusive event-based gateway | Races a signal against another signal, a timer, or a modeled message flow from another pool in the same collaboration diagram. The runtime consumes one event and cancels the competing branches. At most one timer catch branch per gateway. |
 | Lane and lane set | Drive task assignment, together with `lane_owners` and `initiator_lanes` |
 | Timer start event | `timeDate`, or a finite recurring `timeCycle` such as `R3/PT20S`. Each firing creates a new process instance. |
 | Timer intermediate catch event | The instance waits until the scheduler fires the timer |
@@ -85,6 +86,35 @@ event one inline `messageEventDefinition` with the same `messageRef`.
 A flow's optional `messageRef` must agree with
 the events. Other valid flow shapes, including flows attached to a pool
 boundary, are preserved as metadata.
+
+## Exclusive event-based gateway acceptance criteria
+
+- An exclusive event-based gateway with signal and timer catch branches deploys
+  when it has at most one timer catch branch.
+- A signal catch can also race another signal catch or an Intermediate Message
+  Catch Event targeted by a modeled message flow from another pool in the same
+  BPMN diagram. The message flow targets the exact catch even when multiple
+  messages have the same display name.
+- The first event consumed by the runtime wins. Competing branches are cancelled
+  and their signal subscriptions and timer waits are retired. The scheduler
+  discards queued messages for a resolved activation.
+- Late signals, timers, and modeled messages cannot reopen the resolved gateway,
+  including when a process loops back to it after a restart. An early modeled
+  message can wait for the first activation. A fresh message can target a later
+  activation once it is waiting. Signals from another tenant cannot affect the race.
+- If timer processing is delayed, a signal published after the timer's due time
+  can still win when consumed first. Once the timer is consumed, a later signal
+  cannot change the selected branch. Occurrence timestamps do not select the
+  winner.
+- A gateway with more than one timer catch branch is rejected with
+  `ValidationError` naming the gateway. This restriction applies during import,
+  initialization and restoration of unsupported stored gateway specs.
+- Separate gateways may each have a timer, including when they are active
+  concurrently in one instance. Resolving one gateway preserves another
+  gateway's pending timer and signal subscription across restarts. Independent
+  timer catches remain supported.
+- External delivery through `CorrelateMessageCommand` and Receive Tasks are
+  outside the supported gateway branch types.
 
 ## Task assignment
 
@@ -136,8 +166,8 @@ The following elements and behaviors aren't covered:
   Multiple, Parallel Multiple, error and escalation forms
 - Error event subprocesses catching errors raised by task code
 - Non-interrupting boundary events other than signals
-- Multiple/Parallel Multiple events outside event subprocess starts, and
-  event-based gateways
+- Multiple/Parallel Multiple events outside event subprocess starts
+- Parallel or instantiating event-based gateways
 - Asynchronous service tasks that complete through a callback
 
 [Limitations](limitations.md#advanced-bpmn-coverage) describes each of them.

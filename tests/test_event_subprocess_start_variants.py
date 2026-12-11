@@ -304,6 +304,59 @@ def test_unfired_timer_handler_is_withdrawn_when_its_scope_completes(run) -> Non
     r.assert_complete()
 
 
+@pytest.mark.parametrize("winner", ["signal", "timer"])
+def test_gateway_timer_in_rearmed_handler_survives_restart(run, winner) -> None:
+    xml = model(
+        TIMER + conditional("priority == 'urgent'"), interrupting=False
+    ).replace(
+        'sourceRef="HandlerStart" targetRef="HandlerWork"',
+        'sourceRef="HandlerStart" targetRef="HandlerWait"',
+    )
+    gateway = f"""
+      <eventBasedGateway id="HandlerWait"/>
+      <sequenceFlow id="g1" sourceRef="HandlerWait" targetRef="HandlerSignal"/>
+      <sequenceFlow id="g2" sourceRef="HandlerWait" targetRef="HandlerTimer"/>
+      <intermediateCatchEvent id="HandlerSignal">{SIGNAL}</intermediateCatchEvent>
+      <intermediateCatchEvent id="HandlerTimer">{TIMER}</intermediateCatchEvent>
+      <sequenceFlow id="g3" sourceRef="HandlerSignal" targetRef="HandlerSignalWon"/>
+      <sequenceFlow id="g4" sourceRef="HandlerTimer" targetRef="HandlerTimerWon"/>
+      <userTask id="HandlerSignalWon"/><userTask id="HandlerTimerWon"/>
+      <sequenceFlow id="g5" sourceRef="HandlerSignalWon" targetRef="HandlerWork"/>
+      <sequenceFlow id="g6" sourceRef="HandlerTimerWon" targetRef="HandlerWork"/>
+    """
+    r = run(
+        xml.replace(
+            '<scriptTask id="HandlerWork">', gateway + '<scriptTask id="HandlerWork">'
+        )
+    )
+    r.restart()
+    r.fire_timers()
+    assert r.leftovers() == (["intermediate_timer"], ["Alert"])
+
+    r.restart()
+    if winner == "signal":
+        r.signal("gateway-after-handler-timer")
+    else:
+        r.fire_timers()
+    outcome = "HandlerSignalWon" if winner == "signal" else "HandlerTimerWon"
+    assert r.open_tasks() == sorted(["Step1", outcome])
+    assert r.leftovers() == ([], [])
+    r.complete(outcome)
+    assert r.handled() == 1
+    # The next handler inherits the spent start timer, but its gateway still
+    # needs a fresh timer of its own.
+    r.complete("Step1", priority="urgent")
+    assert r.leftovers() == (["intermediate_timer"], ["Alert"])
+    r.restart()
+    r.fire_timers()
+    assert r.open_tasks() == ["HandlerTimerWon", "Step2"]
+    assert r.leftovers() == ([], [])
+    r.complete("HandlerTimerWon")
+    assert r.handled() == 2
+    r.complete("Step2")
+    r.assert_complete()
+
+
 def test_interrupting_conditional_start_fires_when_its_condition_becomes_true(
     run,
 ) -> None:
