@@ -373,6 +373,34 @@ def test_a_repeated_delivery_replays_the_first_result(
     assert len(_jobs(session, "conditional_start_occurrence")) == 1
 
 
+def test_a_repeat_delivery_replays_after_the_key_setup_changes(
+    session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, LOW_STOCK)
+    _publish(session, definition.id)
+
+    def deliver():
+        return api.write_process_model_facts(
+            session,
+            tenant_id=TENANT_ID,
+            process_model_identifier=MODEL,
+            values={"stock_level": 10},
+            key="A1",
+            source="push",
+            source_ref="erp",
+            delivery_id="delivery-1",
+            timestamp=T0,
+        )
+
+    first = deliver()
+    # A new version drops the key, so a fresh keyed write would be refused.
+    _publish(
+        session, _import(session, user, _bpmn("stock_level &lt; 50", options="")).id
+    )
+    again = deliver()
+    assert again.replayed and again.starts == first.starts
+
+
 def test_a_concurrent_repeat_delivery_replays_the_first_write(
     engine, session: Session, user: UserModel
 ) -> None:
