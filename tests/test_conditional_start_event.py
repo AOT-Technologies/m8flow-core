@@ -136,13 +136,13 @@ def test_none_start_ignores_start_conditions(session) -> None:
     assert instance.status == "user_input_required"
 
 
-def _two_conditional_starts() -> str:
-    """StockLow (stock_level < 10) and StockHigh (stock_level > 100) both lead
-    to Reorder."""
-    high = CONDITIONAL.replace("stock_level &lt; 10", "stock_level &gt; 100")
+def _two_conditional_starts(second: str = "stock_level &gt; 100") -> str:
+    """StockLow (stock_level < 10) and a second conditional start (by default
+    stock_level > 100) both lead to Reorder."""
+    other = CONDITIONAL.replace("stock_level &lt; 10", second)
     return model(CONDITIONAL).replace(
         '<scriptTask id="Reorder">',
-        f'<startEvent id="StockHigh">{high}</startEvent>'
+        f'<startEvent id="StockHigh">{other}</startEvent>'
         '<sequenceFlow id="f0" sourceRef="StockHigh" targetRef="Reorder"/>'
         '<scriptTask id="Reorder">',
     )
@@ -163,6 +163,41 @@ def test_no_matching_conditional_start_of_several_starts_nothing(session) -> Non
 
     with pytest.raises(api.StartConditionNotMetError):
         _start(session, definition_id, user_id, {"stock_level": "50"})
+
+    session.rollback()
+    assert _instance_count(session) == 0
+
+
+def test_condition_on_its_own_indented_line_starts(session) -> None:
+    formatted = CONDITIONAL.replace(
+        "stock_level &lt; 10", "\n          stock_level &lt; 10\n        "
+    )
+    definition_id, user_id = _definition(session, model(formatted))
+
+    instance = _start(session, definition_id, user_id, {"stock_level": "5"})
+
+    assert instance.status == "user_input_required"
+    assert _instance_count(session) == 1
+
+
+def test_variable_used_only_by_another_start_counts_as_false(session) -> None:
+    definition_id, user_id = _definition(
+        session, _two_conditional_starts("other_level &gt; 100")
+    )
+
+    instance = _start(session, definition_id, user_id, {"stock_level": "5"})
+
+    assert instance.status == "user_input_required"
+    assert _instance_count(session) == 1
+
+
+def test_broken_condition_is_reported_even_when_another_holds(session) -> None:
+    definition_id, user_id = _definition(
+        session, _two_conditional_starts("stock_level &lt; 'x'")
+    )
+
+    with pytest.raises(api.ValidationError, match="Error evaluating start condition"):
+        _start(session, definition_id, user_id, {"stock_level": "5"})
 
     session.rollback()
     assert _instance_count(session) == 0

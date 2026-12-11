@@ -20,6 +20,9 @@ from SpiffWorkflow.bpmn.script_engine.python_environment import TaskDataEnvironm
 from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
 from SpiffWorkflow.bpmn.serializer.helpers import BpmnDataSpecificationConverter
 from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
+from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
+    ConditionalEventDefinition,
+)
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.dmn.specs.model import DecisionTable
 from SpiffWorkflow.spiff.serializer.config import SPIFF_CONFIG
@@ -343,6 +346,7 @@ def _build_workflow(
     bind_data_store_specs(
         [spec, *subprocess_specs.values()], data_store_session, service_task_context
     )
+    _strip_condition_expressions(spec, *subprocess_specs.values())
     arm_event_subprocesses(spec, subprocess_specs)
     workflow = BpmnWorkflow(
         spec,
@@ -369,6 +373,26 @@ def _build_workflow(
                 },
             }
     return workflow
+
+
+def _strip_condition_expressions(*specs: Any) -> None:
+    """Evaluate conditions without the XML's surrounding whitespace.
+
+    A condition written on its own indented line would otherwise fail with
+    IndentationError. The start-condition precheck strips the same way, so both
+    evaluate the same expression.
+    """
+    for spec in specs:
+        for task_spec in spec.task_specs.values():
+            definition = getattr(task_spec, "event_definition", None)
+            for candidate in (
+                definition,
+                *getattr(definition, "event_definitions", ()),
+            ):
+                if isinstance(candidate, ConditionalEventDefinition) and isinstance(
+                    candidate.expression, str
+                ):
+                    candidate.expression = candidate.expression.strip()
 
 
 def _bind_collaboration_events(
