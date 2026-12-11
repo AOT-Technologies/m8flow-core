@@ -79,7 +79,9 @@ from m8flow_core.services.call_activities import (
 from m8flow_core.services.collaboration_events import (
     CollaborationThrowDefinition,
 )
+from m8flow_core.services.collaboration_recipients import capture_gateway_activations
 from m8flow_core.services.collaborations import (
+    collaboration_gateway_targets,
     collaboration_parser_source,
     lock_collaboration_definition,
     lock_collaboration_instance,
@@ -1867,9 +1869,6 @@ def _enqueue_collaboration_messages(
     workflow: BpmnWorkflow,
     occurred_at: datetime,
 ) -> None:
-    from m8flow_core.services.collaboration_delivery import capture_gateway_activations
-    from m8flow_core.services.collaborations import collaboration_gateway_targets
-
     definition = process_instance.bpmn_process_definition
     routes = definition.collaboration_metadata["message_flows"]
     gateway_targets = None
