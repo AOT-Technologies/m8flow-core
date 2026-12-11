@@ -410,6 +410,9 @@ def _initialize_process_instance_from_timer_start_definition(
             process_definition_id=process_definition.id,
         ),
     )
+    workflow._m8f_timer_start_occurrence_task_spec_name = (  # type: ignore[attr-defined]
+        timer_start_task_spec_name
+    )
     _seed_runtime_definitions(
         session,
         tenant_id=tenant_id,
@@ -574,6 +577,10 @@ def _start_collaboration_participant(
         ),
         collaboration=process_definition.collaboration_metadata,
     )
+    if timer_start and start_event_id is not None:
+        workflow._m8f_timer_start_occurrence_task_spec_name = (  # type: ignore[attr-defined]
+            start_event_id
+        )
     _seed_runtime_definitions(
         session,
         tenant_id=tenant_id,

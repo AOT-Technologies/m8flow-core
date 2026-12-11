@@ -24,7 +24,7 @@ from m8flow_core.models.task_definition import TaskDefinitionModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.work_item import WorkItemModel
-from m8flow_core.services import collaboration_delivery, tasks
+from m8flow_core.services import collaboration_delivery, cron_timers, tasks
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.workflow_engine import _restore_workflow
 
@@ -574,6 +574,8 @@ def test_collaboration_timer_start_does_not_activate_plain_start_path(session):
     assert api.run_due_scheduler_jobs(session, now=NOW) == 1
     assert _instances(session) == []
     assert api.run_due_scheduler_jobs(session, now=NOW) == 1
+    assert _jobs(session) == []
+    assert api.run_due_scheduler_jobs(session, now=NOW) == 0
 
     instances = _instances(session)
     assert len(instances) == 1
@@ -594,6 +596,46 @@ def test_collaboration_timer_start_does_not_activate_plain_start_path(session):
     ]
     assert len(plain_start_tasks) == 1
     assert plain_start_tasks[0].state == TaskState.CANCELLED
+
+
+def test_final_cron_occurrence_starts_collaboration_participant(session, monkeypatch):
+    user_id = _tenant(session)
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: NOW - timedelta(days=1))
+    source = SOURCE.replace(
+        '<bpmn:startEvent id="OrderStart"/>',
+        """<bpmn:startEvent id="OrderStart"/>
+        <bpmn:startEvent id="OrderTimer">
+          <bpmn:timerEventDefinition>
+            <bpmn:timeCycle>0 0 0 1 1 ? 2031</bpmn:timeCycle>
+          </bpmn:timerEventDefinition>
+        </bpmn:startEvent>
+        <bpmn:sequenceFlow id="OrderTimerFlow" sourceRef="OrderTimer"
+                           targetRef="TimerReview"/>
+        <bpmn:userTask id="TimerReview" name="Timer review"/>
+        <bpmn:sequenceFlow id="TimerReviewEndFlow" sourceRef="TimerReview"
+                           targetRef="OrderEnd"/>""",
+    )
+    _deploy(session, user_id, source=source)
+
+    assert api.run_due_scheduler_jobs(session, now=NOW) == 1
+    assert _instances(session) == []
+
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: NOW + timedelta(seconds=1))
+    assert api.run_due_scheduler_jobs(session, now=NOW) == 1
+    assert _jobs(session) == []
+    assert api.run_due_scheduler_jobs(session, now=NOW) == 0
+
+    instances = _instances(session)
+    assert len(instances) == 1
+    assert instances[0].status == api.ProcessInstanceStatus.user_input_required
+    work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id
+            )
+        )
+    )
+    assert {item.task_name for item in work_items} == {"TimerReview"}
 
 
 def test_failed_collaboration_timer_start_preserves_errored_instance(session):

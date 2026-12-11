@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select, text
@@ -30,12 +30,13 @@ from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserModel
-from m8flow_core.services import scheduler_runtime
+from m8flow_core.services import cron_timers, scheduler_runtime
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.scheduler_jobs import (
     delete_scheduler_job,
     upsert_scheduler_job,
 )
+from m8flow_core.services.workflow_engine import _restore_workflow
 
 INTERMEDIATE_TIMER_BPMN = (
     """<?xml version="1.0" encoding="UTF-8"?>
@@ -960,6 +961,200 @@ def test_run_due_scheduler_jobs_reschedules_recurring_timer_start_job(
             "task_spec_type": "StartEvent",
         },
     }
+
+
+def test_cron_timer_start_occurrence_creates_instance_and_advances_schedule(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    clock = [datetime(2026, 12, 9, 8, 0, tzinfo=UTC)]
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: clock[0])
+    source = TIMER_START_CYCLE_BPMN.replace("'R3/PT5M'", "'0 0/1 * * * ?'")
+    definition = _import_process_definition(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        bpmn_identifier="timer-start-cron-runtime",
+        bpmn_name="Timer Start Cron Runtime",
+        source_bpmn_xml=source,
+    )
+    timer_job = _load_scheduler_job(session, tenant_id=tenant.id)
+    assert timer_job.bpmn_process_definition_id == definition.id
+    assert timer_job.run_at == datetime(2026, 12, 9, 8, 1, tzinfo=UTC)
+
+    fire_at = datetime(2026, 12, 9, 8, 1, tzinfo=UTC)
+    clock[0] = fire_at
+    assert api.run_due_scheduler_jobs(session, now=fire_at, tenant_id=tenant.id) == 1
+    timer_job = _load_scheduler_job(
+        session,
+        tenant_id=tenant.id,
+        job_type=SchedulerJobType.timer_start.value,
+    )
+    assert timer_job.run_at == datetime(2026, 12, 9, 8, 2, tzinfo=UTC)
+    event_value = timer_job.payload_json["timer_task"]["event_value"]
+    assert event_value["cron"] == "0 0/1 * * * ?"
+    assert event_value["next"] == "2026-12-09T08:02:00+00:00"
+    session.commit()
+    session.expire_all()
+
+    clock[0] = datetime(2026, 12, 9, 8, 1, 1, tzinfo=UTC)
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=clock[0],
+            tenant_id=tenant.id,
+        )
+        == 1
+    )
+    instances = api.execute_query(
+        session,
+        api.ListProcessInstancesQuery(tenant_id=tenant.id),
+    )
+    assert len(instances) == 1
+    work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id,
+                WorkItemModel.completed.is_(False),
+            )
+        )
+    )
+    assert len(work_items) == 1
+    restored_workflow = _restore_workflow(instances[0].workflow_state_json)
+    assert (
+        restored_workflow.spec.task_specs[
+            "StartEvent_timer_cycle"
+        ].event_definition.__class__.__name__
+        == "CronCycleTimerEventDefinition"
+    )
+    work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id,
+            )
+        )
+    )
+    assert len(work_items) == 1
+    assert work_items[0].task_name == "Task_1"
+
+    # Leave the first timer-started instance open, persist it, then make the
+    # next cadence due. The recurring schedule must create a distinct second
+    # instance without waiting for work on the first one to finish.
+    session.commit()
+    session.expire_all()
+    second_fire_at = datetime(2026, 12, 9, 8, 2, tzinfo=UTC)
+    clock[0] = second_fire_at
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=second_fire_at,
+            tenant_id=tenant.id,
+        )
+        == 1
+    )
+    timer_job = _load_scheduler_job(
+        session,
+        tenant_id=tenant.id,
+        job_type=SchedulerJobType.timer_start.value,
+    )
+    assert timer_job.run_at == datetime(2026, 12, 9, 8, 3, tzinfo=UTC)
+    session.commit()
+    session.expire_all()
+
+    clock[0] = second_fire_at + timedelta(seconds=1)
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=clock[0],
+            tenant_id=tenant.id,
+        )
+        == 1
+    )
+    instances = api.execute_query(
+        session,
+        api.ListProcessInstancesQuery(tenant_id=tenant.id),
+    )
+    assert len(instances) == 2
+    assert all(
+        instance.status == api.ProcessInstanceStatus.user_input_required
+        for instance in instances
+    )
+    open_work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id.in_(
+                    [instance.id for instance in instances]
+                ),
+                WorkItemModel.completed.is_(False),
+            )
+        )
+    )
+    assert len(open_work_items) == 2
+    assert {item.task_name for item in open_work_items} == {"Task_1"}
+
+
+def test_cron_timer_start_removes_schedule_after_last_year_occurrence(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    clock = [datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC)]
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: clock[0])
+    source = TIMER_START_CYCLE_BPMN.replace("'R3/PT5M'", "'0 0 0 1 1 ? 2027'")
+    _import_process_definition(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        bpmn_identifier="timer-start-cron-final-year",
+        bpmn_name="Timer Start Cron Final Year",
+        source_bpmn_xml=source,
+    )
+    due_at = datetime(2027, 1, 1, tzinfo=UTC)
+    clock[0] = due_at
+
+    assert api.run_due_scheduler_jobs(session, now=due_at, tenant_id=tenant.id) == 1
+    assert (
+        session.scalar(
+            select(SchedulerJobModel).where(
+                SchedulerJobModel.m8f_tenant_id == tenant.id,
+                SchedulerJobModel.job_type == SchedulerJobType.timer_start.value,
+            )
+        )
+        is None
+    )
+    assert (
+        session.scalar(
+            select(SchedulerJobModel).where(
+                SchedulerJobModel.m8f_tenant_id == tenant.id,
+                SchedulerJobModel.job_type
+                == SchedulerJobType.timer_start_occurrence.value,
+            )
+        )
+        is not None
+    )
+
+    clock[0] = due_at + timedelta(seconds=1)
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=clock[0],
+            tenant_id=tenant.id,
+        )
+        == 1
+    )
+    instances = api.execute_query(
+        session,
+        api.ListProcessInstancesQuery(tenant_id=tenant.id),
+    )
+    assert len(instances) == 1
+    final_occurrence_work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id,
+                WorkItemModel.completed.is_(False),
+            )
+        )
+    )
+    assert len(final_occurrence_work_items) == 1
 
 
 def test_unbounded_timer_start_cycle_keeps_rescheduling_after_multiple_fires(
