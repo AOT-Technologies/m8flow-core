@@ -91,12 +91,13 @@ database configured and workflow writers stopped.
 python -m m8flow_core.message_upgrade TENANT_ID
 ```
 
-The command reindexes compatible waits using their stored model and workflow
-snapshot, including legacy Receive Tasks. It preserves task GUIDs and completed
-work and is safe to rerun. Suspended instances are upgraded without becoming
-eligible until resumed; terminal instances are left untouched. It does not
-execute workflow tasks. Stop all workflow writers and run it separately for
-each tenant after deploying the fixed core release.
+The command reindexes compatible waits, including legacy Receive Tasks, using
+the BPMN version recorded on each instance and its stored workflow state.
+It skips instances without a matching BPMN version in the tenant. It preserves
+task GUIDs and completed work without replaying workflow steps. The command is
+safe to rerun. Suspended instances are upgraded and become eligible after they
+resume. Terminal instances are excluded. Stop all workflow writers and run the
+command separately for each tenant after deploying the fixed core release.
 
 For waits inside externally resolved Call Activities, run the maintenance
 function from the host with the original child BPMN for each instance:

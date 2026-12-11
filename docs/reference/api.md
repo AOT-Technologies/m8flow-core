@@ -109,7 +109,9 @@ The two conflict errors inherit from `InvalidStateError`.
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
 
 The maintenance function `m8flow_core.message_upgrade.reindex_message_subscriptions`
-accepts a caller-owned session and tenant ID. For Call Activities, pass
+accepts a caller-owned session and tenant ID. It uses the BPMN snapshot identified
+by the instance's `bpmn_version_id` and skips instances without a matching
+snapshot in the tenant. For Call Activities, pass
 `call_activity_resolver=` with the historical child definitions for each parent
 instance. The function returns the number of snapshots upgraded in the caller's
 transaction.

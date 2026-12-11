@@ -24,11 +24,9 @@ from sqlalchemy.orm import Session
 
 from m8flow_core.db import build_engine
 from m8flow_core.errors import ValidationError
-from m8flow_core.models.bpmn_process_definition import (
-    SOURCE_BPMN_XML_PROPERTY_KEY,
-    BpmnProcessDefinitionModel,
-)
+from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.process_model_bpmn_version import ProcessModelBpmnVersionModel
 from m8flow_core.services.call_activities import (
     CallActivityContext,
     CallActivityDefinition,
@@ -94,15 +92,20 @@ def reindex_message_subscriptions(
     session.flush()
     instance_model = ProcessInstanceModel
     definition_model = BpmnProcessDefinitionModel
-    source_column = definition_model.properties_json[
-        SOURCE_BPMN_XML_PROPERTY_KEY
-    ].as_string()
-    instances = session.scalars(
-        select(instance_model)
+    version_model = ProcessModelBpmnVersionModel
+    source_column = version_model.bpmn_xml_file_contents
+    candidates = session.execute(
+        select(instance_model, source_column)
+        .select_from(instance_model)
         .join(
             definition_model,
             (definition_model.id == instance_model.bpmn_process_definition_id)
             & (definition_model.m8f_tenant_id == instance_model.m8f_tenant_id),
+        )
+        .join(
+            version_model,
+            (version_model.id == instance_model.bpmn_version_id)
+            & (version_model.m8f_tenant_id == instance_model.m8f_tenant_id),
         )
         .where(
             instance_model.m8f_tenant_id == tenant_id,
@@ -118,21 +121,16 @@ def reindex_message_subscriptions(
         .execution_options(populate_existing=True)
     ).all()
     count = 0
-    for instance in instances:
+    for instance, source in candidates:
         definition = instance.bpmn_process_definition
         if definition is None or definition.collaboration_metadata is not None:
             continue
         if instance.bpmn_process is not None:
             session.refresh(instance.bpmn_process)
         state = instance.workflow_state_json
-        source = definition.source_bpmn_xml
-        if (
-            not state
-            or not source
-            or (
-                "RuntimeMessageDefinition" not in state
-                and "MessageEventDefinition" not in state
-            )
+        if not state or (
+            "RuntimeMessageDefinition" not in state
+            and "MessageEventDefinition" not in state
         ):
             continue
         try:

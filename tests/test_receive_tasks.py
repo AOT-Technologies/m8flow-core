@@ -110,6 +110,24 @@ def data(instance):
     return _restore_workflow(instance.workflow_state_json).data
 
 
+def persist_legacy_receive(session, instance):
+    workflow = _restore_workflow(instance.workflow_state_json)
+    task = workflow.spec.task_specs["Task_receive"]
+    event = task.event_definition
+    task.event_definition = MessageEventDefinition(
+        event.name, message_var=event.message_var
+    )
+    _persist_workflow_recovery_state(session, instance, workflow)
+    session.execute(
+        delete(MessageSubscriptionModel).where(
+            MessageSubscriptionModel.m8f_tenant_id == instance.m8f_tenant_id,
+            MessageSubscriptionModel.process_instance_id == instance.id,
+        )
+    )
+    session.flush()
+    return workflow
+
+
 @pytest.mark.parametrize("correlated", [False, True], ids=["simple", "correlated"])
 def test_original_samples_receive_after_commit_and_restart(
     engine, session, actor, correlated
@@ -375,19 +393,8 @@ def test_legacy_receive_recovery_preserves_snapshot_and_completed_work(
         api.execute_command(session, api.SuspendProcessInstanceCommand(**ids))
     elif lifecycle == "terminated":
         api.execute_command(session, api.TerminateProcessInstanceCommand(**ids))
-    workflow = _restore_workflow(instance.workflow_state_json)
-    event = workflow.spec.task_specs["Task_receive"].event_definition
-    workflow.spec.task_specs["Task_receive"].event_definition = MessageEventDefinition(
-        event.name, message_var=event.message_var
-    )
+    workflow = persist_legacy_receive(session, instance)
     states = {str(task.id): task.state for task in workflow.get_tasks()}
-    _persist_workflow_recovery_state(session, instance, workflow)
-    session.execute(
-        delete(MessageSubscriptionModel).where(
-            MessageSubscriptionModel.m8f_tenant_id == actor[0]
-        )
-    )
-    session.flush()
     work = [
         (item.id, item.completed)
         for item in session.scalars(select(WorkItemModel)).all()
@@ -417,6 +424,78 @@ def test_legacy_receive_recovery_preserves_snapshot_and_completed_work(
         == "delivered"
     )
     assert instance.status == "complete"
+
+
+@pytest.mark.parametrize("remove_receive", [False, True], ids=["changed", "removed"])
+def test_legacy_receive_recovery_uses_instance_bpmn_version(
+    session, actor, remove_receive
+):
+    original = api.ImportBpmnProcessDefinitionCommand(
+        tenant_id=actor[0],
+        bpmn_identifier="payment-model",
+        user_id=actor[1],
+        source_bpmn_xml=CORRELATED,
+        process_xml_digest="payment-model-deployment",
+    )
+    definition = api.execute_command(session, original)
+    instance = start(session, actor, definition, order=501)
+    version_id = instance.bpmn_version_id
+    assert version_id is not None
+    persist_legacy_receive(session, instance)
+
+    if remove_receive:
+        revised_xml = (
+            (FIXTURES.parent / "call-activity-child.bpmn")
+            .read_text(encoding="utf-8")
+            .replace('id="child_process"', 'id="bpmn2_row47_receive_task"')
+        )
+    else:
+        revised_xml = CORRELATED.replace("payment/orderId", "payment/externalOrderId")
+    revised = api.execute_command(
+        session, replace(original, source_bpmn_xml=revised_xml)
+    )
+    assert revised.id == instance.bpmn_process_definition_id
+    assert revised.source_bpmn_xml == revised_xml
+
+    assert reindex_message_subscriptions(session, actor[0]) == 1
+    assert reindex_message_subscriptions(session, actor[0]) == 0
+    assert instance.bpmn_version_id == version_id
+    assert instance.status == "waiting"
+
+    request = message(actor, order=501)
+    with pytest.raises(api.NotFoundError):
+        api.execute_command(
+            session,
+            replace(
+                request, payload={"payment": {"externalOrderId": 501, "amount": 300}}
+            ),
+        )
+    assert api.execute_command(session, request).process_instance_id == instance.id
+    assert instance.status == "complete"
+
+
+@pytest.mark.parametrize("foreign_version", [False, True], ids=["missing", "foreign"])
+def test_legacy_receive_recovery_requires_same_tenant_version(
+    session, actor, foreign_version
+):
+    instance = start(session, actor, deploy(session, actor, CORRELATED), order=501)
+    persist_legacy_receive(session, instance)
+    before = instance.workflow_state_json
+    assert before is not None
+
+    if foreign_version:
+        other = seed_actor(session, "other-recovery-version")
+        foreign = start(session, other, deploy(session, other, CORRELATED), order=501)
+        assert foreign.bpmn_version_id is not None
+        instance.bpmn_version_id = foreign.bpmn_version_id
+    else:
+        instance.bpmn_version_id = None
+
+    assert reindex_message_subscriptions(session, actor[0]) == 0
+    assert instance.workflow_state_json == before
+    assert instance.status == "waiting"
+    with pytest.raises(api.NotFoundError):
+        api.execute_command(session, message(actor, order=501))
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["called", "nested"])
