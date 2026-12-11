@@ -251,7 +251,10 @@ def initialize_process_instance_workflow(
             process_instance_id=process_instance_id,
         ),
     )
-    _cancel_conditional_starts(workflow, manual=True)
+    # A conditional-only process starts by hand only from data that meets a
+    # condition; otherwise the conditional starts are left to the watcher.
+    if not _settle_conditional_starts(workflow):
+        _cancel_conditional_starts(workflow, manual=False)
     signal_starts = top_level_signal_start_ids(bpmn_xml, bpmn_process_id)
     if signal_starts and any(
         isinstance(start.event_definition, NoneEventDefinition)
@@ -700,6 +703,45 @@ def _cancel_unselected_process_start_events(
             and task.task_spec.name != selected_start_event_name
         ):
             task.cancel()
+
+
+def _settle_conditional_starts(workflow: BpmnWorkflow) -> bool:
+    """Cancel the conditional starts that do not hold before the instance runs.
+
+    Applies when every start event of the process is conditional, the case the
+    start-condition precheck guards. Spiff would otherwise evaluate every start,
+    fail on a variable only another start uses, and leave false starts waiting
+    to fire mid-run. An unset variable counts as false, as in the precheck.
+    Returns whether the process was conditional-only.
+    """
+    starts = [
+        spec
+        for spec in workflow.spec.task_specs.values()
+        if isinstance(spec, StartEvent)
+    ]
+    if not starts or not all(
+        isinstance(spec.event_definition, ConditionalEventDefinition) for spec in starts
+    ):
+        return False
+    # Run only the bootstrap node: running the StartEventSplit would make Spiff
+    # evaluate every start.
+    if workflow.task_tree.state == TaskState.READY:
+        workflow.task_tree.run()
+    environment = workflow.script_engine.environment
+    for task in workflow.get_tasks(state=TaskState.NOT_FINISHED_MASK):
+        if task.workflow is not workflow or not isinstance(task.task_spec, StartEvent):
+            continue
+        try:
+            holds = environment.evaluate(
+                task.task_spec.event_definition.expression,
+                dict(task.data),
+                dict(workflow.data),
+            )
+        except NameError:
+            holds = False
+        if not holds:
+            task.cancel()
+    return True
 
 
 def _activate_collaboration_start(
@@ -2138,16 +2180,20 @@ def _require_start_condition(
         for key, value in (submission_metadata or {}).items()
     }
     environment = _script_environment()
+    holds = False
+    # Every condition is evaluated, so a broken one is reported even when
+    # another holds: Spiff evaluates them all once the instance runs.
     for expression in conditions:
         try:
-            if environment.evaluate(expression, dict(data)):
-                return
+            holds = bool(environment.evaluate(expression, dict(data))) or holds
         except NameError:
             continue
         except Exception as exc:
             raise ValidationError(
                 f"Error evaluating start condition {expression!r}: {exc}"
             ) from exc
+    if holds:
+        return
     raise StartConditionNotMetError(
         "This process starts when its condition is met; the supplied data does "
         "not meet it, so no instance was started"
