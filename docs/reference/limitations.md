@@ -187,7 +187,7 @@ Missing:
 
 - Search and filter APIs for workflow history
 - Audit trails for administrative actions
-- Metrics and tracing hooks
+- Metrics and tracing hooks, including scheduler lateness and backlog metrics
 - Job and process dashboards
 - Replay and recovery commands
 

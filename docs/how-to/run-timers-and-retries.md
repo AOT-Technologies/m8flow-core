@@ -73,6 +73,16 @@ poll class. Commit the poll transaction, then poll again to start process
 instances. If a slow occurrence is locked by another worker, another poll can
 advance the cadence without waiting for it.
 
+Cron timer starts catch up missed fires as distinct occurrences. The next
+scheduled time is calculated from the previous scheduled time, not from the
+poll time, and each missed time is queued separately to create its own process
+instance. The scheduler does not coalesce missed fires or skip ahead after an
+outage. A long outage can therefore leave a large backlog; each call processes
+at most `limit` jobs, and the cadence and occurrence phases use separate polls.
+Applications should continue polling until this backlog drains. The library
+does not currently report schedule lateness or backlog metrics; see
+[limitations](../reference/limitations.md#operations-and-observability).
+
 ## Deliver collaboration messages
 
 Apply `alembic upgrade head` before starting the updated runtime and scheduler

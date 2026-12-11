@@ -794,7 +794,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.16,<2.0" },
     { name = "celery", extras = ["redis"], marker = "extra == 'celery'", specifier = ">=5.4,<6.0" },
-    { name = "croniter", specifier = ">=6,<7" },
+    { name = "croniter", specifier = ">=6.2,<7" },
     { name = "defusedxml", specifier = ">=0.7,<1.0" },
     { name = "lxml" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgresql'", specifier = ">=3.3.4,<4.0" },

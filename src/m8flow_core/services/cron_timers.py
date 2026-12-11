@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import re
 from bisect import bisect_right
+from calendar import monthrange
 from datetime import UTC, datetime, timedelta
 
 from croniter import CroniterBadDateError, CroniterError, croniter  # type: ignore[import-untyped]
@@ -38,18 +39,24 @@ def normalize_cron_expression(expression: str) -> str:
             "Cron timeCycle must have six required fields and an optional year field"
         )
 
-    if fields[3] != "?" and fields[5] != "?":
+    if (fields[3] == "?") == (fields[5] == "?"):
         raise ValidationError(
-            "Cron requires '?' in the day-of-month or day-of-week field"
+            "Cron requires '?' in exactly one day-of-month or day-of-week field"
         )
 
-    if fields[4] != "?" and "?" in fields[4]:
+    if fields[3] != "?" and "?" in fields[3]:
         raise ValidationError(
             "Cron '?' is only supported as a whole day-of-month field"
         )
 
+    if "?" in fields[4]:
+        raise ValidationError("Cron '?' is only supported in a day field")
+
     if fields[5] != "?" and "?" in fields[5]:
         raise ValidationError("Cron '?' is only supported as a whole day-of-week field")
+
+    if fields[3] != "?":
+        fields[3] = fields[3].upper()
 
     if fields[5] != "?":
         fields[5] = _normalize_weekdays(fields[5])
@@ -115,11 +122,14 @@ def next_cron_datetime(expression: str, after: datetime) -> datetime | None:
     last_weekday = fields[3] == "LW"
     years = _parse_years(fields[6]) if len(fields) == 7 else None
     reference = after.astimezone(UTC) if after.tzinfo else after.replace(tzinfo=UTC)
+    search_reference = (
+        _last_weekday_search_reference(reference) if last_weekday else reference
+    )
 
     try:
         iterator = croniter(
             base,
-            reference,
+            search_reference,
             ret_type=datetime,
             second_at_beginning=True,
             day_or=False,
@@ -158,6 +168,26 @@ def next_cron_datetime(expression: str, after: datetime) -> datetime | None:
         raise ValidationError(
             f"Invalid or unsupported Camunda cron expression: {normalized!r}"
         ) from exc
+
+
+def _last_weekday_search_reference(reference: datetime) -> datetime:
+    """Keep dense LW searches from replaying a weekend month's shifted hours."""
+    month_end = datetime(
+        reference.year,
+        reference.month,
+        monthrange(reference.year, reference.month)[1],
+        tzinfo=UTC,
+    )
+    if month_end.weekday() < 5:
+        return reference
+
+    last_weekday = month_end - timedelta(days=month_end.weekday() - 4)
+    if reference.date() == last_weekday.date():
+        return reference + timedelta(days=month_end.weekday() - 4)
+    if reference.date() > last_weekday.date():
+        days_to_next_month = (month_end.date() - reference.date()).days + 1
+        return reference + timedelta(days=days_to_next_month)
+    return reference
 
 
 def utc_now() -> datetime:
@@ -250,6 +280,25 @@ def _normalize_weekdays(field: str) -> str:
             return _WEEKDAY_NAMES[number - 1]
         return value.upper()
 
+    def weekday_number(value: str) -> int | None:
+        if value.isdigit():
+            number = int(value)
+            if not 1 <= number <= 7:
+                raise ValidationError("Cron day-of-week values must be between 1 and 7")
+            return number
+        normalized = value.upper()
+        aliases = {
+            **{name: index + 1 for index, name in enumerate(_WEEKDAY_NAMES)},
+            "SUNDAY": 1,
+            "MONDAY": 2,
+            "TUESDAY": 3,
+            "WEDNESDAY": 4,
+            "THURSDAY": 5,
+            "FRIDAY": 6,
+            "SATURDAY": 7,
+        }
+        return aliases.get(normalized)
+
     normalized_terms: list[str] = []
     for term in field.split(","):
         if "#" in term:
@@ -257,14 +306,36 @@ def _normalize_weekdays(field: str) -> str:
             if not ordinal.isdigit() or not 1 <= int(ordinal) <= 5:
                 raise ValidationError("Cron weekday ordinals must be between 1 and 5")
             normalized_terms.append(f"{weekday(day)}#{ordinal}")
-        elif term.endswith("L"):
+        elif term.upper().endswith("L"):
             raise ValidationError(
                 "Cron last-weekday ('L' in day-of-week) syntax is not supported"
             )
         elif "/" in term:
             span, step = term.split("/", 1)
+            if not step.isdigit() or int(step) < 1:
+                raise ValidationError("Cron weekday steps must be positive integers")
+            values: list[int] | None = None
             if span == "*":
-                normalized_terms.append(f"*/{step}")
+                values = list(range(1, 8))
+            elif "-" in span:
+                start_text, end_text = span.split("-", 1)
+                start = weekday_number(start_text)
+                end = weekday_number(end_text)
+                if start is not None and end is not None:
+                    values = (
+                        list(range(start, end + 1))
+                        if start <= end
+                        else [*range(start, 8), *range(1, end + 1)]
+                    )
+            else:
+                start = weekday_number(span)
+                if start is not None:
+                    values = list(range(start, 8))
+
+            if values is not None:
+                normalized_terms.extend(
+                    _WEEKDAY_NAMES[value - 1] for value in values[:: int(step)]
+                )
             elif "-" in span:
                 start, end = span.split("-", 1)
                 normalized_terms.append(f"{weekday(start)}-{weekday(end)}/{step}")

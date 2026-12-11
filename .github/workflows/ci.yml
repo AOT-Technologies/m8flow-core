@@ -108,6 +108,31 @@ jobs:
           path: coverage.xml
           retention-days: 1
 
+  croniter-minimum:
+    name: Cron timer tests (minimum croniter)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: ".python-version"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Run cron timer tests with the minimum supported croniter
+        run: >-
+          uv run --locked --with croniter==6.2.0 pytest tests/test_cron_timers.py
+
   # Feeds the README coverage badge. Only `main` is uploaded, so the badge
   # shows the default branch. This job holds `id-token: write` for the
   # Codecov OIDC login and runs no project code, so pull request code never

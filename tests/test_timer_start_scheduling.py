@@ -567,6 +567,76 @@ def test_import_cron_timer_start_schedules_first_fire_from_fixed_clock(
     }
 
 
+def test_delayed_cron_timer_poll_catches_up_each_missed_occurrence(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "cron-start-catch-up")
+    first_fire = datetime(2026, 12, 9, 8, 1, tzinfo=UTC)
+    poll_time = datetime(2026, 12, 9, 8, 3, 30, tzinfo=UTC)
+    monkeypatch.setattr(
+        cron_timers, "utc_now", lambda: first_fire - timedelta(minutes=1)
+    )
+
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="cron-start-catch-up-process",
+            user_id=user.id,
+            source_bpmn_xml=CRON_TIMER_START_BPMN,
+            created_at=first_fire - timedelta(minutes=1),
+            updated_at=first_fire - timedelta(minutes=1),
+        ),
+    )
+
+    # The scheduler separates cadence advancement from starting an occurrence.
+    # Polling after three scheduled minutes must therefore replay all three
+    # due fires, one cadence/occurrence pair at a time.
+    for _ in range(6):
+        assert (
+            api.run_due_scheduler_jobs(
+                session,
+                now=poll_time,
+                tenant_id=tenant.id,
+            )
+            == 1
+        )
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=poll_time,
+            tenant_id=tenant.id,
+        )
+        == 0
+    )
+    session.expire_all()
+
+    instances = list(
+        session.scalars(
+            select(ProcessInstanceModel).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+    )
+    assert len(instances) == 3
+
+    jobs = list(
+        session.scalars(
+            select(SchedulerJobModel).where(
+                SchedulerJobModel.m8f_tenant_id == tenant.id,
+                SchedulerJobModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+    )
+    cadence_job = next(job for job in jobs if job.job_type == "timer_start")
+    assert cadence_job.run_at == datetime(2026, 12, 9, 8, 4, tzinfo=UTC)
+    assert cadence_job.payload_json["timer_task"]["event_value"]["next"] == (
+        "2026-12-09T08:04:00+00:00"
+    )
+    assert all(job.job_type != "timer_start_occurrence" for job in jobs)
+
+
 @pytest.mark.parametrize(
     ("cycle_expression", "expected_duration"),
     [
@@ -670,7 +740,11 @@ def test_import_expression_iso_time_cycle_keeps_expression_evaluation(
         "0 * * * ?",
         "60 0/1 * * * ?",
         "0 0 9 ? * 8",
+        "0 0 9 ? * ?",
+        "0 0 9 1,? * ?",
+        "0 0 9 ? ? MON",
         "0 0 9 1 * MON",
+        "0 0 9 1 * *",
         "0 0 9 ? * MON#1,FRI#3",
         "@daily",
     ],
