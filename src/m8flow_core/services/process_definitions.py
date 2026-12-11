@@ -243,6 +243,16 @@ def import_bpmn_process_definition(
 
     _ensure_registry(session, tenant_id, snapshot_timestamp)
     sync_definition_signals(session, definition, snapshot_timestamp)
+    from m8flow_core.services.conditional_starts import (
+        sync_definition_conditional_starts,
+    )
+
+    try:
+        sync_definition_conditional_starts(session, definition, snapshot_timestamp)
+    except ValidationError:
+        raise
+    except Exception as exc:
+        raise ValidationError(f"Invalid conditional start: {exc}") from exc
     enroll_definition_lane_owners(
         session,
         tenant_id=tenant_id,

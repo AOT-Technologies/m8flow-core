@@ -31,6 +31,11 @@ from m8flow_core.services.collaboration_delivery import (
     execute_collaboration_message_job,
 )
 from m8flow_core.services.collaborations import lock_collaboration_definition
+from m8flow_core.services.conditional_starts import (
+    execute_conditional_start_hold,
+    execute_conditional_start_occurrence,
+    execute_fact_source_poll,
+)
 from m8flow_core.services.process_instance_reactivation import (
     retry_process_instance,
 )
@@ -40,13 +45,14 @@ from m8flow_core.services.scheduler_jobs import (
     upsert_scheduler_job,
 )
 from m8flow_core.services.workflow_runtime import (
+    _initialize_process_instance_from_conditional_start,
     _initialize_process_instance_from_timer_start_definition,
     _refresh_waiting_process_instance_workflow,
     _timer_event_run_at_in_seconds,
 )
 
 _TIMER_START_SYSTEM_USERNAME = "__m8f_timer_start__"
-_TIMER_START_SYSTEM_SERVICE_ID_PREFIX = "__m8f_timer_start__"
+_CONDITIONAL_START_SYSTEM_USERNAME = "__m8f_conditional_start__"
 _SCHEDULER_FAILURE_RETRY_DELAY = timedelta(seconds=1)
 
 
@@ -267,6 +273,29 @@ def _execute_claimed_scheduler_job(
         return execute_collaboration_message_job(
             session, job=job, occurred_at=occurred_at
         )
+    if job.job_type == SchedulerJobType.conditional_start_occurrence.value:
+        execute_conditional_start_occurrence(
+            session,
+            job=job,
+            occurred_at=occurred_at,
+            system_user_id=lambda tenant_id: (
+                _ensure_timer_start_system_user(
+                    session,
+                    tenant_id=tenant_id,
+                    occurred_at=occurred_at,
+                    username=_CONDITIONAL_START_SYSTEM_USERNAME,
+                    display_name="Conditional Start System",
+                ).id
+            ),
+            start_instance=_initialize_process_instance_from_conditional_start,
+        )
+        return True
+    if job.job_type == SchedulerJobType.conditional_start_hold.value:
+        execute_conditional_start_hold(session, job=job, occurred_at=occurred_at)
+        return True
+    if job.job_type == SchedulerJobType.fact_source_poll.value:
+        execute_fact_source_poll(session, job=job, occurred_at=occurred_at)
+        return True
 
     raise ValidationError(f"Scheduler job type {job.job_type!r} is not executable yet")
 
@@ -568,6 +597,8 @@ def _ensure_timer_start_system_user(
     *,
     tenant_id: str,
     occurred_at: datetime,
+    username: str = _TIMER_START_SYSTEM_USERNAME,
+    display_name: str = "Timer Start System",
 ) -> UserModel:
     tenant = session.scalar(
         select(M8flowTenantModel).where(M8flowTenantModel.id == tenant_id)
@@ -579,7 +610,7 @@ def _ensure_timer_start_system_user(
     if tenant is None:
         raise NotFoundError(f"Tenant {tenant_id} was not found")
 
-    service_id = f"{_TIMER_START_SYSTEM_SERVICE_ID_PREFIX}:{tenant.id}"
+    service_id = f"{username}:{tenant.id}"
     system_user = session.scalar(
         select(UserModel).where(
             UserModel.service == tenant.id,
@@ -588,11 +619,11 @@ def _ensure_timer_start_system_user(
     )
     if system_user is None:
         system_user = UserModel(
-            username=_TIMER_START_SYSTEM_USERNAME,
+            username=username,
             email=None,
             service=tenant.id,
             service_id=service_id,
-            display_name="Timer Start System",
+            display_name=display_name,
             created_at=occurred_at,
             updated_at=occurred_at,
         )

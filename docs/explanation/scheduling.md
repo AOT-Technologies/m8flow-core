@@ -35,7 +35,7 @@ the following columns:
 | `id` | integer | No | Primary key |
 | `m8f_tenant_id` | string | No | Foreign key to `m8flow_tenant.id`. Every scheduler read and write is tenant-scoped. |
 | `job_key` | string(255) | No | Deduplication key for the logical job, unique within the tenant |
-| `job_type` | string(50) | No | Indexed. One of `intermediate_timer`, `process_retry`, `timer_start`, `timer_start_occurrence`, or `collaboration_message`. |
+| `job_type` | string(50) | No | Indexed. One of `intermediate_timer`, `process_retry`, `timer_start`, `timer_start_occurrence`, `collaboration_message`, `conditional_start_occurrence`, `conditional_start_hold`, or `fact_source_poll`. |
 | `process_instance_id` | integer | Yes | Foreign key to `process_instance.id`, for jobs that belong to a running instance |
 | `bpmn_process_definition_id` | integer | Yes | Foreign key to `bpmn_process_definition.id`, for jobs that belong to a definition, such as timer starts |
 | `locked_by` | string(255) | Yes | The worker that claimed the job. `NULL` means unclaimed. |
