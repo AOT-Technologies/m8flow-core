@@ -127,7 +127,11 @@ signal delivery loop per tenant; multi-worker signal delivery and external
 broker delivery are not supported. See [Publish signals](../how-to/publish-signals.md).
 
 In single-process definitions, BPMN intermediate catches support synchronous
-external delivery by a modeled correlation key. See
+external delivery by a modeled correlation key. Non-instantiating Receive Tasks
+also support external delivery, with or without a modeled correlation key.
+Uncorrelated delivery must identify exactly one waiting task and is never a
+broadcast. Instantiating Receive Tasks and Receive Tasks after event-based
+gateways are not supported. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
 
 Missing:
@@ -136,9 +140,9 @@ Missing:
   for single-process definitions.
 - **Model-defined payload mappings for cross-pool flows**. These flows use
   the caller-supplied instance key.
-- **Other executable endpoints**, such as send and receive tasks, message
-  boundary events, message event subprocesses, and cross-pool messages to
-  events inside subprocesses.
+- **Cross-pool send and receive tasks**, and cross-pool messages to events
+  inside ordinary subprocesses. External Receive Task support does not add
+  scheduler delivery between executable pools.
 - **External message starts** and **buffered external delivery** to catches
   that only start waiting after the message arrives.
 - **Webhook and event-bus transport**. The host calls the core API to

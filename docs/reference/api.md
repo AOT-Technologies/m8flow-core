@@ -68,7 +68,18 @@ with the same arguments, such as `api.claim_task(...)` or
 
 ### CorrelateMessageCommand
 
-External message correlation serves catches in single-process definitions.
+External message correlation serves catches and non-instantiating Receive Tasks
+in single-process definitions. A Receive Task references a named BPMN message
+through `messageRef` and may declare a correlation key using the same bindings
+and retrieval paths as message events. A Receive Task with no retrieval paths for
+its message matches by exact message name within the tenant. It can coexist
+with correlated waits for other messages in the same process.
+`process_definition_id` limits matching to one definition and
+`process_instance_id` limits matching to one instance. Callers can supply both
+filters. Delivery requires exactly one eligible task after filtering.
+The task-level `spiffworkflow:messageVariable` receives the complete payload.
+Instantiating Receive Tasks and Receive Tasks after event-based gateways are
+rejected. The command fields and error types below are unchanged.
 
 | Field | Type | Required |
 |---|---|---|
@@ -96,6 +107,14 @@ The two conflict errors inherit from `InvalidStateError`.
 `validate_message_bpmn(source_bpmn_xml)` accepts `str` or `bytes` and raises
 `ValidationError` for unsupported or invalid message constructs. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
+
+The maintenance function `m8flow_core.message_upgrade.reindex_message_subscriptions`
+accepts a caller-owned session and tenant ID. It uses the BPMN snapshot identified
+by the instance's `bpmn_version_id` and skips instances without a matching
+snapshot in the tenant. For Call Activities, pass
+`call_activity_resolver=` with the historical child definitions for each parent
+instance. The function returns the number of snapshots upgraded in the caller's
+transaction.
 
 ### Signal publication and delivery
 

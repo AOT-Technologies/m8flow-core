@@ -27,6 +27,30 @@ Pass initial context through process submission metadata or set it inside
 the workflow before the catch. A catch can optionally use Spiff's
 `messageVariable` to expose the delivered JSON object to the continuing path.
 
+## Receive Tasks
+
+A non-instantiating `receiveTask` can use the same correlation declarations as
+an Intermediate Message Catch Event. Set `messageRef` on the task itself;
+`messageEventDefinition` is not needed. One executable receiver and an external
+black-box sender pool still form a single-process definition.
+
+A Receive Task is uncorrelated when no retrieval expression references its
+message. The same process can use correlation for a different message. A
+retrieval expression for the task's message requires a complete key and bindings.
+
+An uncorrelated message matches by exact name within the tenant. Use
+`process_definition_id` to narrow the lookup to one definition and
+`process_instance_id` to narrow it to one instance. You can supply both IDs.
+One eligible wait receives the message. Multiple eligible waits after filtering
+raise `AmbiguousMessageCorrelationError` and leave the waits unchanged.
+
+Place `spiffworkflow:messageVariable` in the Receive Task's `extensionElements`
+to expose the entire incoming payload to subsequent steps. See the original
+[simple](../../tests/fixtures/receive_tasks/row47b-receive-task-simple.bpmn) and
+[correlated](../../tests/fixtures/receive_tasks/row47-receive-task-correlation.bpmn)
+fixtures. Instantiating Receive Tasks and Receive Tasks after an event-based
+gateway are unsupported. Messages are not buffered before the task waits.
+
 ## Deliver from an application
 
 ```python
@@ -67,5 +91,28 @@ database configured and workflow writers stopped.
 python -m m8flow_core.message_upgrade TENANT_ID
 ```
 
-The command reindexes compatible waits using their stored model and workflow
-snapshot. It is safe to rerun and does not execute workflow tasks.
+The command reindexes compatible waits, including legacy Receive Tasks, using
+the BPMN version recorded on each instance and its stored workflow state.
+It skips instances without a matching BPMN version in the tenant. It preserves
+task GUIDs and completed work without replaying workflow steps. The command is
+safe to rerun. Suspended instances are upgraded and become eligible after they
+resume. Terminal instances are excluded. Stop all workflow writers and run the
+command separately for each tenant after deploying the fixed core release.
+
+For waits inside externally resolved Call Activities, run the maintenance
+function from the host with the original child BPMN for each instance:
+
+```python
+from m8flow_core.message_upgrade import reindex_message_subscriptions
+
+with session.begin():
+    upgraded = reindex_message_subscriptions(
+        session, tenant_id, call_activity_resolver=resolve_original_child
+    )
+```
+
+The resolver receives the tenant, parent instance and definition IDs, and
+the `calledElement`. Return the exact historical `CallActivityDefinition` used
+when the instance started, or `None` when it cannot be established. Maintenance
+logs unresolved called-process waits and leaves their native message specs in
+place. Use archived BPMN to address those waits before rerunning maintenance.

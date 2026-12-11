@@ -655,7 +655,7 @@ def lock_event_instance(
         definition is not None
         and definition.collaboration_metadata is None
         and source
-        and "messageEventDefinition" in source
+        and ("messageEventDefinition" in source or "receiveTask" in source)
     ) or ("RuntimeMessageDefinition" in (instance.workflow_state_json or ""))
     if not has_signal and not has_message:
         has_signal = (

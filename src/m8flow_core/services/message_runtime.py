@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from SpiffWorkflow.bpmn.specs.event_definitions.base import EventDefinition
+from SpiffWorkflow.spiff.parser.event_parsers import SpiffReceiveTaskParser
 from SpiffWorkflow.spiff.serializer.event_definition import (
     MessageEventDefinitionConverter,
 )
@@ -77,7 +78,7 @@ class _ManagedMessageParserMixin:
     def parse_message_event(self, node: Any) -> Any:
         catch = message_catch_for_node(
             self.process_parser.parser.message_catches,
-            node.getparent(),
+            node if node.tag.endswith("}receiveTask") else node.getparent(),
         )
         if catch is not None:
             return RuntimeMessageDefinition.from_catch(catch)
@@ -85,6 +86,10 @@ class _ManagedMessageParserMixin:
 
 
 class MessageCatchParser(_ManagedMessageParserMixin, SignalCatchParser):
+    pass
+
+
+class MessageReceiveTaskParser(_ManagedMessageParserMixin, SpiffReceiveTaskParser):
     pass
 
 

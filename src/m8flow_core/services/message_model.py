@@ -126,9 +126,18 @@ def _subscriptions(
 def compile_message_catches(
     root: etree._Element,
 ) -> dict[tuple[str, str], MessageCatch]:
-    events = list(root.iter(BPMN + "messageEventDefinition"))
+    receive_tasks = list(root.iter(BPMN + "receiveTask"))
+    events = [*root.iter(BPMN + "messageEventDefinition"), *receive_tasks]
     if not events:
         return {}
+
+    if receive_tasks and any(
+        binding.getparent().tag != BPMN + "correlationSubscription"
+        for binding in root.iterdescendants(BPMN + "correlationPropertyBinding")
+    ):
+        raise ValidationError(
+            "A BPMN correlation property binding requires a correlation subscription"
+        )
 
     message_nodes = root.findall(BPMN + "message")
     messages = _index(message_nodes)
@@ -147,6 +156,9 @@ def compile_message_catches(
                 f"BPMN correlation property {identifier!r} requires a retrieval"
             )
         properties[identifier] = paths
+    correlated_messages = {
+        message_ref for paths in properties.values() for message_ref in paths
+    }
 
     catches: dict[tuple[str, str], MessageCatch] = {}
     process_subscriptions: dict[str, list[tuple[str, dict[str, str]]]] = {}
@@ -157,8 +169,14 @@ def compile_message_catches(
         if flow.get("sourceRef") and _ref(flow, flow.get("sourceRef")) in gateways
     }
     for event in events:
-        catch = event.getparent()
-        if catch is None or catch.tag not in _CATCH_TAGS:
+        is_receive = event.tag == BPMN + "receiveTask"
+        catch = event if is_receive else event.getparent()
+        if is_receive and event.get("instantiate", "false").strip().lower() not in {
+            "false",
+            "0",
+        }:
+            raise ValidationError("Instantiating Receive Tasks are not supported")
+        if catch is None or (not is_receive and catch.tag not in _CATCH_TAGS):
             raise ValidationError(
                 "Message events are supported only as Intermediate Catch Events, "
                 "Boundary Events and event subprocess Start Events"
@@ -191,9 +209,12 @@ def compile_message_catches(
         ]
         if catch.get("id") in gateway_targets:
             raise ValidationError(
-                "Event-based gateways cannot target a Message Catch Event"
+                "Event-based gateways cannot target a Message Catch Event "
+                "or Receive Task"
             )
-        if len(event_elements) != 1:
+        if (is_receive and event_elements) or (
+            not is_receive and len(event_elements) != 1
+        ):
             raise ValidationError(
                 "A Message Catch Event must have a single event definition"
             )
@@ -207,6 +228,10 @@ def compile_message_catches(
             scope = scope.getparent()
         if scope is None or scope.tag != BPMN + "process":
             raise ValidationError("Message catches require an ordinary process scope")
+        if is_receive and scope.find(BPMN + "startEvent") is None:
+            raise ValidationError(
+                "A process with a Receive Task requires a Start Event"
+            )
         process_id, catch_id = scope.get("id"), catch.get("id")
         if not process_id or not catch_id or (process_id, catch_id) in catches:
             raise ValidationError("Message catches require unique BPMN IDs")
@@ -224,6 +249,14 @@ def compile_message_catches(
             for _, bindings in process_subscriptions[process_id]
             if all(message_ref in properties[prop] for prop in bindings)
         ]
+        if is_receive and not keys:
+            if message_ref in correlated_messages:
+                raise ValidationError(
+                    f"Receive task {catch_id!r} requires complete "
+                    "correlation declarations, including a subscription with "
+                    "bindings for the message's correlation key"
+                )
+            keys = [{}]
         if len(keys) != 1:
             raise ValidationError(
                 f"Message catch {catch_id!r} requires one complete correlation key"
@@ -259,7 +292,7 @@ def read_message_catches(
 
 
 def validate_message_bpmn(source_bpmn_xml: str | bytes) -> None:
-    """Validate the supported BPMN Message Catch Event and correlation subset."""
+    """Validate supported Message Catch Events, Receive Tasks and correlation."""
     read_message_catches(source_bpmn_xml)
 
 

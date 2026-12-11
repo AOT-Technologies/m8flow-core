@@ -24,6 +24,16 @@ and what each version part means.
 
 ### Fixed
 
+- Non-instantiating Receive Tasks now register durable external-message waits,
+  with optional per-message BPMN correlation keys and task-level payload
+  variables. Models with one executable receiver and a black-box sender import
+  as single-process definitions. The tenant-scoped message maintenance command
+  also upgrades compatible legacy Receive Task snapshots using the BPMN version
+  recorded on the instance. It preserves workflow progress and supports called
+  processes when the original child BPMN is supplied. Import reports incomplete
+  correlation and rejects unsupported Receive Task start and collaboration
+  configurations.
+
 - Clarified that Data Store providers must use `context.session` and its current
   transaction and savepoint, without independent persistence, commits, or
   rollbacks, for atomic rollback of all outputs from a task.
