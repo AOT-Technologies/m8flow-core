@@ -1867,8 +1867,12 @@ def _enqueue_collaboration_messages(
     workflow: BpmnWorkflow,
     occurred_at: datetime,
 ) -> None:
+    from m8flow_core.services.collaboration_delivery import capture_gateway_activations
+    from m8flow_core.services.collaborations import collaboration_gateway_targets
+
     definition = process_instance.bpmn_process_definition
     routes = definition.collaboration_metadata["message_flows"]
+    gateway_targets = None
     for event in workflow.get_events():
         if not isinstance(event.event_definition, CollaborationThrowDefinition):
             workflow.bpmn_events.append(event)
@@ -1883,6 +1887,23 @@ def _enqueue_collaboration_messages(
             qualifier = _hash_payload(
                 {"task_id": event.payload["task_id"], "flow_id": route["id"]}
             )
+            payload = {
+                "flow_id": route["id"],
+                "source_ref": event.payload["source_ref"],
+                "source_task_id": event.payload["task_id"],
+                "message_ref": route["routed_message_ref"],
+                "bpmn_version_id": process_instance.bpmn_version_id,
+                "correlation_key": process_instance.collaboration_correlation_key,
+            }
+            if route["target_kind"] == "catch":
+                if gateway_targets is None:
+                    gateway_targets = collaboration_gateway_targets(
+                        definition.source_bpmn_xml
+                    )
+                if (route["target_process_id"], route["target_ref"]) in gateway_targets:
+                    payload["gateway_activations"] = capture_gateway_activations(
+                        session, process_instance, route
+                    )
             upsert_scheduler_job(
                 session,
                 tenant_id=process_instance.m8f_tenant_id,
@@ -1895,14 +1916,7 @@ def _enqueue_collaboration_messages(
                 process_instance_id=process_instance.id,
                 bpmn_process_definition_id=definition.id,
                 run_at=occurred_at,
-                payload_json={
-                    "flow_id": route["id"],
-                    "source_ref": event.payload["source_ref"],
-                    "source_task_id": event.payload["task_id"],
-                    "message_ref": route["routed_message_ref"],
-                    "bpmn_version_id": process_instance.bpmn_version_id,
-                    "correlation_key": process_instance.collaboration_correlation_key,
-                },
+                payload_json=payload,
                 created_at=occurred_at,
                 updated_at=occurred_at,
             )

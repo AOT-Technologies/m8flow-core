@@ -39,6 +39,8 @@ and what each version part means.
   timer deadline can win if delayed timer processing has not consumed the timer.
   Gateways inside re-armed event subprocess handlers retain their own timer
   activations after the handler's start timer has fired.
+  The scheduler retires queued modeled messages for a resolved activation so
+  they cannot win a later loop iteration, including after a restart.
 
 - Clarified that Data Store providers must use `context.session` and its current
   transaction and savepoint, without independent persistence, commits, or

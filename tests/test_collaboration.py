@@ -211,11 +211,8 @@ def test_signal_gateway_races_modeled_message_across_sessions(session, winner):
                 for r in api.run_signal_deliveries(fresh, tenant_id="orders", now=NOW)
             ] == ["skipped"]
         else:
-            assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 0
-            assert (
-                _jobs(fresh)[0].payload_json["delivery_status"]
-                == "waiting_for_recipient"
-            )
+            assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+            assert _jobs(fresh) == []
         fresh.refresh(instance)
         workflow = _restore_workflow(instance.workflow_state_json)
         from SpiffWorkflow.util.task import TaskState
@@ -246,27 +243,163 @@ def test_gateway_routes_same_named_messages_to_exact_catch(session):
         )
 
     complete_send(session, sender_id, "send_b")
+    complete_send(session, sender_id, "send_a")
     session.commit()
 
     with Session(session.get_bind()) as fresh:
-        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+        assert (
+            api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW, limit=1) == 1
+        )
         fresh.commit()
 
     with Session(session.get_bind()) as fresh:
-        complete_send(fresh, sender_id, "send_a")
         complete_send(fresh, receiver_id, "send_signal")
         fresh.commit()
 
     with Session(session.get_bind()) as fresh:
-        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 0
+        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
         pending = api.get_pending_tasks(fresh, tenant_id="orders", user_id=user_id)
         assert [
             task.task_name
             for task in pending
             if task.process_instance_id == receiver_id
         ] == ["won_b"]
-        (late_job,) = _jobs(fresh)
-        assert late_job.payload_json["delivery_status"] == "waiting_for_recipient"
+        assert _jobs(fresh) == []
+
+
+@pytest.mark.parametrize(
+    "enqueue", ["before_wait", "while_waiting", "after_win", "legacy"]
+)
+def test_queued_message_cannot_win_a_later_gateway_activation(session, enqueue):
+    user_id = _tenant(session)
+    source = _signal_gateway_source().replace(
+        'sourceRef="signal_won" targetRef="signal_end"',
+        'sourceRef="signal_won" targetRef="wait_race"',
+    )
+    definition = _deploy(session, user_id, source=source)
+    receiver = _start(session, definition, user_id, "Fulfilment")
+    sender = _start(session, definition, user_id, "Order")
+    receiver_id, definition_id = receiver.id, definition.id
+    if enqueue == "before_wait":
+        _complete(session, sender, user_id)
+    _complete(session, receiver, user_id)
+    if enqueue in {"while_waiting", "legacy"}:
+        _complete(session, sender, user_id)
+    if enqueue == "legacy":
+        (job,) = _jobs(session)
+        job.payload_json = {
+            name: value
+            for name, value in job.payload_json.items()
+            if name != "gateway_activations"
+        }
+    api.publish_signal(
+        session,
+        tenant_id="orders",
+        signal_name="Notice",
+        user_id=user_id,
+        occurrence_id="first-activation",
+        published_at=NOW,
+    )
+    deliveries = api.run_signal_deliveries(session, tenant_id="orders", now=NOW)
+    assert [delivery.status for delivery in deliveries] == ["delivered"]
+    if enqueue == "after_win":
+        _complete(session, sender, user_id)
+    session.commit()
+
+    with Session(session.get_bind()) as fresh:
+        receiver = fresh.get(ProcessInstanceModel, receiver_id)
+        _complete(fresh, receiver, user_id)
+        assert receiver.status == "waiting"
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+        assert _jobs(fresh) == []
+        assert fresh.get(ProcessInstanceModel, receiver_id).status == "waiting"
+        assert api.get_pending_tasks(fresh, tenant_id="orders", user_id=user_id) == []
+        definition = fresh.get(BpmnProcessDefinitionModel, definition_id)
+        new_sender = _start(fresh, definition, user_id, "Order")
+        _complete(fresh, new_sender, user_id)
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert api.run_due_scheduler_jobs(fresh, tenant_id="orders", now=NOW) == 1
+        assert _jobs(fresh) == []
+        pending = api.get_pending_tasks(fresh, tenant_id="orders", user_id=user_id)
+        assert [
+            task.task_name
+            for task in pending
+            if task.process_instance_id == receiver_id
+        ] == ["message_won"]
+
+
+def test_early_gateway_message_waits_for_first_activation(session):
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=_signal_gateway_source())
+    receiver = _start(session, definition, user_id, "Fulfilment")
+    sender = _start(session, definition, user_id, "Order")
+    _complete(session, sender, user_id)
+    assert api.run_due_scheduler_jobs(session, tenant_id="orders", now=NOW) == 0
+    assert _jobs(session)[0].payload_json["delivery_status"] == "waiting_for_recipient"
+    _complete(session, receiver, user_id)
+    assert (
+        api.run_due_scheduler_jobs(
+            session, tenant_id="orders", now=NOW + timedelta(seconds=5)
+        )
+        == 1
+    )
+    assert _jobs(session) == []
+    assert [
+        task.task_name
+        for task in api.get_pending_tasks(session, tenant_id="orders", user_id=user_id)
+    ] == ["message_won"]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_gateway_message_retries_while_its_activation_is_suspended_or_ambiguous(
+    session, ambiguous
+):
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=_signal_gateway_source())
+    recipient = _start(session, definition, user_id, "Fulfilment")
+    _complete(session, recipient, user_id)
+    if ambiguous:
+        other = _start(session, definition, user_id, "Fulfilment")
+        _complete(session, other, user_id)
+    sender = _start(session, definition, user_id, "Order")
+    _complete(session, sender, user_id)
+
+    if ambiguous:
+        assert api.run_due_scheduler_jobs(session, tenant_id="orders", now=NOW) == 0
+        assert (
+            _jobs(session)[0].payload_json["delivery_status"] == "ambiguous_recipient"
+        )
+        api.execute_command(
+            session, api.SuspendProcessInstanceCommand("orders", other.id, user_id)
+        )
+    else:
+        api.execute_command(
+            session, api.SuspendProcessInstanceCommand("orders", recipient.id, user_id)
+        )
+        assert api.run_due_scheduler_jobs(session, tenant_id="orders", now=NOW) == 0
+        assert (
+            _jobs(session)[0].payload_json["delivery_status"] == "waiting_for_recipient"
+        )
+        api.execute_command(
+            session, api.ResumeProcessInstanceCommand("orders", recipient.id, user_id)
+        )
+
+    assert (
+        api.run_due_scheduler_jobs(
+            session, tenant_id="orders", now=NOW + timedelta(seconds=5)
+        )
+        == 1
+    )
+    assert _jobs(session) == []
+    pending = api.get_pending_tasks(session, tenant_id="orders", user_id=user_id)
+    assert [(task.process_instance_id, task.task_name) for task in pending] == [
+        (recipient.id, "message_won")
+    ]
 
 
 def test_gateway_restores_exact_message_output_after_selection():

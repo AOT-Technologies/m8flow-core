@@ -15,9 +15,11 @@ from SpiffWorkflow.bpmn.specs.event_definitions.timer import TimerEventDefinitio
 from SpiffWorkflow.util.task import TaskState
 
 from m8flow_core.errors import ValidationError
+from m8flow_core.services.collaboration_events import CollaborationCatchDefinition
 from m8flow_core.services.collaborations import _local_ref, _parse_xml
 
 _BPMN = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
+COLLABORATION_GATEWAY_ENTERED = "m8f_collaboration_gateway_entered"
 
 
 def validate_event_gateway_source(source: bytes) -> None:
@@ -75,6 +77,11 @@ class RuntimeEventBasedGateway(EventBasedGateway):
             super().catch(my_task, event)
 
     def _update_hook(self, my_task: Any) -> Any:
+        if my_task.workflow.parent_workflow is None and any(
+            isinstance(definition, CollaborationCatchDefinition)
+            for definition in self.event_definition.event_definitions
+        ):
+            my_task.internal_data[COLLABORATION_GATEWAY_ENTERED] = True
         # Once an event is consumed, checking a now-due timer must not add a
         # second winner to Spiff's MultipleEventDefinition.
         if my_task.internal_data.get("seen_events"):

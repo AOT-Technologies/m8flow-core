@@ -673,7 +673,9 @@ count includes each scheduling and execution job that was completed.
 | `tenant_id` | Runs only this tenant's jobs |
 
 Returns the number of due jobs processed. A collaboration message deferred
-while it waits for a unique recipient is counted when delivered.
+while it waits for a unique recipient is counted when delivered. A queued
+message for a resolved event-based gateway activation is counted when the
+scheduler discards it.
 
 Raises:
 

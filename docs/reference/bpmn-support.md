@@ -96,9 +96,12 @@ boundary, are preserved as metadata.
   BPMN diagram. The message flow targets the exact catch even when multiple
   messages have the same display name.
 - The first event consumed by the runtime wins. Competing branches are cancelled
-  and their signal subscriptions and timer waits are retired.
+  and their signal subscriptions and timer waits are retired. The scheduler
+  discards queued messages for a resolved activation.
 - Late signals, timers, and modeled messages cannot reopen the resolved gateway,
-  including after a restart. Signals from another tenant cannot affect the race.
+  including when a process loops back to it after a restart. An early modeled
+  message can wait for the first activation. A fresh message can target a later
+  activation once it is waiting. Signals from another tenant cannot affect the race.
 - If timer processing is delayed, a signal published after the timer's due time
   can still win when consumed first. Once the timer is consumed, a later signal
   cannot change the selected branch. Occurrence timestamps do not select the

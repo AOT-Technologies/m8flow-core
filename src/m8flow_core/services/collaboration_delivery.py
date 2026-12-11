@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -13,7 +14,9 @@ from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import (
     BoundaryEvent,
     IntermediateCatchEvent,
 )
+from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
+from SpiffWorkflow.task import Task
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -26,6 +29,8 @@ from m8flow_core.models.process_instance import (
 from m8flow_core.models.process_instance_event import ProcessLifecycleEventType
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.services.collaboration_events import CollaborationCatchDefinition
+from m8flow_core.services.collaborations import collaboration_gateway_targets
+from m8flow_core.services.event_gateway_runtime import COLLABORATION_GATEWAY_ENTERED
 from m8flow_core.services.message_registry import (
     scope_accepts_event_subprocess,
     scope_data,
@@ -48,6 +53,44 @@ from m8flow_core.services.workflow_runtime import (
     _service_task_execution_context,
     _start_collaboration_participant,
 )
+
+_DELIVERABLE = (
+    ProcessInstanceStatus.waiting,
+    ProcessInstanceStatus.user_input_required,
+    ProcessInstanceStatus.running,
+)
+_GATEWAY_PENDING_STATUSES = (
+    *_DELIVERABLE,
+    ProcessInstanceStatus.suspended,
+    ProcessInstanceStatus.error,
+    ProcessInstanceStatus.not_started,
+)
+
+type Recipient = tuple[ProcessInstanceModel, BpmnWorkflow, Any, Any]
+type GatewayActivations = dict[str, list[str]]
+
+
+def capture_gateway_activations(
+    session: Session, sender: ProcessInstanceModel, route: dict[str, Any]
+) -> GatewayActivations:
+    matches, _ = _find_gateway_recipients(
+        session,
+        tenant_id=sender.m8f_tenant_id,
+        definition_id=sender.bpmn_process_definition_id,
+        version_id=sender.bpmn_version_id,
+        key=sender.collaboration_correlation_key,
+        route=route,
+        activations={},
+        first_only=False,
+    )
+    return _activation_ids(matches)
+
+
+def _activation_ids(matches: list[Recipient]) -> GatewayActivations:
+    activations: GatewayActivations = {}
+    for instance, _, task, _ in matches:
+        activations.setdefault(str(instance.id), []).append(str(task.id))
+    return activations
 
 
 def execute_collaboration_message_job(
@@ -110,15 +153,49 @@ def execute_collaboration_message_job(
                 started_at=occurred_at,
             )
         else:
-            diagnostic = _deliver_to_waiting_instance(
-                session,
-                tenant_id=tenant_id,
-                definition_id=definition_id,
-                version_id=version_id,
-                key=key,
-                route=route,
-                occurred_at=occurred_at,
+            gateway_route = route["target_kind"] == "catch" and (
+                "gateway_activations" in payload
+                or (route["target_process_id"], route["target_ref"])
+                in collaboration_gateway_targets(definition.source_bpmn_xml)
             )
+            if gateway_route:
+                activations = payload.get("gateway_activations", {})
+                possible, may_wait = _find_gateway_recipients(
+                    session,
+                    tenant_id=tenant_id,
+                    definition_id=definition_id,
+                    version_id=version_id,
+                    key=key,
+                    route=route,
+                    activations=activations,
+                    first_only=not activations,
+                )
+                ready = [match for match in possible if match[0].status in _DELIVERABLE]
+                if len(ready) == 1:
+                    diagnostic = _deliver_to_recipient(
+                        session, ready[0], route=route, occurred_at=occurred_at
+                    )
+                elif possible or may_wait:
+                    diagnostic = (
+                        "ambiguous_recipient" if ready else "waiting_for_recipient"
+                    )
+                    if possible and not activations:
+                        payload = {
+                            **payload,
+                            "gateway_activations": _activation_ids(possible),
+                        }
+                else:
+                    diagnostic = None  # All eligible activations closed.
+            else:
+                diagnostic = _deliver_to_waiting_instance(
+                    session,
+                    tenant_id=tenant_id,
+                    definition_id=definition_id,
+                    version_id=version_id,
+                    key=key,
+                    route=route,
+                    occurred_at=occurred_at,
+                )
             if diagnostic is not None:
                 job.payload_json = {**payload, "delivery_status": diagnostic}
                 job.run_at = occurred_at + timedelta(seconds=5)
@@ -130,33 +207,25 @@ def execute_collaboration_message_job(
     return True
 
 
-def _deliver_to_waiting_instance(
+def _target_workflows(
     session: Session,
     *,
     tenant_id: str,
-    definition_id: int,
-    version_id: int,
-    key: str,
-    route: dict[str, Any],
-    occurred_at: datetime,
-) -> str | None:
-    matches = []
-    candidates = session.scalars(
-        select(ProcessInstanceModel).where(
-            ProcessInstanceModel.m8f_tenant_id == tenant_id,
-            ProcessInstanceModel.bpmn_process_definition_id == definition_id,
-            ProcessInstanceModel.bpmn_version_id == version_id,
-            ProcessInstanceModel.collaboration_correlation_key == key,
-            ProcessInstanceModel.status.in_(
-                (
-                    ProcessInstanceStatus.waiting.value,
-                    ProcessInstanceStatus.user_input_required.value,
-                    ProcessInstanceStatus.running.value,
-                )
-            ),
-        )
+    definition_id: int | None,
+    version_id: int | None,
+    key: str | None,
+    process_id: str,
+    statuses: tuple[ProcessInstanceStatus, ...] | None,
+) -> Iterator[tuple[ProcessInstanceModel, BpmnWorkflow]]:
+    query = select(ProcessInstanceModel).where(
+        ProcessInstanceModel.m8f_tenant_id == tenant_id,
+        ProcessInstanceModel.bpmn_process_definition_id == definition_id,
+        ProcessInstanceModel.bpmn_version_id == version_id,
+        ProcessInstanceModel.collaboration_correlation_key == key,
     )
-    for instance in candidates:
+    if statuses is not None:
+        query = query.where(ProcessInstanceModel.status.in_(statuses))
+    for instance in session.scalars(query):
         # Check exact equality even on databases with case-insensitive collation.
         if instance.collaboration_correlation_key != key:
             continue
@@ -172,8 +241,110 @@ def _deliver_to_waiting_instance(
                 process_definition_id=definition_id,
             ),
         )
-        if workflow.spec.name != route["target_process_id"]:
+        if workflow.spec.name == process_id:
+            yield instance, workflow
+
+
+def _gateway_branches(
+    workflow: BpmnWorkflow, catch_id: str
+) -> Iterator[tuple[list[Task], MessageEventDefinition]]:
+    for spec in workflow.spec.task_specs.values():
+        if not isinstance(spec, EventBasedGateway):
             continue
+        for output, definition in zip(
+            spec.outputs, spec.event_definition.event_definitions, strict=True
+        ):
+            if output.name == catch_id and isinstance(
+                definition, MessageEventDefinition
+            ):
+                tasks = [
+                    task
+                    for task in workflow.get_tasks(spec_name=spec.name)
+                    if task.workflow is workflow
+                ]
+                yield tasks, definition
+                break
+
+
+def _closed_gateway(task: Task) -> bool:
+    return (
+        task.state in (TaskState.READY, TaskState.STARTED, TaskState.COMPLETED)
+        or bool(task.internal_data.get("seen_events"))
+        or (
+            task.state == TaskState.CANCELLED
+            and (
+                task.internal_data.get(COLLABORATION_GATEWAY_ENTERED)
+                or bool(task.internal_data.get("m8f_signal_activation"))
+            )
+        )
+    )
+
+
+def _find_gateway_recipients(
+    session: Session,
+    *,
+    tenant_id: str,
+    definition_id: int | None,
+    version_id: int | None,
+    key: str | None,
+    route: dict[str, Any],
+    activations: GatewayActivations,
+    first_only: bool,
+) -> tuple[list[Recipient], bool]:
+    matches: list[Recipient] = []
+    resolved = bool(activations)
+    may_wait_for_first = False
+    for instance, workflow in _target_workflows(
+        session,
+        tenant_id=tenant_id,
+        definition_id=definition_id,
+        version_id=version_id,
+        key=key,
+        process_id=route["target_process_id"],
+        statuses=None if first_only else _GATEWAY_PENDING_STATUSES,
+    ):
+        expected = activations.get(str(instance.id), [])
+        if activations and not expected:
+            continue
+        for tasks, definition in _gateway_branches(workflow, route["target_ref"]):
+            # An unbound message may wait for the first activation. A completed
+            # activation in the task tree prevents it from leaking into a loop.
+            if first_only and any(_closed_gateway(task) for task in tasks):
+                resolved = True
+                continue
+            if instance.status not in _GATEWAY_PENDING_STATUSES:
+                continue
+            may_wait_for_first |= first_only
+            for task in tasks:
+                if (
+                    task.state == TaskState.WAITING
+                    and not _closed_gateway(task)
+                    and (not activations or str(task.id) in expected)
+                ):
+                    matches.append((instance, workflow, task, definition))
+    return matches, may_wait_for_first or not resolved
+
+
+def _deliver_to_waiting_instance(
+    session: Session,
+    *,
+    tenant_id: str,
+    definition_id: int,
+    version_id: int,
+    key: str,
+    route: dict[str, Any],
+    occurred_at: datetime,
+) -> str | None:
+    matches: list[Recipient] = []
+    for instance, workflow in _target_workflows(
+        session,
+        tenant_id=tenant_id,
+        definition_id=definition_id,
+        version_id=version_id,
+        key=key,
+        process_id=route["target_process_id"],
+        statuses=_DELIVERABLE,
+    ):
         if route["target_kind"] == "event_subprocess":
             recipients: list[Any] = [
                 ((name, start), start.event_definition)
@@ -195,17 +366,6 @@ def _deliver_to_waiting_instance(
                     continue
                 definition = getattr(task.task_spec, "event_definition", None)
                 if (
-                    isinstance(task.task_spec, EventBasedGateway)
-                    and definition is not None
-                    and route["target_kind"] != "boundary"
-                ):
-                    for index, output in enumerate(task.task_spec.outputs):
-                        if output.name == route["target_ref"]:
-                            definition = definition.event_definitions[index]
-                            if isinstance(definition, MessageEventDefinition):
-                                recipients.append((task, definition))
-                            break
-                elif (
                     task.task_spec.name == route["target_ref"]
                     and isinstance(task.task_spec, catch_type)
                     and isinstance(definition, CollaborationCatchDefinition)
@@ -218,7 +378,16 @@ def _deliver_to_waiting_instance(
     if not matches:
         return "waiting_for_recipient"
 
-    instance, workflow, task, definition = matches[0]
+    return _deliver_to_recipient(
+        session, matches[0], route=route, occurred_at=occurred_at
+    )
+
+
+def _deliver_to_recipient(
+    session: Session, match: Recipient, *, route: dict[str, Any], occurred_at: datetime
+) -> str | None:
+    instance, workflow, task, definition = match
+    tenant_id = instance.m8f_tenant_id
     if route["target_kind"] == "event_subprocess":
         name, start = task
         task = trigger_event_subprocess(
