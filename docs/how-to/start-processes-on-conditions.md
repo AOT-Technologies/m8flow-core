@@ -83,7 +83,8 @@ result = api.write_process_model_facts(
 Values written together are evaluated together. Unchanged values do nothing.
 A write with a key evaluates only keyed starts, and a write without one only
 unkeyed starts. Repeating a `delivery_id` returns the first write's result with
-`replayed=True`, even when the two writes run concurrently.
+`replayed=True`, even when the two writes run concurrently or the model's key
+setup changed in between.
 
 `result.starts` has one entry per start event evaluated, with `action` set to
 `queued`, `held`, `rearmed`, `none`, `waiting_for_facts` (a fact the condition

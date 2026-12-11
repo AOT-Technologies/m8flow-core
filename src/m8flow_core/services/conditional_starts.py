@@ -342,7 +342,8 @@ def write_process_model_facts(
     facts never fires on a half-written pair. Unchanged values do nothing.
     Only starts whose key mode matches the write are evaluated: a keyed write
     never fires an unkeyed start, nor the reverse. Repeating a ``delivery_id``
-    returns the first write's result, also when the two run concurrently.
+    returns the first write's result, also when the two run concurrently or
+    the model's key setup changed in between.
     """
     timestamp = _timestamp(timestamp)
     if source not in FACT_SOURCES:
@@ -354,6 +355,11 @@ def write_process_model_facts(
         delivery_id = _text(delivery_id, "Delivery id")
 
     active = _active_starts(session, tenant_id, model, lock=True)
+    if delivery_id is not None:
+        # A repeat replays even if the model's key setup changed since.
+        replay = _replay(session, tenant_id, model, delivery_id)
+        if replay is not None:
+            return replay
     _check_key(active, fact_key)
     entry: dict[str, Any] = {
         "m8f_tenant_id": tenant_id,
@@ -461,15 +467,31 @@ def _claim_delivery(
             claimed = None
     if claimed is not None:
         return session.get_one(model, claimed)
-    replay = session.scalar(
-        select(model).where(
-            model.m8f_tenant_id == entry["m8f_tenant_id"],
-            model.process_model_identifier == entry["process_model_identifier"],
-            model.delivery_id == entry["delivery_id"],
-        )
+    replay = _replay(
+        session,
+        entry["m8f_tenant_id"],
+        entry["process_model_identifier"],
+        entry["delivery_id"],
     )
     if replay is None:
         raise ValidationError(f"Delivery {entry['delivery_id']!r} could not be claimed")
+    return replay
+
+
+def _replay(
+    session: Session, tenant_id: str, model: str, delivery_id: str
+) -> FactWriteResult | None:
+    """The result of the write that holds this delivery id, if any."""
+    log = ProcessModelFactLogModel
+    replay = session.scalar(
+        select(log).where(
+            log.m8f_tenant_id == tenant_id,
+            log.process_model_identifier == model,
+            log.delivery_id == delivery_id,
+        )
+    )
+    if replay is None:
+        return None
     return FactWriteResult(
         changed=sorted(replay.changes_json),
         starts=list(replay.outcome_json),
