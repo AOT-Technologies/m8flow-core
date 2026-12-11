@@ -57,6 +57,50 @@ def test_camunda_nearest_weekday_modifier_is_supported() -> None:
     ) == datetime(2026, 2, 16, 9, 0, 0, tzinfo=UTC)
 
 
+@pytest.mark.parametrize(
+    ("expression", "after", "expected"),
+    [
+        # The first of January 2022 was Saturday; 1W must not cross backward
+        # into the previous month.
+        (
+            "0 0 9 1W * ?",
+            datetime(2022, 1, 1, tzinfo=UTC),
+            datetime(2022, 1, 3, 9, tzinfo=UTC),
+        ),
+        # The last day of January 2026 was Saturday; 31W selects Friday 30th.
+        (
+            "0 0 9 31W * ?",
+            datetime(2026, 1, 1, tzinfo=UTC),
+            datetime(2026, 1, 30, 9, tzinfo=UTC),
+        ),
+    ],
+)
+def test_camunda_nearest_weekday_modifier_stays_within_month(
+    expression: str, after: datetime, expected: datetime
+) -> None:
+    assert next_cron_datetime(expression, after) == expected
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [
+        (datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 30, 9, tzinfo=UTC)),
+        (datetime(2027, 1, 1, tzinfo=UTC), datetime(2027, 1, 29, 9, tzinfo=UTC)),
+    ],
+)
+def test_camunda_last_weekday_modifier_is_supported(
+    after: datetime, expected: datetime
+) -> None:
+    assert next_cron_datetime("0 0 9 LW * ?", after) == expected
+
+    # If the adjusted day has passed, skip to the following month's last
+    # weekday instead of returning the preceding Friday in the past.
+    assert next_cron_datetime(
+        "0 0 9 LW * ?",
+        datetime(2026, 1, 30, 10, tzinfo=UTC),
+    ) == datetime(2026, 2, 27, 9, tzinfo=UTC)
+
+
 def test_cron_optional_year_field_supports_camunda_year_range() -> None:
     assert next_cron_datetime(
         "0 0 0 1 1 ? 2199",
@@ -94,6 +138,8 @@ def test_cron_recurrence_advances_from_due_occurrence_after_delayed_poll() -> No
         "0 0 0 1 1 ? 2028L",  # unsupported year modifier
         "0 0 9 1,? * *",  # invalid/question modifier placement
         "0 0 9 ? * 6L",  # unsupported last-weekday modifier
+        "0 0 9 1 * MON",  # day-of-month and day-of-week both specified
+        "0 0 9 ? * MON#1,FRI#3",  # multiple '#' expressions in one field
         "@daily",  # unsupported cron macro
     ],
 )

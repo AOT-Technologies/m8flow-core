@@ -410,6 +410,9 @@ def _initialize_process_instance_from_timer_start_definition(
             process_definition_id=process_definition.id,
         ),
     )
+    workflow._m8f_timer_start_occurrence_task_spec_name = (  # type: ignore[attr-defined]
+        timer_start_task_spec_name
+    )
     _seed_runtime_definitions(
         session,
         tenant_id=tenant_id,

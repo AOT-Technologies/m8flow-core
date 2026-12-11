@@ -7,9 +7,10 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from bisect import bisect_right
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from croniter import CroniterBadDateError, CroniterError, croniter  # type: ignore[import-untyped]
 from SpiffWorkflow.bpmn.specs.event_definitions.timer import CycleTimerEventDefinition
@@ -37,20 +38,22 @@ def normalize_cron_expression(expression: str) -> str:
             "Cron timeCycle must have six required fields and an optional year field"
         )
 
-    if fields[4] == "?":
-        fields[4] = "*"
-    elif "?" in fields[4]:
+    if fields[3] != "?" and fields[5] != "?":
+        raise ValidationError(
+            "Cron requires '?' in the day-of-month or day-of-week field"
+        )
+
+    if fields[4] != "?" and "?" in fields[4]:
         raise ValidationError(
             "Cron '?' is only supported as a whole day-of-month field"
         )
 
-    if fields[5] == "?":
-        fields[5] = "*"
-    elif "?" in fields[5]:
+    if fields[5] != "?" and "?" in fields[5]:
         raise ValidationError("Cron '?' is only supported as a whole day-of-week field")
 
-    fields[5] = _normalize_weekdays(fields[5])
-    base = " ".join(fields[:6])
+    if fields[5] != "?":
+        fields[5] = _normalize_weekdays(fields[5])
+    base = _croniter_expression(fields)
     if not croniter.is_valid(base, second_at_beginning=True):
         raise ValidationError(
             f"Invalid or unsupported Camunda cron expression: {normalized!r}"
@@ -64,8 +67,36 @@ def is_cron_expression(expression: str) -> bool:
     """Recognize cron-shaped static values without consuming script expressions."""
     value = expression.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-        value = value[1:-1].strip()
+        candidate = value[1:-1].strip()
+        # An outer quote pair around a cron literal is common in BPMN
+        # expressions. A conditional expression can also begin and end with
+        # quotes, though; its branch literals remain inside the candidate.
+        if "'" in candidate or '"' in candidate:
+            return False
+        value = candidate
+
     fields = value.split()
+    if not fields:
+        return False
+    try:
+        ast.parse(value, mode="eval")
+    except (SyntaxError, ValueError):
+        pass
+    else:
+        # Cron fields are not valid Python expressions, while BPMN timeCycle
+        # expressions can use operators that also appear in cron fields, such
+        # as ``*``. Recognize valid expressions before applying cron heuristics.
+        return False
+
+    has_expression_syntax = any(
+        character in value for character in "()=:+[]{}"
+    ) or bool(re.search(r"\b(if|else|and|or|not|is|in|True|False|None)\b", value))
+    # BPMN timeCycle values can be expressions whose first token happens to
+    # look like a cron field (for example, ``0 if flag else 'R/PT5M'``).
+    # Expression syntax takes precedence so Spiff can evaluate those values.
+    if has_expression_syntax:
+        return False
+
     return (
         value.startswith("@")
         or len(fields) in (6, 7)
@@ -80,7 +111,8 @@ def next_cron_datetime(expression: str, after: datetime) -> datetime | None:
     """
     normalized = normalize_cron_expression(expression)
     fields = normalized.split()
-    base = " ".join(fields[:6])
+    base = _croniter_expression(fields)
+    last_weekday = fields[3] == "LW"
     years = _parse_years(fields[6]) if len(fields) == 7 else None
     reference = after.astimezone(UTC) if after.tzinfo else after.replace(tzinfo=UTC)
 
@@ -100,7 +132,14 @@ def next_cron_datetime(expression: str, after: datetime) -> datetime | None:
             candidate = candidate_value
             candidate = candidate.astimezone(UTC)
             if years is None or candidate.year in years:
-                return candidate
+                if last_weekday:
+                    if candidate.weekday() == 5:
+                        candidate -= timedelta(days=1)
+                    elif candidate.weekday() == 6:
+                        candidate -= timedelta(days=2)
+                if candidate > reference:
+                    return candidate
+                continue
             next_index = bisect_right(sorted(years), candidate.year)
             allowed = sorted(years)
             if next_index == len(allowed):
@@ -126,23 +165,55 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _croniter_expression(fields: list[str]) -> str:
+    """Translate Camunda-only day forms for croniter validation/calculation."""
+    croniter_fields = fields[:6]
+    for index in (3, 5):
+        if croniter_fields[index] == "?":
+            croniter_fields[index] = "*"
+    if croniter_fields[3] == "LW":
+        croniter_fields[3] = "L"
+    return " ".join(croniter_fields)
+
+
 class CronCycleTimerEventDefinition(CycleTimerEventDefinition):
     """Spiff recurring timer backed by a persisted Camunda cron expression."""
 
     def cycle_complete(self, my_task: object) -> bool:
         event_value = my_task._get_internal_data("event_value")  # type: ignore[attr-defined]
+        if isinstance(event_value, dict) and event_value.get("cycles") == 0:
+            my_task.internal_data.pop("event_value", None)  # type: ignore[attr-defined]
+            my_task.internal_data["event_fired"] = True  # type: ignore[attr-defined]
+            return False
+
+        occurrence_only = False
         if event_value is None:
             next_at = next_cron_datetime(self.expression, utc_now())
             if next_at is None:
-                raise ValidationError(
-                    f"Cron timeCycle {self.expression!r} has no future occurrence"
+                task_workflow = getattr(my_task, "workflow", None)
+                top_workflow = getattr(task_workflow, "top_workflow", task_workflow)
+                occurrence_start_name = getattr(
+                    top_workflow,
+                    "_m8f_timer_start_occurrence_task_spec_name",
+                    None,
                 )
+                task_spec = getattr(my_task, "task_spec", None)
+                if getattr(task_spec, "name", None) != occurrence_start_name:
+                    raise ValidationError(
+                        f"Cron timeCycle {self.expression!r} has no future occurrence"
+                    )
+                # A final scheduled occurrence still needs the start task
+                # primed before the runtime forces that occurrence due.
+                next_at = datetime.max.replace(tzinfo=UTC)
+                occurrence_only = True
             event_value = {
                 "cycles": -1,
                 "cron": normalize_cron_expression(self.expression),
                 "next": next_at.isoformat(),
                 "timezone": "UTC",
             }
+            if occurrence_only:
+                event_value["timer_start_occurrence_once"] = True
 
         next_value = event_value.get("next")
         if not isinstance(next_value, str):
@@ -153,16 +224,23 @@ class CronCycleTimerEventDefinition(CycleTimerEventDefinition):
 
         ready = next_at <= utc_now()
         if ready:
-            following_at = next_cron_datetime(self.expression, next_at)
-            event_value["cycles"] = -1 if following_at is not None else 0
-            if following_at is not None:
-                event_value["next"] = following_at.isoformat()
+            if event_value.get("timer_start_occurrence_once"):
+                event_value["cycles"] = 0
+            else:
+                following_at = next_cron_datetime(self.expression, next_at)
+                event_value["cycles"] = -1 if following_at is not None else 0
+                if following_at is not None:
+                    event_value["next"] = following_at.isoformat()
         my_task._set_internal_data(event_value=event_value)  # type: ignore[attr-defined]
         return ready
 
 
 def _normalize_weekdays(field: str) -> str:
     """Convert Camunda/Quartz 1=Sunday..7=Saturday to croniter weekday names."""
+    if "#" in field and "," in field:
+        raise ValidationError(
+            "Cron day-of-week '#' syntax cannot be combined with a list"
+        )
 
     def weekday(value: str) -> str:
         if value.isdigit():
