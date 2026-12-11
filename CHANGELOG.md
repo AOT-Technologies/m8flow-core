@@ -69,6 +69,17 @@ and what each version part means.
 
 ### Added
 
+- Conditional start events. A process whose only start events are
+  conditional is started from its start data (`submission_metadata`): the
+  conditions are checked before the instance is created, an unset variable
+  counts as false, and data that meets no condition raises the new
+  `StartConditionNotMetError` without creating an instance. With several
+  conditional starts the process starts when any condition holds; the others
+  are cancelled, and a condition that fails to evaluate raises
+  `ValidationError`. Surrounding whitespace in a condition is ignored.
+  Previously the
+  start raised a raw SpiffWorkflow error and left an orphan instance, or left
+  the instance waiting forever on a false condition.
 - Standard BPMN call-activity input and output data associations with isolated
   directional mappings, persisted across child waits. Directions without
   associations retain the transitional implicit variable behavior; migration

@@ -70,6 +70,7 @@ from m8flow_core.errors import (
     MessageDeliveryConflictError,
     NotFoundError,
     ServiceTaskExecutionError,
+    StartConditionNotMetError,
     ValidationError,
 )
 from m8flow_core.models.compensation import CompensationStatus
@@ -349,6 +350,7 @@ __all__ = [
     "ServiceTaskRegistryFactory",
     "ServiceTaskRequest",
     "ServiceTaskResult",
+    "StartConditionNotMetError",
     "SuspendProcessInstanceCommand",
     "TASK_CLAIM_COMMAND",
     "TASK_COMPLETE_COMMAND",

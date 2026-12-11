@@ -103,6 +103,7 @@ EXPECTED_PUBLIC_API = frozenset(
         "ServiceTaskRegistryFactory",
         "ServiceTaskRequest",
         "ServiceTaskResult",
+        "StartConditionNotMetError",
         "TaskEventType",
         # Dispatchers
         "authorization_policy_scope",

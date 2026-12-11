@@ -18,6 +18,9 @@ from uuid import UUID, uuid4
 from defusedxml import ElementTree
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.specs.control import StartEventSplit
+from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
+    ConditionalEventDefinition,
+)
 from SpiffWorkflow.bpmn.specs.event_definitions.item_aware_event import (
     ErrorEventDefinition,
 )
@@ -41,6 +44,7 @@ from m8flow_core.errors import (
     InvalidStateError,
     NotFoundError,
     ServiceTaskExecutionError,
+    StartConditionNotMetError,
     ValidationError,
 )
 from m8flow_core.models.bpmn_process import BpmnProcessModel
@@ -76,6 +80,7 @@ from m8flow_core.services.call_activities import (
     CallActivityContext,
     CallActivityResolver,
 )
+from m8flow_core.services.call_activity_mappings import BPMN
 from m8flow_core.services.collaboration_events import (
     CollaborationThrowDefinition,
 )
@@ -151,6 +156,9 @@ from m8flow_core.services.workflow_engine import (
 )
 from m8flow_core.services.workflow_engine import (
     _RuntimeSpiffBpmnParser as _RuntimeSpiffBpmnParser,
+)
+from m8flow_core.services.workflow_engine import (
+    _script_environment as _script_environment,
 )
 from m8flow_core.services.workflow_engine import (
     _service_task_execution_context as _service_task_execution_context,
@@ -233,6 +241,7 @@ def initialize_process_instance_workflow(
             process_instance_id=process_instance_id,
         ),
     )
+    _settle_conditional_starts(workflow)
     try:
         _run_workflow_with_service_task_failure_handling(
             session,
@@ -323,6 +332,11 @@ def initialize_process_instance_from_definition(
             )
     if collaboration_correlation_key is not None:
         raise ValidationError("A correlation key requires a collaboration definition")
+    _require_start_condition(
+        _require_source_bpmn_xml(process_definition),
+        bpmn_process_id=bpmn_process_id,
+        submission_metadata=submission_metadata,
+    )
     process_instance, selected_process_id = _prepare_process_instance_from_definition(
         session,
         tenant_id=tenant_id,
@@ -648,6 +662,43 @@ def _cancel_unselected_process_start_events(
             and isinstance(task.task_spec, StartEvent)
             and task.task_spec.name != selected_start_event_name
         ):
+            task.cancel()
+
+
+def _settle_conditional_starts(workflow: BpmnWorkflow) -> None:
+    """Cancel the conditional starts that do not hold before the instance runs.
+
+    Applies when every start event of the process is conditional, the case the
+    start-condition precheck guards. Spiff would otherwise evaluate every start,
+    fail on a variable only another start uses, and leave false starts waiting
+    to fire mid-run. An unset variable counts as false, as in the precheck.
+    """
+    starts = [
+        spec
+        for spec in workflow.spec.task_specs.values()
+        if isinstance(spec, StartEvent)
+    ]
+    if not starts or not all(
+        isinstance(spec.event_definition, ConditionalEventDefinition) for spec in starts
+    ):
+        return
+    # Run only the bootstrap node: running the StartEventSplit would make Spiff
+    # evaluate every start.
+    if workflow.task_tree.state == TaskState.READY:
+        workflow.task_tree.run()
+    environment = workflow.script_engine.environment
+    for task in workflow.get_tasks(state=TaskState.NOT_FINISHED_MASK):
+        if task.workflow is not workflow or not isinstance(task.task_spec, StartEvent):
+            continue
+        try:
+            holds = environment.evaluate(
+                task.task_spec.event_definition.expression,
+                dict(task.data),
+                dict(workflow.data),
+            )
+        except NameError:
+            holds = False
+        if not holds:
             task.cancel()
 
 
@@ -1810,6 +1861,68 @@ def _select_process_identifier(
             f"BPMN process id {bpmn_process_id!r} was not found in the definition"
         )
     return bpmn_process_id
+
+
+def _require_start_condition(
+    bpmn_xml: str | bytes,
+    *,
+    bpmn_process_id: str | None,
+    submission_metadata: Mapping[str, Any] | None,
+) -> None:
+    """Refuse to start a conditional-only process whose conditions are all false.
+
+    Runs before the instance row exists, so a start that would fail on an unset
+    variable, or wait forever on a false condition, creates nothing. The data is
+    the start metadata as the workflow will see it. An unset variable counts as
+    false, as it does for conditional event subprocesses.
+    """
+    source = _coerce_xml_bytes(bpmn_xml)
+    if b"conditionalEventDefinition" not in source:
+        return
+    process_id = _select_process_identifier(source, bpmn_process_id=bpmn_process_id)
+    root = ElementTree.fromstring(source)
+    process = next(
+        (node for node in root.iter(f"{BPMN}process") if node.get("id") == process_id),
+        None,
+    )
+    if process is None:
+        return
+    conditions: list[str] = []
+    for start in process.findall(f"{BPMN}startEvent"):
+        definitions = [
+            child for child in start if child.tag.endswith("EventDefinition")
+        ]
+        if (
+            len(definitions) != 1
+            or definitions[0].tag != f"{BPMN}conditionalEventDefinition"
+        ):
+            return
+        conditions.append((definitions[0].findtext(f"{BPMN}condition") or "").strip())
+    if not conditions:
+        return
+    data = {
+        key: _coerce_metadata_value(str(value))
+        for key, value in (submission_metadata or {}).items()
+    }
+    environment = _script_environment()
+    holds = False
+    # Every condition is evaluated, so a broken one is reported even when
+    # another holds: Spiff evaluates them all once the instance runs.
+    for expression in conditions:
+        try:
+            holds = bool(environment.evaluate(expression, dict(data))) or holds
+        except NameError:
+            continue
+        except Exception as exc:
+            raise ValidationError(
+                f"Error evaluating start condition {expression!r}: {exc}"
+            ) from exc
+    if holds:
+        return
+    raise StartConditionNotMetError(
+        "This process starts when its condition is met; the supplied data does "
+        "not meet it, so no instance was started"
+    )
 
 
 def _persist_workflow_state(

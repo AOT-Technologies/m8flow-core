@@ -283,6 +283,10 @@ Raises:
   ambiguous, or the collaboration correlation key is invalid.
 - `NotFoundError` if a selected process ID is outside the executable participants.
 - `InvalidStateError` if a collaboration participant has no matching explicit start.
+- `StartConditionNotMetError` if every start event of the process is conditional
+  and the `submission_metadata` meets none of the conditions. An unset variable
+  counts as false. No instance is created. A condition that fails to evaluate
+  for another reason raises `ValidationError`.
 - `ServiceTaskExecutionError` if the workflow reaches a service task and the
   connector fails.
 - `CallActivityResolutionError` if a called process is missing, ambiguous, or
@@ -821,6 +825,7 @@ a built-in exception, so you can catch either:
 BpmnCoreError
 |- ValidationError            (also ValueError)
 |  |- InvalidStateError       (also ValueError)
+|  |- StartConditionNotMetError (also ValueError)
 |  `- CallActivityResolutionError (also ValueError)
 |- AuthorizationError         (also PermissionError)
 |- NotFoundError              (also LookupError)
@@ -836,6 +841,7 @@ The following table shows when each error is raised:
 | `InvalidStateError` | The entity's state doesn't allow the operation, such as claiming a completed work item or suspending a terminated instance | Task and lifecycle commands |
 | `AuthorizationError` | The user isn't in the tenant, lacks the command permission, isn't a potential owner, or doesn't own the claim | Any call that takes a `user_id` |
 | `NotFoundError` | The entity doesn't exist in the tenant | Any call that loads a user, work item, instance, or definition |
+| `StartConditionNotMetError` | A conditional-only process is started with data that meets none of its start conditions; no instance is created | Initialize from a definition |
 | `CallActivityResolutionError` | A called process is missing, ambiguous, or invalid | Initialize a workflow containing a call activity |
 | `CompensationExecutionError` | A non-connector undo handler failed | Initialize, complete-task, retry, and scheduler calls |
 | `ServiceTaskExecutionError` | A BPMN service task failed in its connector | Initialize, complete-task, retry, and scheduler calls |
