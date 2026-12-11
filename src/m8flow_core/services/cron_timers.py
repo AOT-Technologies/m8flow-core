@@ -337,13 +337,17 @@ def _normalize_weekdays(field: str) -> str:
                     _WEEKDAY_NAMES[value - 1] for value in values[:: int(step)]
                 )
             elif "-" in span:
-                start, end = span.split("-", 1)
-                normalized_terms.append(f"{weekday(start)}-{weekday(end)}/{step}")
+                range_start, range_end = span.split("-", 1)
+                normalized_terms.append(
+                    f"{weekday(range_start)}-{weekday(range_end)}/{step}"
+                )
             else:
                 normalized_terms.append(f"{weekday(span)}/{step}")
         elif "-" in term:
-            start, end = term.split("-", 1)
-            normalized_terms.append(f"{weekday(start)}-{weekday(end)}")
+            range_start, range_end = term.split("-", 1)
+            normalized_terms.append(
+                f"{weekday(range_start)}-{weekday(range_end)}"
+            )
         elif term == "*":
             normalized_terms.append(term)
         else:
