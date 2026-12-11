@@ -345,9 +345,7 @@ def _normalize_weekdays(field: str) -> str:
                 normalized_terms.append(f"{weekday(span)}/{step}")
         elif "-" in term:
             range_start, range_end = term.split("-", 1)
-            normalized_terms.append(
-                f"{weekday(range_start)}-{weekday(range_end)}"
-            )
+            normalized_terms.append(f"{weekday(range_start)}-{weekday(range_end)}")
         elif term == "*":
             normalized_terms.append(term)
         else:
