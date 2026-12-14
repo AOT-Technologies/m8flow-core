@@ -240,6 +240,53 @@ def test_one_signal_triggers_each_matching_start_event_independently(session, ac
     }
 
 
+def test_one_signal_starts_each_active_definition(session, actor):
+    tenant_id = actor[0]
+    definition_ids = []
+    for identifier in ("first_receiver", "second_receiver"):
+        definition = deploy(
+            session,
+            actor,
+            start_model(identifier),
+            identifier,
+            activate_signal_starts=False,
+        )
+        definition_ids.append(definition.id)
+        api.reconcile_signal_start_definitions(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=identifier,
+            definition_ids={definition.id},
+            now=NOW,
+        )
+
+    emitter = start(session, actor, deploy(session, actor, thrower(), "publisher"))
+    assert emitter.status == "complete"
+    session.commit()
+    instances = api.list_process_instances(session, tenant_id=tenant_id)
+    assert [row.id for row in instances] == [emitter.id]
+
+    deliveries = run(session, tenant_id)
+    assert len(deliveries) == 2
+    assert all(delivery.status == "delivered" for delivery in deliveries)
+    assert run(session, tenant_id) == []
+
+    receivers = [
+        row
+        for row in api.list_process_instances(session, tenant_id=tenant_id)
+        if row.id != emitter.id
+    ]
+    assert sorted(row.bpmn_process_definition_id for row in receivers) == sorted(
+        definition_ids
+    )
+    assert {delivery.process_instance_id for delivery in deliveries} == {
+        row.id for row in receivers
+    }
+    for receiver in receivers:
+        assert receiver.status == "complete"
+        assert data(receiver)["started_by_signal"] is True
+
+
 @pytest.fixture()
 def actor(session: Session) -> tuple[str, int]:
     return seed_actor(session, "signals")
@@ -260,7 +307,12 @@ def seed_actor(session: Session, tenant: str) -> tuple[str, int]:
 
 
 def deploy(
-    session: Session, actor: tuple[str, int], xml: str, identifier: str = "model"
+    session: Session,
+    actor: tuple[str, int],
+    xml: str,
+    identifier: str = "model",
+    *,
+    activate_signal_starts: bool = True,
 ):
     return api.execute_command(
         session,
@@ -270,6 +322,7 @@ def deploy(
             user_id=actor[1],
             source_bpmn_xml=xml,
             created_at=NOW,
+            activate_signal_starts=activate_signal_starts,
         ),
     )
 
