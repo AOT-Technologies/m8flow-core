@@ -16,8 +16,16 @@ and what each version part means.
 
 ## [Unreleased]
 
+### Changed
+
+- Documented cron timer-start catch-up behavior: every missed scheduled fire
+  creates its own occurrence and process instance, so a long scheduler outage
+  can leave a backlog.
+
 ### Added
 
+- Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
+  calculation and durable recurrence state.
 - Public persistent Data Store provider contract, tenant/session binding, BPMN
   associations, snapshot serialization, atomic outputs, and stale-write errors.
 
