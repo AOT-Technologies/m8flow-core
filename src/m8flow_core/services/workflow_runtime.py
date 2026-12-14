@@ -1927,6 +1927,14 @@ def _cancel_compensation(
     _persist_workflow_state(
         session, process_instance, workflow, occurred_at=occurred_at
     )
+    # Handler work items may have been created after the instance's relationship
+    # collection was loaded. Close them from the tenant-scoped query as well.
+    _sync_inactive_work_items(
+        session,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+    )
 
 
 def _sync_process_definition_from_workflow(
