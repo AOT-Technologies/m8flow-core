@@ -692,7 +692,8 @@ def _activate_collaboration_start(
     task = starts[0]
     if timer_start and task.state == TaskState.WAITING:
         task.internal_data["event_value"] = _forced_due_timer_event_value(
-            task.internal_data.get("event_value")
+            task.internal_data.get("event_value"),
+            timer_start_occurrence=True,
         )
         task.task_spec._update(task)
     elif start_event_id is not None and not timer_start:
@@ -3040,7 +3041,8 @@ def _force_waiting_timer_start_task_due(
         if not isinstance(internal_data, MutableMapping):
             raise ValidationError("Waiting timer start task is missing internal data")
         internal_data["event_value"] = _forced_due_timer_event_value(
-            internal_data.get("event_value")
+            internal_data.get("event_value"),
+            timer_start_occurrence=True,
         )
         return True
 
@@ -3063,12 +3065,18 @@ def _workflow_has_progressed_past_timer_start(
     )
 
 
-def _forced_due_timer_event_value(event_value: object) -> str | dict[str, Any]:
+def _forced_due_timer_event_value(
+    event_value: object,
+    *,
+    timer_start_occurrence: bool = False,
+) -> str | dict[str, Any]:
     if isinstance(event_value, str):
         return _FORCED_DUE_TIMER_EVENT_VALUE
     if isinstance(event_value, Mapping):
         forced_value = dict(event_value)
         forced_value["next"] = _FORCED_DUE_TIMER_EVENT_VALUE
+        if timer_start_occurrence and isinstance(forced_value.get("cron"), str):
+            forced_value["timer_start_occurrence_once"] = True
         return forced_value
     raise ValidationError("Waiting timer task is missing its event_value")
 

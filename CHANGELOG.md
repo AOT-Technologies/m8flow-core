@@ -32,6 +32,10 @@ and what each version part means.
 
 ### Fixed
 
+- Cron timer-start occurrences now fire their selected start event once instead
+  of advancing repeatedly from the forced 1970 due marker. The recurring
+  scheduler remains responsible for the next cron boundary.
+
 - Embedded compensation event subprocesses now compile as private undo handlers,
   register on parent completion, and execute with occurrence-specific snapshots.
   Journal recovery, human/timer waits, retry, and caller-owned transactions are

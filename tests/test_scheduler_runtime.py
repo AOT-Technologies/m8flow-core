@@ -167,6 +167,31 @@ TIMER_START_CYCLE_BPMN = (
 """
 )
 
+TIMER_START_CRON_REVIEW_BPMN = (
+    TIMER_START_CYCLE_BPMN.replace("'R3/PT5M'", "'0 0/5 * * * ?'")
+    .replace('targetRef="Task_1"', 'targetRef="PrepareReview"', 1)
+    .replace(
+        '<bpmn:userTask id="Task_1" name="Review Request" />',
+        """<bpmn:scriptTask id="PrepareReview" name="Prepare review">
+      <bpmn:script>review_ready = True</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:sequenceFlow id="Flow_prepare_review" sourceRef="PrepareReview"
+                       targetRef="Task_1" />
+    <bpmn:userTask id="Task_1" name="Review Request" />""",
+    )
+    .replace(
+        "</bpmn:process>",
+        """<bpmn:startEvent id="Start_manual" />
+    <bpmn:sequenceFlow id="Flow_manual" sourceRef="Start_manual"
+                       targetRef="OtherTask" />
+    <bpmn:userTask id="OtherTask" name="Other review" />
+    <bpmn:sequenceFlow id="Flow_other_end" sourceRef="OtherTask"
+                       targetRef="EndEvent_manual" />
+    <bpmn:endEvent id="EndEvent_manual" />
+  </bpmn:process>""",
+    )
+)
+
 TIMER_START_CYCLE_FAILING_SERVICE_BPMN = TIMER_START_CYCLE_BPMN.replace(
     'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"',
     'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"\n'
@@ -1091,6 +1116,143 @@ def test_cron_timer_start_occurrence_creates_instance_and_advances_schedule(
     )
     assert len(open_work_items) == 2
     assert {item.task_name for item in open_work_items} == {"Task_1"}
+
+
+def test_cron_timer_start_occurrences_fire_once_using_the_real_cron_clock(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    now = datetime.now(UTC)
+    current_boundary = now.replace(
+        minute=(now.minute // 5) * 5,
+        second=0,
+        microsecond=0,
+    )
+    first_fire = current_boundary - timedelta(minutes=5)
+    second_fire = current_boundary
+    calculate_next_cron_datetime = cron_timers.next_cron_datetime
+
+    def reject_historical_catch_up(expression: str, after: datetime) -> datetime | None:
+        assert after.year > 2000, "timer-start cron recurrence replayed from 1970"
+        return calculate_next_cron_datetime(expression, after)
+
+    # Keep utc_now() real; guard only against the historical-date recurrence
+    # loop so a regression fails promptly instead of hanging the test worker.
+    monkeypatch.setattr(
+        cron_timers,
+        "next_cron_datetime",
+        reject_historical_catch_up,
+    )
+    definition = _import_process_definition(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        bpmn_identifier="timer-start-cron-real-clock",
+        bpmn_name="Timer Start Cron Real Clock",
+        source_bpmn_xml=TIMER_START_CRON_REVIEW_BPMN,
+    )
+
+    timer_job = _load_scheduler_job(
+        session,
+        tenant_id=tenant.id,
+        job_type=SchedulerJobType.timer_start.value,
+    )
+    timer_task_payload = dict(timer_job.payload_json["timer_task"])
+    event_value = dict(timer_task_payload["event_value"])
+    assert event_value["cron"] == "0 0/5 * * * ?"
+    event_value["next"] = first_fire.isoformat()
+    timer_task_payload["event_value"] = event_value
+    timer_task_payload["run_at_in_seconds"] = int(first_fire.timestamp())
+    timer_job.payload_json = {
+        **timer_job.payload_json,
+        "timer_task": timer_task_payload,
+    }
+    timer_job.run_at = first_fire
+    session.flush()
+
+    # The core cron clock is real. Move only the persisted schedule to due
+    # boundaries so the test can exercise two occurrences without waiting.
+    assert api.run_due_scheduler_jobs(session, now=now, tenant_id=tenant.id) == 1
+    session.commit()
+    session.expire_all()
+    assert api.run_due_scheduler_jobs(session, now=now, tenant_id=tenant.id) == 1
+    session.commit()
+    session.expire_all()
+
+    instances = list(
+        session.scalars(
+            select(ProcessInstanceModel).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+    )
+    assert len(instances) == 1
+    assert instances[0].status == api.ProcessInstanceStatus.user_input_required
+    open_work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id,
+                WorkItemModel.completed.is_(False),
+            )
+        )
+    )
+    assert len(open_work_items) == 1
+    assert open_work_items[0].task_name == "Task_1"
+
+    assert api.run_due_scheduler_jobs(session, now=now, tenant_id=tenant.id) == 1
+    session.commit()
+    session.expire_all()
+    assert api.run_due_scheduler_jobs(session, now=now, tenant_id=tenant.id) == 1
+    session.commit()
+    session.expire_all()
+
+    instances = list(
+        session.scalars(
+            select(ProcessInstanceModel).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+    )
+    assert len(instances) == 2
+    assert all(
+        instance.status == api.ProcessInstanceStatus.user_input_required
+        for instance in instances
+    )
+    open_work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id.in_(
+                    [instance.id for instance in instances]
+                ),
+                WorkItemModel.completed.is_(False),
+            )
+        )
+    )
+    assert len(open_work_items) == 2
+    assert {item.task_name for item in open_work_items} == {"Task_1"}
+
+    timer_job = _load_scheduler_job(
+        session,
+        tenant_id=tenant.id,
+        job_type=SchedulerJobType.timer_start.value,
+    )
+    next_fire = second_fire + timedelta(minutes=5)
+    assert timer_job.run_at == next_fire
+    assert timer_job.payload_json["timer_task"]["event_value"]["next"] == (
+        next_fire.isoformat()
+    )
+    assert (
+        session.scalar(
+            select(SchedulerJobModel.id).where(
+                SchedulerJobModel.m8f_tenant_id == tenant.id,
+                SchedulerJobModel.job_type
+                == SchedulerJobType.timer_start_occurrence.value,
+            )
+        )
+        is None
+    )
 
 
 def test_cron_timer_start_removes_schedule_after_last_year_occurrence(
