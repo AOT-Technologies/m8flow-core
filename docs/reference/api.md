@@ -68,7 +68,8 @@ with the same arguments, such as `api.claim_task(...)` or
 
 ### CorrelateMessageCommand
 
-External message correlation serves catches in single-process definitions.
+External message correlation serves existing catches in single-process and
+collaboration definitions.
 
 | Field | Type | Required |
 |---|---|---|
@@ -79,6 +80,7 @@ External message correlation serves catches in single-process definitions.
 | `payload` | `dict[str, Any]` | Yes |
 | `process_definition_id` | `int \| None` | No |
 | `process_instance_id` | `int \| None` | No |
+| `collaboration_correlation_key` | `str \| None` | No |
 
 The command uses a frozen, slotted dataclass with fields in the order shown.
 It requires tenant membership and `MESSAGE_CORRELATE_COMMAND`
@@ -96,6 +98,25 @@ The two conflict errors inherit from `InvalidStateError`.
 `validate_message_bpmn(source_bpmn_xml)` accepts `str` or `bytes` and raises
 `ValidationError` for unsupported or invalid message constructs. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
+
+External delivery to a collaboration wait uses two steps:
+
+1. Scope eligible waits within the tenant using the collaboration group selector
+   `collaboration_correlation_key` or an explicit `process_instance_id`. The
+   group selector uses the same exact 1–255 character contract as collaboration
+   start. Every supplied selector, including `process_definition_id`, must agree.
+   Collaboration waits are ineligible if both the group selector and instance
+   ID are omitted.
+2. Use the modeled BPMN `correlationKey` to determine which properties to extract
+   from the incoming payload and compare with the values bound by each wait for
+   the named message. This property match is required even for an explicit
+   instance ID.
+
+Exactly one matching wait is required. Zero matches raise `NotFoundError`.
+Multiple matches raise `AmbiguousMessageCorrelationError`. In either case,
+the command leaves the waits and delivery ID available for a retry. The group
+selector participates in delivery-ID conflict detection. Requests without it
+retain their historical request digest.
 
 ### Signal publication and delivery
 
