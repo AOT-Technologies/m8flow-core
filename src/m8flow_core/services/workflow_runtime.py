@@ -11,7 +11,7 @@ import json
 import logging
 import math
 from collections.abc import Mapping, MutableMapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 from uuid import UUID, uuid4
 
@@ -3077,7 +3077,8 @@ def _forced_due_timer_event_value(
     due_at: datetime,
     timer_start_occurrence: bool = False,
 ) -> str | dict[str, Any]:
-    forced_due_at = min(_resolve_timestamp(due_at), datetime.now(UTC)).isoformat()
+    forced_current_time = datetime.now(UTC) - timedelta(seconds=1)
+    forced_due_at = min(_resolve_timestamp(due_at), forced_current_time).isoformat()
     if isinstance(event_value, str):
         return forced_due_at
     if isinstance(event_value, Mapping):

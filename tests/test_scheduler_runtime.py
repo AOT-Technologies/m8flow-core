@@ -1393,6 +1393,20 @@ def test_forced_due_cron_timer_uses_occurrence_time_instead_of_epoch() -> None:
     assert event_value["timer_start_occurrence_once"] is True
 
 
+def test_forced_due_timer_is_strictly_in_the_past_for_future_occurrences() -> None:
+    future_due_at = datetime.now(UTC) + timedelta(days=1)
+
+    event_value = workflow_runtime._forced_due_timer_event_value(
+        "2099-01-01T00:00:00+00:00",
+        due_at=future_due_at,
+    )
+
+    assert isinstance(event_value, str)
+    assert datetime.fromisoformat(event_value) <= datetime.now(UTC) - timedelta(
+        seconds=1
+    )
+
+
 def test_forced_due_recurring_timer_preserves_its_scheduled_boundary() -> None:
     scheduled_at = datetime(2026, 12, 14, 12, 5, tzinfo=UTC)
     original_event_value = {
