@@ -23,15 +23,27 @@ COLLABORATION_GATEWAY_ENTERED = "m8f_collaboration_gateway_entered"
 
 
 def validate_event_gateway_source(source: bytes) -> None:
-    """Reject gateway models whose timers cannot be scheduled independently."""
+    """Enforce the supported event-based gateway forms and timer limit."""
     root = _parse_xml(source)
     namespace = root.get("targetNamespace")
     for gateway in root.iter(_BPMN + "eventBasedGateway"):
+        gateway_id = gateway.get("id")
+        if gateway.get("eventGatewayType") == "Parallel":
+            raise ValidationError(
+                f"Event-based gateway {gateway_id!r} must be exclusive "
+                "(eventGatewayType='Parallel')"
+            )
+        instantiate = gateway.get("instantiate", "false").strip()
+        if instantiate in {"true", "1"}:
+            raise ValidationError(
+                f"Event-based gateway {gateway_id!r} must be non-instantiating "
+                f"(instantiate={instantiate!r})"
+            )
         scope = gateway.getparent()
         targets = {
             _local_ref(flow, "targetRef", namespace)
             for flow in scope.findall(_BPMN + "sequenceFlow")
-            if _local_ref(flow, "sourceRef", namespace) == gateway.get("id")
+            if _local_ref(flow, "sourceRef", namespace) == gateway_id
         }
         timers = [
             event
@@ -40,7 +52,7 @@ def validate_event_gateway_source(source: bytes) -> None:
             and event.find(_BPMN + "timerEventDefinition") is not None
         ]
         if len(timers) > 1:
-            raise _multiple_timers_error(gateway.get("id"))
+            raise _multiple_timers_error(gateway_id)
 
 
 def _multiple_timers_error(gateway_name: Any) -> ValidationError:

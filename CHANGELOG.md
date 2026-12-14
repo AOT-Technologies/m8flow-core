@@ -24,6 +24,9 @@ and what each version part means.
 
 ### Fixed
 
+- Reject parallel and instantiating event-based gateways during BPMN import
+  and initialization with a `ValidationError` naming the gateway.
+
 - Reject event-based gateways with multiple timer catch branches during BPMN
   import and initialization instead of scheduling only the first timer. Restoring
   an unsupported gateway also fails explicitly. Each separate gateway may still

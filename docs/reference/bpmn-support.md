@@ -109,6 +109,8 @@ boundary, are preserved as metadata.
 - A gateway with more than one timer catch branch is rejected with
   `ValidationError` naming the gateway. This restriction applies during import,
   initialization and restoration of unsupported stored gateway specs.
+- Import and initialization reject parallel and instantiating event-based
+  gateways with `ValidationError` naming the gateway.
 - Separate gateways may each have a timer, including when they are active
   concurrently in one instance. Resolving one gateway preserves another
   gateway's pending timer and signal subscription across restarts. Independent

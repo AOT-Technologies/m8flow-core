@@ -28,6 +28,7 @@ from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 
 VALID_BPMN_PATH = Path(__file__).with_name("fixtures") / "invoice_approval_poc.bpmn"
+GATEWAY_BPMN_PATH = Path(__file__).with_name("fixtures") / "signal_timer_gateway.bpmn"
 TENANT_ID = "tenant-bpmn-validation"
 TENANT_SLUG = "bpmn-validation"
 
@@ -126,10 +127,64 @@ def test_import_rejects_malformed_dmn(session: Session) -> None:
         )
 
 
-def _gateway_model(*, scope: str = "process", qualified: bool = False) -> str:
-    xml = (Path(__file__).parent / "fixtures/signal_timer_gateway.bpmn").read_text(
-        encoding="utf-8"
+def _gateway_with_attributes(attributes: str) -> str:
+    return GATEWAY_BPMN_PATH.read_text(encoding="utf-8").replace(
+        'id="wait" eventGatewayType="Exclusive"', f'id="wait"{attributes}'
     )
+
+
+@pytest.mark.parametrize(
+    ("attributes", "reason"),
+    [
+        (' eventGatewayType="Parallel"', "eventGatewayType='Parallel'"),
+        (' instantiate="true"', "instantiate='true'"),
+        (' instantiate="1"', "instantiate='1'"),
+    ],
+    ids=["parallel", "instantiating", "instantiating-numeric"],
+)
+def test_import_rejects_unsupported_event_gateway_without_storing_state(
+    session: Session, attributes: str, reason: str
+) -> None:
+    _tenant, user = _make_tenant(session)
+
+    with pytest.raises(api.ValidationError, match=f"gateway 'wait'.*{reason}"):
+        api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                TENANT_ID, "gateway-race", user.id, _gateway_with_attributes(attributes)
+            ),
+        )
+
+    assert session.scalar(select(BpmnProcessDefinitionModel)) is None
+    assert session.scalar(select(SchedulerJobModel)) is None
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        "",
+        ' eventGatewayType="Exclusive" instantiate="false"',
+        ' eventGatewayType="Exclusive" instantiate="0"',
+    ],
+    ids=["defaults", "explicit", "explicit-numeric"],
+)
+def test_import_accepts_non_instantiating_exclusive_event_gateway(
+    session: Session, attributes: str
+) -> None:
+    _tenant, user = _make_tenant(session)
+
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            TENANT_ID, "gateway-race", user.id, _gateway_with_attributes(attributes)
+        ),
+    )
+
+    assert definition.id is not None
+
+
+def _gateway_model(*, scope: str = "process", qualified: bool = False) -> str:
+    xml = GATEWAY_BPMN_PATH.read_text(encoding="utf-8")
     second_timer = """
     <sequenceFlow id="wait_second" sourceRef="wait" targetRef="second_catch"/>
     <intermediateCatchEvent id="second_catch"><timerEventDefinition>
