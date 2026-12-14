@@ -83,6 +83,14 @@ Applications should continue polling until this backlog drains. The library
 does not currently report schedule lateness or backlog metrics; see
 [limitations](../reference/limitations.md#operations-and-observability).
 
+Intermediate cron timers keep their cadence from each scheduled boundary too.
+If the process loops back to the same timer after it fires, overdue boundaries
+are caught up within that process-instance refresh until the next future
+boundary. Those loop iterations run inside one intermediate-timer job, so the
+scheduler's `limit` does not cap how many timer cycles that job may execute. A
+long outage and a short cycle can therefore keep one job busy for an extended
+time.
+
 ## Deliver collaboration messages
 
 Apply `alembic upgrade head` before starting the updated runtime and scheduler

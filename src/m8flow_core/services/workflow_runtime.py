@@ -170,8 +170,6 @@ from m8flow_core.services.workflow_state import (
 
 logger = logging.getLogger(__name__)
 
-_FORCED_DUE_TIMER_EVENT_VALUE = "1970-01-01T00:00:00+00:00"
-
 
 def initialize_process_instance_workflow(
     session: Session,
@@ -452,6 +450,7 @@ def _initialize_process_instance_from_timer_start_definition(
             forced_due = _force_waiting_timer_start_task_due(
                 workflow,
                 timer_start_task_spec_name=timer_start_task_spec_name,
+                due_at=occurred_at,
             )
             for tree in execution_workflows(workflow):
                 tree.refresh_timers()
@@ -482,6 +481,7 @@ def _initialize_process_instance_from_timer_start_definition(
             forced_due = _force_waiting_timer_start_task_due(
                 workflow,
                 timer_start_task_spec_name=timer_start_task_spec_name,
+                due_at=occurred_at,
             )
             if forced_due:
                 for tree in execution_workflows(workflow):
@@ -599,6 +599,7 @@ def _start_collaboration_participant(
         workflow,
         start_event_id=start_event_id,
         timer_start=timer_start,
+        due_at=occurred_at,
         message_payload=message_payload,
     )
     if timer_start and start_event_id is not None:
@@ -667,6 +668,7 @@ def _activate_collaboration_start(
     *,
     start_event_id: str | None,
     timer_start: bool,
+    due_at: datetime,
     message_payload: dict[str, Any] | None = None,
 ) -> None:
     _prime_collaboration_start_events(workflow)
@@ -693,6 +695,7 @@ def _activate_collaboration_start(
     if timer_start and task.state == TaskState.WAITING:
         task.internal_data["event_value"] = _forced_due_timer_event_value(
             task.internal_data.get("event_value"),
+            due_at=due_at,
             timer_start_occurrence=True,
         )
         task.task_spec._update(task)
@@ -1306,7 +1309,8 @@ def _refresh_waiting_process_instance_workflow(
                 value = _waiting_timer_event_value(task)
                 if _timer_event_run_at_in_seconds(value) <= timestamp.timestamp():
                     task.internal_data["event_value"] = _forced_due_timer_event_value(
-                        value
+                        value,
+                        due_at=_timer_event_due_at(value),
                     )
     for tree in execution_workflows(workflow):
         tree.refresh_timers()
@@ -3024,6 +3028,7 @@ def _force_waiting_timer_start_task_due(
     workflow: BpmnWorkflow,
     *,
     timer_start_task_spec_name: str,
+    due_at: datetime,
 ) -> bool:
     if _workflow_has_progressed_past_timer_start(workflow):
         return False
@@ -3042,6 +3047,7 @@ def _force_waiting_timer_start_task_due(
             raise ValidationError("Waiting timer start task is missing internal data")
         internal_data["event_value"] = _forced_due_timer_event_value(
             internal_data.get("event_value"),
+            due_at=due_at,
             timer_start_occurrence=True,
         )
         return True
@@ -3068,13 +3074,15 @@ def _workflow_has_progressed_past_timer_start(
 def _forced_due_timer_event_value(
     event_value: object,
     *,
+    due_at: datetime,
     timer_start_occurrence: bool = False,
 ) -> str | dict[str, Any]:
+    forced_due_at = min(_resolve_timestamp(due_at), datetime.now(UTC)).isoformat()
     if isinstance(event_value, str):
-        return _FORCED_DUE_TIMER_EVENT_VALUE
+        return forced_due_at
     if isinstance(event_value, Mapping):
         forced_value = dict(event_value)
-        forced_value["next"] = _FORCED_DUE_TIMER_EVENT_VALUE
+        forced_value["next"] = forced_due_at
         if timer_start_occurrence and isinstance(forced_value.get("cron"), str):
             forced_value["timer_start_occurrence_once"] = True
         return forced_value
@@ -3095,6 +3103,10 @@ def _waiting_timer_event_value(task: Task) -> str | dict[str, Any]:
 
 
 def _timer_event_run_at_in_seconds(event_value: str | Mapping[str, Any]) -> int:
+    return math.ceil(_timer_event_due_at(event_value).timestamp())
+
+
+def _timer_event_due_at(event_value: str | Mapping[str, Any]) -> datetime:
     if isinstance(event_value, Mapping):
         next_value = event_value.get("next")
         if not isinstance(next_value, str) or not next_value:
@@ -3106,7 +3118,7 @@ def _timer_event_run_at_in_seconds(event_value: str | Mapping[str, Any]) -> int:
     due_at = datetime.fromisoformat(event_value)
     if due_at.tzinfo is None:
         due_at = due_at.replace(tzinfo=UTC)
-    return math.ceil(due_at.timestamp())
+    return due_at
 
 
 def _get_ready_work_items(

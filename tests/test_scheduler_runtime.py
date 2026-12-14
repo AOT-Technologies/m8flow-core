@@ -30,7 +30,7 @@ from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserModel
-from m8flow_core.services import cron_timers, scheduler_runtime
+from m8flow_core.services import cron_timers, scheduler_runtime, workflow_runtime
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.scheduler_jobs import (
     delete_scheduler_job,
@@ -68,6 +68,55 @@ INTERMEDIATE_TIMER_BPMN = (
 </bpmn:definitions>
 """
 )
+
+INTERMEDIATE_CRON_TIMER_LOOP_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  id="Definitions_Intermediate_Cron_Loop"
+  targetNamespace="http://m8flow.example/timers">
+  <bpmn:process id="Process_intermediate_cron_loop" isExecutable="true">
+    <bpmn:startEvent id="StartEvent_1" />
+    <bpmn:sequenceFlow
+      id="Flow_1"
+      sourceRef="StartEvent_1"
+      targetRef="InitializeCount" />
+    <bpmn:scriptTask id="InitializeCount" name="InitializeCount" scriptFormat="python">
+      <bpmn:script>fire_count = 0</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:sequenceFlow
+      id="Flow_1a"
+      sourceRef="InitializeCount"
+      targetRef="TimerCatch_1" />
+    <bpmn:intermediateCatchEvent id="TimerCatch_1" name="TimerCatch_1">
+      <bpmn:incoming>Flow_1a</bpmn:incoming>
+      <bpmn:incoming>Flow_3</bpmn:incoming>
+      <bpmn:outgoing>Flow_2</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeCycle xsi:type="bpmn:tFormalExpression">
+          '0 0/5 * * * ?'
+        </bpmn:timeCycle>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow
+      id="Flow_2"
+      sourceRef="TimerCatch_1"
+      targetRef="CountBoundary" />
+    <bpmn:scriptTask id="CountBoundary" name="CountBoundary" scriptFormat="python">
+      <bpmn:script>fire_count = fire_count + 1</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:sequenceFlow
+      id="Flow_2a"
+      sourceRef="CountBoundary"
+      targetRef="LoopGateway" />
+    <bpmn:exclusiveGateway id="LoopGateway" />
+    <bpmn:sequenceFlow
+      id="Flow_3"
+      sourceRef="LoopGateway"
+      targetRef="TimerCatch_1" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
 
 TIMER_START_BPMN = (
     """<?xml version="1.0" encoding="UTF-8"?>
@@ -436,6 +485,78 @@ def test_run_due_scheduler_jobs_advances_past_due_intermediate_timer(
     assert len(pending_tasks) == 1
     assert pending_tasks[0].task_name == "Task_1"
     assert scheduler_jobs == []
+
+
+def test_delayed_intermediate_cron_timer_catches_up_from_each_boundary(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    poll_time = datetime(2026, 12, 14, 12, 17, tzinfo=UTC)
+    scheduled_at = datetime(2026, 12, 14, 12, 5, tzinfo=UTC)
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: poll_time)
+    definition = _import_process_definition(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        bpmn_identifier="intermediate-cron-timer-loop",
+        bpmn_name="Intermediate Cron Timer Loop",
+        source_bpmn_xml=INTERMEDIATE_CRON_TIMER_LOOP_BPMN,
+    )
+    process_instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            started_at=scheduled_at - timedelta(minutes=5),
+        ),
+    )
+    timer_task = next(
+        task
+        for task in process_instance.tasks
+        if task.task_definition.bpmn_identifier == "TimerCatch_1"
+    )
+    _set_waiting_timer_event_value(
+        session,
+        process_instance=process_instance,
+        task_guid=timer_task.guid,
+        event_value={
+            "cycles": -1,
+            "cron": "0 0/5 * * * ?",
+            "next": scheduled_at.isoformat(),
+            "timezone": "UTC",
+        },
+    )
+    scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
+    scheduler_job.run_at = scheduled_at
+    session.flush()
+
+    observed: list[tuple[int, datetime]] = []
+    for _ in range(2):
+        processed = api.run_due_scheduler_jobs(
+            session,
+            now=poll_time,
+            tenant_id=tenant.id,
+        )
+        session.commit()
+        session.expire_all()
+
+        scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
+        observed.append((processed, scheduler_job.run_at))
+
+    assert observed == [
+        (1, scheduled_at + timedelta(minutes=15)),
+        (0, scheduled_at + timedelta(minutes=15)),
+    ]
+
+    process_instance = session.get(ProcessInstanceModel, process_instance.id)
+    assert process_instance is not None
+    assert process_instance.status == api.ProcessInstanceStatus.waiting.value
+    restored_workflow = _restore_workflow(process_instance.workflow_state_json)
+    count_tasks = restored_workflow.get_tasks(spec_name="CountBoundary")
+    assert len(count_tasks) == 3
+    assert all(task.data.get("fire_count") == 1 for task in count_tasks)
 
 
 def test_run_due_scheduler_jobs_executes_interrupting_boundary_timer(
@@ -1253,6 +1374,40 @@ def test_cron_timer_start_occurrences_fire_once_using_the_real_cron_clock(
         )
         is None
     )
+
+
+def test_forced_due_cron_timer_uses_occurrence_time_instead_of_epoch() -> None:
+    occurred_at = datetime.now(UTC) - timedelta(minutes=1)
+
+    event_value = workflow_runtime._forced_due_timer_event_value(
+        {
+            "cron": "0 0/5 * * * ?",
+            "next": "1970-01-01T00:00:00+00:00",
+        },
+        due_at=occurred_at,
+        timer_start_occurrence=True,
+    )
+
+    assert isinstance(event_value, dict)
+    assert event_value["next"] == occurred_at.isoformat()
+    assert event_value["timer_start_occurrence_once"] is True
+
+
+def test_forced_due_recurring_timer_preserves_its_scheduled_boundary() -> None:
+    scheduled_at = datetime(2026, 12, 14, 12, 5, tzinfo=UTC)
+    original_event_value = {
+        "cron": "0 0/5 * * * ?",
+        "next": scheduled_at.isoformat(),
+    }
+
+    forced_event_value = workflow_runtime._forced_due_timer_event_value(
+        original_event_value,
+        due_at=workflow_runtime._timer_event_due_at(original_event_value),
+    )
+
+    assert isinstance(forced_event_value, dict)
+    assert forced_event_value["next"] == scheduled_at.isoformat()
+    assert "timer_start_occurrence_once" not in forced_event_value
 
 
 def test_cron_timer_start_removes_schedule_after_last_year_occurrence(
@@ -2648,7 +2803,7 @@ def _set_waiting_timer_event_value(
     *,
     process_instance,
     task_guid: str,
-    event_value: str,
+    event_value: str | dict[str, object],
 ) -> None:
     if process_instance.bpmn_process is None:
         raise AssertionError("Process instance is missing its BPMN process")
