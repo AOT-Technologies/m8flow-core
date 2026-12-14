@@ -68,18 +68,19 @@ with the same arguments, such as `api.claim_task(...)` or
 
 ### CorrelateMessageCommand
 
-External message correlation serves catches and non-instantiating Receive Tasks
-in single-process definitions. A Receive Task references a named BPMN message
-through `messageRef` and may declare a correlation key using the same bindings
-and retrieval paths as message events. A Receive Task with no retrieval paths for
-its message matches by exact message name within the tenant. It can coexist
-with correlated waits for other messages in the same process.
+External message correlation serves existing catches in single-process and
+collaboration definitions. Single-process definitions also support
+non-instantiating Receive Tasks. A Receive Task references a named BPMN message
+through `messageRef` and can declare a correlation key using the same bindings
+and retrieval paths as message events. A Receive Task with no retrieval paths
+for its message matches by exact name within the tenant and can coexist with
+correlated waits for other messages in the same process. The task-level
+`spiffworkflow:messageVariable` receives the complete payload. Instantiating
+Receive Tasks and Receive Tasks after event-based gateways are rejected.
+
 `process_definition_id` limits matching to one definition and
 `process_instance_id` limits matching to one instance. Callers can supply both
 filters. Delivery requires exactly one eligible task after filtering.
-The task-level `spiffworkflow:messageVariable` receives the complete payload.
-Instantiating Receive Tasks and Receive Tasks after event-based gateways are
-rejected. The command fields and error types below are unchanged.
 
 | Field | Type | Required |
 |---|---|---|
@@ -90,6 +91,7 @@ rejected. The command fields and error types below are unchanged.
 | `payload` | `dict[str, Any]` | Yes |
 | `process_definition_id` | `int \| None` | No |
 | `process_instance_id` | `int \| None` | No |
+| `collaboration_correlation_key` | `str \| None` | No |
 
 The command uses a frozen, slotted dataclass with fields in the order shown.
 It requires tenant membership and `MESSAGE_CORRELATE_COMMAND`
@@ -108,10 +110,29 @@ The two conflict errors inherit from `InvalidStateError`.
 `ValidationError` for unsupported or invalid message constructs. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
 
+External delivery to a collaboration wait uses two steps:
+
+1. Scope eligible waits within the tenant using the collaboration group selector
+   `collaboration_correlation_key` or an explicit `process_instance_id`. The
+   group selector uses the same exact 1–255 character contract as collaboration
+   start. Every supplied selector, including `process_definition_id`, must agree.
+   Collaboration waits are ineligible if both the group selector and instance
+   ID are omitted.
+2. Use the modeled BPMN `correlationKey` to determine which properties to extract
+   from the incoming payload and compare with the values bound by each wait for
+   the named message. This property match is required even for an explicit
+   instance ID.
+
+Exactly one matching wait is required. Zero matches raise `NotFoundError`.
+Multiple matches raise `AmbiguousMessageCorrelationError`. In either case,
+the command leaves the waits and delivery ID available for a retry. The group
+selector participates in delivery-ID conflict detection. Requests without it
+retain their historical request digest.
+
 The maintenance function `m8flow_core.message_upgrade.reindex_message_subscriptions`
-accepts a caller-owned session and tenant ID. It uses the BPMN snapshot identified
-by the instance's `bpmn_version_id` and skips instances without a matching
-snapshot in the tenant. For Call Activities, pass
+accepts a caller-owned session and tenant ID. For single-process definitions, it
+uses the BPMN snapshot identified by the instance's `bpmn_version_id` and skips
+instances without a matching snapshot in the tenant. For Call Activities, pass
 `call_activity_resolver=` with the historical child definitions for each parent
 instance. The function returns the number of snapshots upgraded in the caller's
 transaction.
@@ -759,7 +780,7 @@ the workflow runtime:
 | Function | Description |
 |---|---|
 | `advance_process_instance_workflow(session, *, tenant_id, process_instance_id, completed_task_guid, completed_at=None, task_payload=None)` | Restores an initialized workflow, records `task_payload` (inside a multi-instance iteration, applies it to that iteration only), completes the given runtime task GUID, advances the process, and saves the new state |
-| `validate_compensation_bpmn(source_bpmn_xml)` | Checks compensation bindings and Transaction Cancel Event placement in BPMN XML (`str` or `bytes`). Raises `ValidationError` for unsupported forms. Imports also check executable specs and optional DMN. |
+| `validate_compensation_bpmn(source_bpmn_xml)` | Checks compensation bindings, embedded compensation event subprocesses, and Transaction Cancel Event placement in BPMN XML (`str` or `bytes`). Raises `ValidationError` for unsupported forms. Imports also check executable specs and optional DMN. |
 | `resolve_lane_assignment_id(lane_name, tenant_id=None)` | Converts a lane name into the stable positive integer that m8flow uses as a lane group ID. With `tenant_id`, the group is qualified as `<tenant_id>:<lane_name>`, so equal lane names in different tenants never share a group. |
 | `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant whose lane group they currently belong to and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |
 
@@ -876,7 +897,11 @@ Stable `CompensationRecordModel` attributes are `id`, `process_instance_id`,
 `handler_id`, `handler_task_guid`, `run_id`, `throw_task_guid`, `status`,
 `attempts`, `failure_details`, `created_at`, and `updated_at`. Handler/run/throw
 identifiers are nullable before invocation. An implicit subprocess record has
-no `handler_id`; its child handlers implement default compensation.
+no `handler_id`; its child handlers implement default compensation. A completed
+subprocess with an inline compensation event subprocess instead records the
+inline subprocess ID as `handler_id` and runs it with its completion snapshot.
+Inline handler outputs remain isolated from main process data. Root-process
+inline handlers and recursive compensation inside them remain unsupported.
 
 `CompensationStatus` values are `available`, `queued`, `running`, `completed`,
 `failed`, and `cancelled`. `TaskEventType` additionally accepts
