@@ -21,13 +21,16 @@ from m8flow_core.application.commands import (
     InitializeProcessInstanceFromDefinitionCommand,
     InitializeProcessInstanceWorkflowCommand,
     PublishSignalCommand,
+    ReassignTaskCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
     RetryProcessInstanceCommand,
     RunSignalDeliveriesCommand,
     ScheduleProcessInstanceRetryCommand,
     SuspendProcessInstanceCommand,
+    TakeOverTaskCommand,
     TerminateProcessInstanceCommand,
+    UnclaimTaskCommand,
     UpsertProcessInstanceMetadataCommand,
 )
 from m8flow_core.application.queries import (
@@ -78,6 +81,9 @@ from m8flow_core.services.tasks import (
     claim_task,
     complete_task,
     get_pending_tasks,
+    reassign_task,
+    take_over_task,
+    unclaim_task,
 )
 from m8flow_core.services.workflow_runtime import (
     initialize_process_instance_from_definition,
@@ -130,6 +136,29 @@ def execute_command(
             )
         if isinstance(command, ClaimTaskCommand):
             return claim_task(
+                session,
+                tenant_id=command.tenant_id,
+                work_item_id=command.work_item_id,
+                user_id=command.user_id,
+            )
+        if isinstance(command, UnclaimTaskCommand):
+            return unclaim_task(
+                session,
+                tenant_id=command.tenant_id,
+                work_item_id=command.work_item_id,
+                user_id=command.user_id,
+            )
+        if isinstance(command, ReassignTaskCommand):
+            return reassign_task(
+                session,
+                tenant_id=command.tenant_id,
+                work_item_id=command.work_item_id,
+                user_id=command.user_id,
+                assignee_id=command.assignee_id,
+                comment=command.comment,
+            )
+        if isinstance(command, TakeOverTaskCommand):
+            return take_over_task(
                 session,
                 tenant_id=command.tenant_id,
                 work_item_id=command.work_item_id,

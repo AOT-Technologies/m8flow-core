@@ -63,6 +63,7 @@ def claim_work_item(
 ) -> None:
     item.actual_owner_id = user_id
     item.task_status = WorkItemState.CLAIMED.value
+    item.claimed_at = occurred_at
     item.updated_at = occurred_at
 
 
@@ -95,6 +96,7 @@ def reopen_work_item(item: WorkItemModel, *, occurred_at: datetime) -> None:
     item.completed = False
     item.completed_by_user_id = None
     item.actual_owner_id = None
+    item.claimed_at = None
     item.task_status = WorkItemState.READY.value
     item.updated_at = occurred_at
 
@@ -104,4 +106,5 @@ def prepare_work_item_for_ready_state(item: Any, *, occurred_at: datetime) -> No
     item.completed = False
     item.completed_by_user_id = None
     item.actual_owner_id = None
+    item.claimed_at = None
     item.updated_at = occurred_at

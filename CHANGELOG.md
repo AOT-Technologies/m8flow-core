@@ -24,6 +24,8 @@ and what each version part means.
 
 ### Added
 
+- Track when users claim tasks and add unclaim, reassignment, and supervisor
+  takeover commands with tenant-scoped permissions and assignment history.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Public persistent Data Store provider contract, tenant/session binding, BPMN

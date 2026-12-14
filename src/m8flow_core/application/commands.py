@@ -54,6 +54,29 @@ class ClaimTaskCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class UnclaimTaskCommand:
+    tenant_id: str
+    work_item_id: int
+    user_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReassignTaskCommand:
+    tenant_id: str
+    work_item_id: int
+    user_id: int
+    assignee_id: int
+    comment: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TakeOverTaskCommand:
+    tenant_id: str
+    work_item_id: int
+    user_id: int
+
+
+@dataclass(frozen=True, slots=True)
 class CompleteTaskCommand:
     tenant_id: str
     work_item_id: int

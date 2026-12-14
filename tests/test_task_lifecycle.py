@@ -5,10 +5,16 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from threading import Barrier
+from unittest.mock import Mock
 
+import pytest
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
+from m8flow_core import api
 from m8flow_core.models.bpmn_process import BpmnProcessModel
 from m8flow_core.models.bpmn_process_definition import (
     BpmnProcessDefinitionModel,
@@ -19,10 +25,228 @@ from m8flow_core.models.task import TaskModel
 from m8flow_core.models.task_definition import TaskDefinitionModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
+from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserModel
-from m8flow_core.services.authorization import ROLE_USER, ensure_v1_role
+from m8flow_core.services import tasks
+from m8flow_core.services.authorization import (
+    ROLE_USER,
+    ensure_v1_role,
+    find_or_create_group,
+    grant_permission_to_user,
+)
 from m8flow_core.services.tasks import claim_task, complete_task, get_pending_tasks
+from m8flow_core.services.workflow_runtime import _upsert_work_item
+
+
+def _seed_assignment_queue(session):
+    tenant = M8flowTenantModel(id="tenant-a", name="Tenant A", slug="tenant-a")
+    users = {
+        name: UserModel(
+            username=name,
+            service="https://example.test/realms/m8flow",
+            service_id=name,
+            realm_identifier="tenant-b" if name == "foreign" else tenant.id,
+        )
+        for name in (
+            "asha",
+            "ravi",
+            "auditor",
+            "supervisor",
+            "administrator",
+            "foreign",
+        )
+    }
+    session.add_all([tenant, *users.values()])
+    session.flush()
+    ids = {name: user.id for name, user in users.items()}
+    ensure_v1_role(
+        session, tenant_id=tenant.id, role_name=ROLE_USER, user_ids=ids.values()
+    )
+    group = find_or_create_group(session, identifier="tenant-a:finance", name="Finance")
+    instance = ProcessInstanceModel(
+        m8f_tenant_id=tenant.id,
+        process_model_identifier="invoice",
+        process_model_display_name="Invoice",
+        process_initiator_id=ids["asha"],
+    )
+    session.add(instance)
+    session.flush()
+    item = WorkItemModel(
+        m8f_tenant_id=tenant.id,
+        process_instance_id=instance.id,
+        lane_assignment_id=group.id,
+        task_status="READY",
+        completed=False,
+    )
+    session.add(item)
+    session.flush()
+    for name in ("asha", "ravi"):
+        session.add_all(
+            [
+                UserGroupAssignmentModel(group_id=group.id, user_id=ids[name]),
+                WorkItemUserModel(
+                    m8f_tenant_id=tenant.id, work_item_id=item.id, user_id=ids[name]
+                ),
+            ]
+        )
+    for name, permission in (
+        ("supervisor", api.TASK_OVERRIDE_COMMAND),
+        ("administrator", api.TASK_OVERRIDE_COMMAND),
+        ("administrator", api.TASK_CROSS_GROUP_COMMAND),
+    ):
+        grant_permission_to_user(
+            session,
+            user_id=ids[name],
+            permission="execute",
+            command=permission,
+            resource_type="tenant",
+            resource_id=tenant.id,
+        )
+    session.flush()
+    return tenant, group, instance, item, ids
+
+
+def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> None:
+    tenant, group, instance, item, ids = _seed_assignment_queue(session)
+    claim = api.ClaimTaskCommand(tenant.id, item.id, ids["asha"])
+    api.execute_command(session, claim)
+    original_claimed_at = item.claimed_at
+    assert (
+        original_claimed_at is not None
+        and original_claimed_at.utcoffset() == timedelta(0)
+    )
+    api.execute_command(session, claim)
+    assert item.claimed_at == original_claimed_at
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.ClaimTaskCommand(tenant.id, item.id, ids["ravi"])
+        )
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.TakeOverTaskCommand(tenant.id, item.id, ids["supervisor"])
+        )
+    with session.begin_nested() as rollback:
+        api.execute_command(
+            session, api.UnclaimTaskCommand(tenant.id, item.id, ids["asha"])
+        )
+        rollback.rollback()
+    assert item.actual_owner_id == ids["asha"]
+    for actor, recipient in (
+        ("asha", "auditor"),
+        ("supervisor", "auditor"),
+        ("administrator", "foreign"),
+    ):
+        with pytest.raises(api.AuthorizationError):
+            api.execute_command(
+                session,
+                api.ReassignTaskCommand(tenant.id, item.id, ids[actor], ids[recipient]),
+            )
+    api.execute_command(
+        session,
+        api.ReassignTaskCommand(
+            tenant.id,
+            item.id,
+            ids["asha"],
+            ids["ravi"],
+            "Coverage",
+        ),
+    )
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.CompleteTaskCommand(tenant.id, item.id, ids["asha"])
+        )
+    api.execute_command(
+        session,
+        api.ReassignTaskCommand(
+            tenant.id, item.id, ids["administrator"], ids["auditor"]
+        ),
+    )
+    assert api.get_pending_tasks(
+        session, tenant_id=tenant.id, user_id=ids["auditor"]
+    ) == [item]
+    api.execute_command(
+        session, api.UnclaimTaskCommand(tenant.id, item.id, ids["auditor"])
+    )
+    assert item.actual_owner_id is item.claimed_at is None
+    assert item.lane_assignment_id == group.id
+    assert (
+        api.get_pending_tasks(session, tenant_id=tenant.id, user_id=ids["auditor"])
+        == []
+    )
+    api.execute_command(session, claim)
+    api.execute_command(
+        session, api.CompleteTaskCommand(tenant.id, item.id, ids["supervisor"])
+    )
+    assert item.actual_owner_id == ids["asha"]
+    assert item.completed_by_user_id == ids["supervisor"]
+    events = api.get_process_instance_events(
+        session, tenant_id=tenant.id, process_instance_id=instance.id
+    )
+    assert [event.event_type for event in events] == [
+        "task_claimed",
+        "task_reassigned",
+        "task_reassigned",
+        "task_unclaimed",
+        "task_claimed",
+        "task_completed",
+    ]
+    assert events[1].assignment == {
+        "work_item_id": item.id,
+        "from_user_id": ids["asha"],
+        "to_user_id": ids["ravi"],
+        "comment": "Coverage",
+    }
+    assert events[-1].assignment["override"] is True
+    assert events[-1].user_id == ids["supervisor"]
+
+
+@pytest.mark.parametrize(
+    "already_claimed", [False, True], ids=["two-claims", "handoff-and-complete"]
+)
+def test_competing_assignment_writes_have_one_winner(
+    engine, monkeypatch, already_claimed: bool
+) -> None:
+    with Session(engine) as session, session.begin():
+        tenant, _, instance, item, ids = _seed_assignment_queue(session)
+        tenant_id, instance_id, item_id = tenant.id, instance.id, item.id
+        first_claim = api.ClaimTaskCommand(tenant_id, item_id, ids["asha"])
+        if already_claimed:
+            api.execute_command(session, first_claim)
+            commands = [
+                api.ReassignTaskCommand(tenant_id, item_id, ids["asha"], ids["ravi"]),
+                api.CompleteTaskCommand(tenant_id, item_id, ids["asha"]),
+            ]
+        else:
+            commands = [
+                first_claim,
+                api.ClaimTaskCommand(tenant_id, item_id, ids["ravi"]),
+            ]
+
+    compare_and_update = tasks._compare_and_update
+    barrier = Barrier(2, timeout=10)
+
+    def update_together(*args, **values):
+        barrier.wait()
+        return compare_and_update(*args, **values)
+
+    monkeypatch.setattr(tasks, "_compare_and_update", update_together)
+
+    def run(command):
+        try:
+            with Session(engine) as session, session.begin():
+                api.execute_command(session, command)
+            return True
+        except api.InvalidStateError:
+            return False
+
+    with ThreadPoolExecutor(2) as workers:
+        assert sorted(workers.map(run, commands)) == [False, True]
+    with Session(engine) as session:
+        events = api.get_process_instance_events(
+            session, tenant_id=tenant_id, process_instance_id=instance_id
+        )
+        assert len(events) == (2 if already_claimed else 1)
 
 
 def test_task_claim_and_complete_marks_future_task_completed(session) -> None:
@@ -175,6 +399,16 @@ def test_task_claim_and_complete_marks_future_task_completed(session) -> None:
         work_item_id=human_task.id,
         user_id=user.id,
     )
+    _upsert_work_item(
+        session,
+        process_instance=process_instance,
+        task_model=task,
+        task=Mock(),
+        task_definition=task_definition,
+        occurred_at=datetime.now(UTC),
+    )
+    assert claimed_task.actual_owner_id == user.id
+    assert claimed_task.claimed_at is not None
     assert claimed_task.actual_owner_id == user.id
     assert claimed_task.task_status == "CLAIMED"
     assert [

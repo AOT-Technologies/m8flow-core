@@ -253,6 +253,10 @@ PROCESS_EVENT_TYPES = {
     "process_instance_terminated",
 }
 TASK_EVENT_TYPES = {
+    "task_claimed",
+    "task_unclaimed",
+    "task_reassigned",
+    "task_taken_over",
     "task_completed",
     "task_failed",
     "task_cancelled",

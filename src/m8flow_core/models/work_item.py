@@ -36,6 +36,7 @@ class WorkItemModel(M8fTenantScopedMixin, TenantScoped, Base):
         ForeignKey("user.id"), index=True
     )
     task_status: Mapped[str] = mapped_column(String(50), nullable=False)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False, index=True
     )

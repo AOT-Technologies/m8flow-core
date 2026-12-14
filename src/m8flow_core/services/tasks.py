@@ -13,10 +13,14 @@ from sqlalchemy import Select, exists, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
-from m8flow_core.errors import AuthorizationError, InvalidStateError, NotFoundError
+from m8flow_core.errors import (
+    AuthorizationError,
+    InvalidStateError,
+    NotFoundError,
+    ValidationError,
+)
 from m8flow_core.models.future_task import FutureTaskModel
 from m8flow_core.models.process_instance import (
-    ProcessInstanceModel,
     ProcessInstanceStatus,
 )
 from m8flow_core.models.process_instance_event import (
@@ -32,6 +36,10 @@ from m8flow_core.models.work_item_user import (
 from m8flow_core.services.authorization import (
     TASK_CLAIM_COMMAND,
     TASK_COMPLETE_COMMAND,
+    TASK_CROSS_GROUP_COMMAND,
+    TASK_OVERRIDE_COMMAND,
+    TASK_REASSIGN_COMMAND,
+    TASK_UNCLAIM_COMMAND,
     require_command_authorization,
 )
 from m8flow_core.services.collaborations import lock_collaboration_instance
@@ -39,7 +47,7 @@ from m8flow_core.services.process_instances import (
     record_process_instance_event,
 )
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
-from m8flow_core.services.work_items import complete_work_item
+from m8flow_core.services.work_items import WorkItemState
 from m8flow_core.services.workflow_runtime import (
     _persist_task_payload,
     advance_process_instance_workflow,
@@ -57,7 +65,8 @@ def get_pending_tasks(
     )
     if user_id is not None:
         stmt = stmt.where(
-            exists(
+            (WorkItemModel.actual_owner_id == user_id)
+            | exists(
                 select(1).where(
                     WorkItemUserModel.work_item_id == WorkItemModel.id,
                     WorkItemUserModel.m8f_tenant_id == tenant_id,
@@ -118,56 +127,195 @@ def assign_pending_tasks_for_user(
 
 
 def claim_task(
+    session: Session, *, tenant_id: str, work_item_id: int, user_id: int
+) -> WorkItemModel:
+    item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
+    _authorize_task(session, item, user_id, TASK_CLAIM_COMMAND)
+    _require_open(item)
+    if item.actual_owner_id == user_id:
+        return item
+    if not _user_is_assigned(session, tenant_id, item.id, user_id):
+        raise AuthorizationError("User is not assigned to this task")
+    if item.actual_owner_id is not None:
+        raise AuthorizationError("Task is already claimed by another user")
+    return _assign_task(session, item, user_id, user_id, TaskEventType.task_claimed)
+
+
+def unclaim_task(
+    session: Session, *, tenant_id: str, work_item_id: int, user_id: int
+) -> WorkItemModel:
+    item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
+    _authorize_task(session, item, user_id, TASK_UNCLAIM_COMMAND)
+    _require_open(item)
+    if item.actual_owner_id is None:
+        raise InvalidStateError("Task is already unassigned")
+    if item.actual_owner_id != user_id:
+        raise AuthorizationError("Only the current owner can unclaim this task")
+    return _assign_task(session, item, user_id, None, TaskEventType.task_unclaimed)
+
+
+def reassign_task(
     session: Session,
     *,
     tenant_id: str,
     work_item_id: int,
     user_id: int,
+    assignee_id: int,
+    comment: str | None = None,
 ) -> WorkItemModel:
-    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
-    item = _load_work_item(session, tenant_id=tenant_id, work_item_id=work_item_id)
-    lock_collaboration_instance(session, item.process_instance)
+    item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
+    command = (
+        TASK_REASSIGN_COMMAND
+        if item.actual_owner_id in (None, user_id)
+        else TASK_OVERRIDE_COMMAND
+    )
+    _authorize_task(session, item, user_id, command)
+    _require_claim(item, "reassignment")
+    if item.actual_owner_id == assignee_id:
+        return item
+    if assignee_id == user_id:
+        raise ValidationError(
+            "Use takeover to assign a task held by another user to yourself"
+        )
+    if comment is not None and (not isinstance(comment, str) or len(comment) > 2000):
+        raise ValidationError("Reassignment comment must be at most 2000 characters")
+    _authorize_assignee(session, item, user_id, assignee_id)
+    return _assign_task(
+        session, item, user_id, assignee_id, TaskEventType.task_reassigned, comment
+    )
+
+
+def take_over_task(
+    session: Session, *, tenant_id: str, work_item_id: int, user_id: int
+) -> WorkItemModel:
+    item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
+    _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
+    _require_claim(item, "takeover")
+    if item.actual_owner_id == user_id:
+        return item
+    _authorize_assignee(session, item, user_id, user_id)
+    return _assign_task(session, item, user_id, user_id, TaskEventType.task_taken_over)
+
+
+def _authorize_assignee(
+    session: Session, item: WorkItemModel, actor_id: int, assignee_id: int
+) -> None:
+    ensure_user_belongs_to_tenant(
+        session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
+    )
+    in_group = item.lane_assignment_id is not None and session.scalar(
+        select(
+            exists().where(
+                UserGroupAssignmentModel.group_id == item.lane_assignment_id,
+                UserGroupAssignmentModel.user_id == assignee_id,
+            )
+        )
+    )
+    if not in_group:
+        _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
+
+
+def _authorize_task(
+    session: Session, item: WorkItemModel, user_id: int, command: str
+) -> None:
+    tenant_level = command in {TASK_OVERRIDE_COMMAND, TASK_CROSS_GROUP_COMMAND}
     require_command_authorization(
         session,
-        tenant_id=tenant_id,
+        tenant_id=item.m8f_tenant_id,
         actor_user_id=user_id,
-        command_key=TASK_CLAIM_COMMAND,
-        resource_type="task",
-        resource_id=item.task_guid or str(item.id),
+        command_key=command,
+        resource_type="tenant" if tenant_level else "task",
+        resource_id=item.m8f_tenant_id
+        if tenant_level
+        else item.task_guid or str(item.id),
         metadata=_task_authorization_metadata(item),
     )
-    if item.completed:
-        raise InvalidStateError("Cannot claim a completed task")
-    if not _user_is_assigned(session, tenant_id, item.id, user_id):
-        raise AuthorizationError("User is not assigned to this task")
-    if item.actual_owner_id is not None and item.actual_owner_id != user_id:
-        raise AuthorizationError("Task is already claimed by another user")
-    claimed_at = datetime.now(UTC)
-    # Compare-and-set the canonical row.  This closes the race between the
-    # ownership check above and the claim write when two workers claim the
-    # same work item concurrently.
-    claim_result = session.execute(
+
+
+def _compare_and_update(
+    session: Session, item: WorkItemModel, **values: object
+) -> None:
+    result = session.execute(
         update(WorkItemModel)
         .where(
             WorkItemModel.id == item.id,
-            WorkItemModel.m8f_tenant_id == tenant_id,
+            WorkItemModel.m8f_tenant_id == item.m8f_tenant_id,
             WorkItemModel.completed.is_(False),
-            (WorkItemModel.actual_owner_id.is_(None))
-            | (WorkItemModel.actual_owner_id == user_id),
+            WorkItemModel.actual_owner_id.is_not_distinct_from(item.actual_owner_id),
+            WorkItemModel.claimed_at.is_not_distinct_from(item.claimed_at),
         )
-        .values(
-            actual_owner_id=user_id,
-            task_status="CLAIMED",
-            updated_at=claimed_at,
-        )
+        .values(**values)
+        .execution_options(synchronize_session="fetch")
     )
-    if not isinstance(claim_result, CursorResult) or claim_result.rowcount != 1:
-        raise InvalidStateError("Task claim lost a concurrent update")
+    if not isinstance(result, CursorResult) or result.rowcount != 1:
+        raise InvalidStateError(
+            "Task assignment changed concurrently. Refresh the task and try again."
+        )
     session.refresh(item)
-    process_instance = session.get(ProcessInstanceModel, item.process_instance_id)
-    if process_instance is not None:
-        process_instance.task_updated_at = claimed_at
-    session.flush()
+
+
+def _assign_task(
+    session: Session,
+    item: WorkItemModel,
+    actor_id: int,
+    assignee_id: int | None,
+    event_type: TaskEventType,
+    comment: str | None = None,
+) -> WorkItemModel:
+    now = datetime.now(UTC)
+    previous_owner = item.actual_owner_id
+    _compare_and_update(
+        session,
+        item,
+        actual_owner_id=assignee_id,
+        claimed_at=now if assignee_id is not None else None,
+        task_status=WorkItemState.CLAIMED
+        if assignee_id is not None
+        else WorkItemState.READY,
+        updated_at=now,
+    )
+    item.process_instance.task_updated_at = now
+    record_process_instance_event(
+        session,
+        tenant_id=item.m8f_tenant_id,
+        process_instance_id=item.process_instance_id,
+        task_guid=item.task_guid,
+        event_type=event_type,
+        occurred_at=now,
+        user_id=actor_id,
+        assignment={
+            "work_item_id": item.id,
+            "from_user_id": previous_owner,
+            "to_user_id": assignee_id,
+            "comment": comment,
+        },
+    )
+    return item
+
+
+def _require_open(item: WorkItemModel) -> None:
+    if item.completed:
+        raise InvalidStateError("Task is already completed")
+
+
+def _require_claim(item: WorkItemModel, action: str) -> int:
+    _require_open(item)
+    if item.actual_owner_id is None:
+        raise InvalidStateError(f"Task must be claimed before {action}")
+    return item.actual_owner_id
+
+
+def _load_task_for_write(
+    session: Session, tenant_id: str, work_item_id: int, user_id: int
+) -> WorkItemModel:
+    from m8flow_core.services.signal_registry import lock_event_instance
+
+    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    item = _load_work_item(session, tenant_id=tenant_id, work_item_id=work_item_id)
+    instance = item.process_instance
+    lock_collaboration_instance(session, instance)
+    lock_event_instance(session, instance)
+    session.refresh(item)
     return item
 
 
@@ -180,33 +328,23 @@ def complete_task(
     completed_at: datetime | None = None,
     task_payload: Mapping[str, object] | None = None,
 ) -> WorkItemModel:
-    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
-    item = _load_work_item(session, tenant_id=tenant_id, work_item_id=work_item_id)
-    from m8flow_core.services.signal_registry import lock_event_instance
-
-    instance = session.get(ProcessInstanceModel, item.process_instance_id)
-    if instance is not None:
-        lock_collaboration_instance(session, instance)
-        lock_event_instance(session, instance)
-    session.refresh(item)
-    require_command_authorization(
-        session,
-        tenant_id=tenant_id,
-        actor_user_id=user_id,
-        command_key=TASK_COMPLETE_COMMAND,
-        resource_type="task",
-        resource_id=item.task_guid or str(item.id),
-        metadata=_task_authorization_metadata(item),
-    )
-    if item.completed:
-        raise InvalidStateError("Task is already completed")
-    if not _user_is_assigned(session, tenant_id, item.id, user_id):
-        raise AuthorizationError("User is not assigned to this task")
-    if item.actual_owner_id is None:
-        raise InvalidStateError("Task must be claimed before completion")
-    if item.actual_owner_id != user_id:
-        raise AuthorizationError("User does not own this task")
-    process_instance = session.get(ProcessInstanceModel, item.process_instance_id)
+    item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
+    override = item.actual_owner_id not in (None, user_id)
+    if override:
+        try:
+            _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
+        except AuthorizationError as exc:
+            raise AuthorizationError(
+                "User does not own this task and lacks supervisor permission"
+            ) from exc
+    else:
+        _authorize_task(session, item, user_id, TASK_COMPLETE_COMMAND)
+        if item.actual_owner_id is None and not _user_is_assigned(
+            session, tenant_id, item.id, user_id
+        ):
+            raise AuthorizationError("User is not assigned to this task")
+    owner_id = _require_claim(item, "completion")
+    process_instance = item.process_instance
     if (
         process_instance is not None
         and process_instance.status == ProcessInstanceStatus.suspended.value
@@ -225,7 +363,31 @@ def complete_task(
             task_payload=task_payload,
             completed_at=completed_at,
         )
-    complete_work_item(item, user_id=user_id, occurred_at=completed_at)
+    _compare_and_update(
+        session,
+        item,
+        completed=True,
+        completed_by_user_id=user_id,
+        task_status=WorkItemState.COMPLETED,
+        updated_at=completed_at,
+    )
+    record_process_instance_event(
+        session,
+        tenant_id=tenant_id,
+        process_instance_id=item.process_instance_id,
+        event_type=TaskEventType.task_completed,
+        task_guid=item.task_guid,
+        user_id=user_id,
+        occurred_at=completed_at,
+        assignment={
+            "work_item_id": item.id,
+            "from_user_id": owner_id,
+            "to_user_id": owner_id,
+            "override": True,
+        }
+        if override
+        else None,
+    )
     task_model = item.task_model
     if task_model is not None:
         task_model.state = TaskState.get_name(TaskState.COMPLETED)
@@ -247,15 +409,6 @@ def complete_task(
                 completed_task_guid=completed_guid or "",
                 completed_at=completed_at,
                 task_payload=task_payload,
-            )
-            record_process_instance_event(
-                session,
-                tenant_id=tenant_id,
-                process_instance_id=item.process_instance_id,
-                event_type=TaskEventType.task_completed,
-                task_guid=item.task_guid,
-                user_id=user_id,
-                occurred_at=completed_at,
             )
             if process_instance.status == ProcessInstanceStatus.complete.value:
                 record_process_instance_event(
@@ -310,6 +463,7 @@ def _task_authorization_metadata(item: WorkItemModel) -> dict[str, object]:
         "task_name": item.task_name,
         "task_status": item.task_status,
         "actual_owner_id": item.actual_owner_id,
+        "claimed_at": item.claimed_at,
         "lane_name": item.lane_name,
         "lane_assignment_id": item.lane_assignment_id,
         "completed": item.completed,

@@ -146,13 +146,13 @@ def test_authorization_initialization_is_race_safe(tmp_path: Path) -> None:
                     session.scalar(
                         select(func.count()).select_from(PermissionTargetModel)
                     )
-                    == 6
+                    == 8
                 )
                 assert (
                     session.scalar(
                         select(func.count()).select_from(PermissionAssignmentModel)
                     )
-                    == 6
+                    == 8
                 )
         finally:
             verification_engine.dispose()

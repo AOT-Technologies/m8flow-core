@@ -9,7 +9,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String
+from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from m8flow_core.models.base import Base
@@ -50,6 +50,10 @@ class TaskEventType(StrEnum):
     task_completed = "task_completed"
     task_failed = "task_failed"
     task_cancelled = "task_cancelled"
+    task_claimed = "task_claimed"
+    task_unclaimed = "task_unclaimed"
+    task_reassigned = "task_reassigned"
+    task_taken_over = "task_taken_over"
 
 
 _CATEGORY_BY_EVENT_TYPE: dict[str, ProcessInstanceEventCategory] = {
@@ -102,6 +106,7 @@ class ProcessInstanceEventModel(M8fTenantScopedMixin, TenantScoped, Base):
         DateTime(timezone=True), nullable=False, index=True
     )
     user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id"), index=True)
+    assignment: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
 
     process_instance = relationship(
         "ProcessInstanceModel",

@@ -430,6 +430,9 @@ def test_conditional_approval_workflow_poc_supports_lanes_and_assignments(
     if finance_task is not None:
         expected_events.append(TaskEventType.task_completed.value)
     expected_events.append(ProcessLifecycleEventType.process_instance_completed.value)
+    expected_events.extend(
+        [TaskEventType.task_claimed.value] * (3 if finance_task is not None else 2)
+    )
     assert [event.event_type for event in events] == expected_events
 
 

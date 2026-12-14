@@ -5,12 +5,34 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import AuthorizationError, NotFoundError
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
+
+_verified_members: ContextVar[frozenset[tuple[str, int]]] = ContextVar(
+    "verified_tenant_members", default=frozenset()
+)
+
+
+@contextmanager
+def verified_tenant_members_scope(
+    tenant_id: str, user_ids: tuple[int, ...]
+) -> Iterator[None]:
+    """Supply memberships already verified by the embedding identity provider."""
+    token = _verified_members.set(
+        frozenset((tenant_id, user_id) for user_id in user_ids)
+    )
+    try:
+        yield
+    finally:
+        _verified_members.reset(token)
 
 
 def ensure_user_belongs_to_tenant(
@@ -24,7 +46,12 @@ def ensure_user_belongs_to_tenant(
         raise NotFoundError(f"User {user_id} was not found")
 
     tenant_identifiers = tenant_identifiers_for(session, tenant_id)
-    if not user_belongs_to_tenant(user, tenant_identifiers):
+    if (
+        tenant_id,
+        user_id,
+    ) not in _verified_members.get() and not user_belongs_to_tenant(
+        user, tenant_identifiers
+    ):
         raise AuthorizationError(
             f"User {user_id} does not belong to tenant {tenant_id}"
         )
