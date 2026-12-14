@@ -785,6 +785,7 @@ def test_a_model_that_restarts_itself_stops_at_the_loop_limit(
 class _StockConnector:
     connector_key: str = "erp"
     payload: object = None
+    raises: Exception | None = None
 
     def list_commands(self):
         return (
@@ -794,6 +795,8 @@ class _StockConnector:
         )
 
     def execute(self, request):
+        if self.raises is not None:
+            raise self.raises
         return api.ServiceTaskResult(payload=self.payload)
 
 
@@ -853,6 +856,34 @@ def test_a_fact_source_polls_a_connector(session: Session, user: UserModel) -> N
         _run_jobs(session, T0 + timedelta(minutes=30))
     session.refresh(source)
     assert source.last_error == "ValueError: Connector failed: ERP is down"
+
+
+def test_a_connector_exception_is_recorded_on_the_fact_source(
+    session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, LOW_STOCK)
+    _publish(session, definition.id)
+    source = api.save_fact_source(
+        session,
+        tenant_id=TENANT_ID,
+        process_model_identifier=MODEL,
+        name="stock_level",
+        connector="erp/Stock",
+        parameters={},
+        items_path="items",
+        key_path="sku",
+        value_path="qty",
+        interval_seconds=300,
+        timestamp=T0,
+    )
+    connector = _StockConnector(raises=RuntimeError("ERP timed out"))
+    with api.service_task_registry_scope(api.ServiceTaskRegistry((connector,))):
+        _run_jobs(session, T0 + timedelta(minutes=5))
+    session.refresh(source)
+    assert source.failure_count == 1
+    assert source.last_error == "RuntimeError: ERP timed out"
+    [poll] = _jobs(session, "fact_source_poll")  # one failure doubles the interval
+    assert poll.run_at == T0 + timedelta(minutes=15)
 
 
 def test_a_keyed_fact_source_reply_is_a_snapshot(

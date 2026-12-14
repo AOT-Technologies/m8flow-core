@@ -32,10 +32,10 @@ from SpiffWorkflow.bpmn.specs.event_definitions.timer import TimerEventDefinitio
 from sqlalchemy import CursorResult, delete, insert, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from m8flow_core.errors import BpmnCoreError, ValidationError
+from m8flow_core.errors import ValidationError
 from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.conditional_starts import (
     FACT_SOURCES,
@@ -943,7 +943,9 @@ def execute_fact_source_poll(
                 )
             if source.items_path is not None:
                 _forget_unlisted_keys(session, source, readings, occurred_at)
-    except (BpmnCoreError, ValueError, KeyError, TypeError) as exc:
+    except SQLAlchemyError:
+        raise  # A database failure is not the source's; the job fails and retries.
+    except Exception as exc:  # A connector can raise anything; record it.
         source.failure_count += 1
         source.last_error = f"{type(exc).__name__}: {exc}"[:2000]
     else:

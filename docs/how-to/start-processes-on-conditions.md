@@ -125,8 +125,9 @@ Paths are dotted and can include list indexes. Without `items_path` and
 `key_path`, `value_path` reads one unkeyed value. With them, each reply is a
 snapshot of every key: a key the source wrote before and no longer lists is
 dropped, and its starts re-arm. A value written by someone else since is left
-alone. A failed read increments `failure_count`, records `last_error`, and
-doubles the interval, up to an hour.
+alone. A failed read, including any exception the connector raises, increments
+`failure_count`, records `last_error`, and doubles the interval, up to an hour.
+A database error is not recorded on the source: the poll job fails and retries.
 
 ## Read and prune
 
