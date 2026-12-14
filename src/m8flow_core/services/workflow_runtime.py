@@ -712,6 +712,8 @@ def _settle_conditional_starts(workflow: BpmnWorkflow) -> bool:
     start-condition precheck guards. Spiff would otherwise evaluate every start,
     fail on a variable only another start uses, and leave false starts waiting
     to fire mid-run. An unset variable counts as false, as in the precheck.
+    Raises as the precheck does, so initializing a caller-created instance
+    directly cannot bypass it.
     Returns whether the process was conditional-only.
     """
     starts = [
@@ -728,19 +730,30 @@ def _settle_conditional_starts(workflow: BpmnWorkflow) -> bool:
     if workflow.task_tree.state == TaskState.READY:
         workflow.task_tree.run()
     environment = workflow.script_engine.environment
+    any_holds = False
     for task in workflow.get_tasks(state=TaskState.NOT_FINISHED_MASK):
         if task.workflow is not workflow or not isinstance(task.task_spec, StartEvent):
             continue
+        expression = task.task_spec.event_definition.expression
         try:
             holds = environment.evaluate(
-                task.task_spec.event_definition.expression,
-                dict(task.data),
-                dict(workflow.data),
+                expression, dict(task.data), dict(workflow.data)
             )
         except NameError:
             holds = False
-        if not holds:
+        except Exception as exc:
+            raise ValidationError(
+                f"Error evaluating start condition {expression!r}: {exc}"
+            ) from exc
+        if holds:
+            any_holds = True
+        else:
             task.cancel()
+    if not any_holds:
+        raise StartConditionNotMetError(
+            "This process starts when its condition is met; the supplied data "
+            "does not meet it, so the instance was not initialized"
+        )
     return True
 
 

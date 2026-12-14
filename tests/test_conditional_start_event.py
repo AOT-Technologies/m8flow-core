@@ -17,10 +17,14 @@ import pytest
 from sqlalchemy import func, select
 
 from m8flow_core import api
+from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ensure_v1_role
+from m8flow_core.services.workflow_runtime import (
+    _prepare_process_instance_from_definition,
+)
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 TENANT = "conditional-start"
@@ -201,3 +205,45 @@ def test_broken_condition_is_reported_even_when_another_holds(session) -> None:
 
     session.rollback()
     assert _instance_count(session) == 0
+
+
+def _initialize_directly(session, definition_id: int, user_id: int, data: dict):
+    definition = session.get(BpmnProcessDefinitionModel, definition_id)
+    instance, process_id = _prepare_process_instance_from_definition(
+        session,
+        tenant_id=TENANT,
+        process_definition=definition,
+        process_model_identifier="conditional-start",
+        process_initiator_id=user_id,
+        submission_metadata=data,
+        summary=None,
+        process_version=1,
+        started_at=NOW,
+        bpmn_process_id=None,
+    )
+    return api.execute_command(
+        session,
+        api.InitializeProcessInstanceWorkflowCommand(
+            tenant_id=TENANT,
+            process_instance_id=instance.id,
+            bpmn_xml=definition.source_bpmn_xml,
+            bpmn_process_id=process_id,
+        ),
+    )
+
+
+def test_direct_initialization_rejects_an_unmet_condition(session) -> None:
+    definition_id, user_id = _definition(session, _two_conditional_starts())
+
+    with pytest.raises(api.StartConditionNotMetError):
+        _initialize_directly(session, definition_id, user_id, {"stock_level": "50"})
+
+
+def test_direct_initialization_starts_when_a_condition_holds(session) -> None:
+    definition_id, user_id = _definition(session, _two_conditional_starts())
+
+    instance = _initialize_directly(
+        session, definition_id, user_id, {"stock_level": "5"}
+    )
+
+    assert instance.status == "user_input_required"

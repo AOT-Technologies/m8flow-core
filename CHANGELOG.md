@@ -132,8 +132,8 @@ and what each version part means.
   conditional starts the process starts when any condition holds; the others
   are cancelled, and a condition that fails to evaluate raises
   `ValidationError`. Surrounding whitespace in a condition is ignored.
-  Previously the
-  start raised a raw SpiffWorkflow error and left an orphan instance, or left
+  `InitializeProcessInstanceWorkflowCommand` applies the same check to the
+  instance's metadata. Previously the start raised a raw SpiffWorkflow error and left an orphan instance, or left
   the instance waiting forever on a false condition.
 - Standard BPMN call-activity input and output data associations with isolated
   directional mappings, persisted across child waits. Directions without
