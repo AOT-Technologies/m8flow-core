@@ -38,7 +38,7 @@ The following elements are supported:
 | Start event (none) | |
 | End event (none) | |
 | Message Start Event | Starts a participant through a direct, modeled cross-pool Message Flow. |
-| Intermediate Message Catch Event | Waits for a modeled cross-pool message or, in a single-process definition, [an external message](../how-to/correlate-messages.md). Each uses its own correlation key. |
+| Intermediate Message Catch Event | Waits for a modeled cross-pool message or [an external message](../how-to/correlate-messages.md). A modeled route can deliver to an unkeyed collaboration catch within the shared group. |
 | Intermediate Message Throw Event and Message End Event | Queue a scheduler job for each modeled route to a supported event. |
 | Signal intermediate/end throw | Publishes successfully with zero or more listeners; local delivery is immediate |
 | Signal intermediate catch | Receives matching publications while waiting |
@@ -49,6 +49,7 @@ The following elements are supported:
 | User task | Becomes a human task that users claim and complete |
 | Manual task | Becomes a human task, like a user task |
 | Compensation boundary/throw/end events | Associations to task/subprocess handlers, `activityRef`, both `waitForCompletion` values, durable reverse completion order and nested default compensation. See [Run compensation handlers](../how-to/run-compensation.md). |
+| Compensation event subprocesses | A regular embedded subprocess can contain one inline compensation handler with one compensation-only start event. After the embedded subprocess completes, a compensation throw in the enclosing scope can invoke the handler with that occurrence's completion data. See [Run compensation handlers](../how-to/run-compensation.md#use-a-compensation-event-subprocess). |
 | Transaction and Cancel Events | A Cancel End directly inside a Transaction stops its active work and runs compensation before its attached Cancel Boundary Event. |
 | Task (untyped) | Becomes a human task, like a user task |
 | Script task | Python script run by the SpiffWorkflow script engine |
@@ -69,10 +70,10 @@ The following elements are supported:
 | Multiple and Parallel Multiple event subprocess | A start event with several definitions: signals, at most one timer and at most one condition. A Multiple start fires on the first of them; with `parallelMultiple="true"` it fires once all of them have occurred, and what it has seen so far is kept with the instance. Interrupting and non-interrupting. A non-interrupting one is armed again after each start, but its timer fires once per scope. |
 | Error and escalation events | Error end events and escalation throw and end events, caught by boundary events or by event subprocesses with an error or escalation start event. The nearest matching catcher in the enclosing scopes handles the event; a catcher with no code catches any event of its type. An interrupting event subprocess cancels the rest of its scope; one with `isInterrupting="false"` runs beside the main path. An uncaught escalation is ignored, and an uncaught error end event ends its path. Errors raised by task code are caught only by error boundaries, as described for them above. |
 
-Every event subprocess runs with its scope's current data, including form values
-submitted after the scope started. Once the scope's own flow has finished, no new
-event subprocess starts: waiting ones are withdrawn and the scope completes after
-any that are already running (BPMN 2.0, section 13.4.4).
+Event subprocesses that listen inside an active scope run with that scope's
+current data, including form values submitted after the scope started. When the
+scope's own flow finishes, it withdraws waiting handlers and completes after
+any running handlers finish (BPMN 2.0, section 13.4.4).
 
 Signals need a host-run delivery loop for recipients outside the throwing
 instance. See [Publish and deliver BPMN signals](../how-to/publish-signals.md).
@@ -162,10 +163,10 @@ names that exist in the BPMN, and none of them may also be a key in
 The following elements and behaviors aren't covered:
 
 - Message routing beyond the supported collaboration event pairs
-- External message delivery to starts, boundary events, and event subprocesses
+- External message delivery that creates participant instances through top-level starts
 - Signal starts for collaboration participants
 - Event subprocesses, other than the documented timer, conditional, signal,
-  Multiple, Parallel Multiple, error and escalation forms
+  Multiple, Parallel Multiple, error, escalation and embedded compensation forms
 - Error event subprocesses catching errors raised by task code
 - Non-interrupting boundary events other than signals
 - Multiple/Parallel Multiple events outside event subprocess starts
@@ -187,11 +188,24 @@ Handlers marked `isForCompensation` remain outside normal sequence flow.
 Human handlers, including those nested in handler subprocesses, become normal
 work items. Completed subprocesses retain their scope data; explicit handlers
 replace default recursive compensation. Parent throws exclude active
-subprocesses. Compensation models requiring event subprocesses, loop or
-multi-instance characteristics, call activities, or BPMN error
-handling are rejected. Standard timer date/duration literals and existing
-Spiff timer expressions are accepted in compensation models.
+subprocesses. Inline compensation event subprocesses use the completed parent
+occurrence's data and replace default child compensation. Validation rejects
+mixed event definitions on a compensation start, root-process inline handlers,
+recursive compensation inside inline handlers, and a competing compensation
+handler on the same embedded subprocess. It also rejects other event-subprocess
+combinations, loop or multi-instance characteristics, call activities, and BPMN
+error handling in compensation models. Standard timer date/duration literals
+and existing Spiff timer expressions are accepted in compensation models.
 
+## Collaboration correlation expressions
+
+Collaboration receivers support complete BPMN correlation keys, properties,
+subscriptions and bindings alongside the shared collaboration grouping key.
+Relative paths and explicitly marked or inherited Python expressions are
+supported. See [message correlation](../how-to/correlate-messages.md#correlation-in-collaborations).
+This does not expand conversation/choreography routing or external message-start
+instantiation. Existing supported collaboration message destinations remain the
+boundary of this feature.
 
 ## Persistent Data Store references
 

@@ -29,6 +29,7 @@ from m8flow_core.services.collaboration_recipients import (
 )
 from m8flow_core.services.collaborations import collaboration_gateway_targets
 from m8flow_core.services.message_registry import (
+    _key_digest,
     scope_accepts_event_subprocess,
     scope_data,
     seed_handler_data,
@@ -95,6 +96,8 @@ def execute_collaboration_message_job(
     if route is None:
         raise ValidationError("Collaboration message job has no matching modeled route")
 
+    message_payload = payload.get("message_payload", {})
+    correlation_digest = payload.get("correlation_digest")
     with session.begin_nested():
         if route["target_kind"] == "start":
             ensure_user_belongs_to_tenant(
@@ -108,6 +111,7 @@ def execute_collaboration_message_job(
                 collaboration_correlation_key=key,
                 start_event_id=route["target_ref"],
                 started_at=occurred_at,
+                message_payload=message_payload,
             )
         else:
             gateway_route = route["target_kind"] == "catch" and (
@@ -127,10 +131,21 @@ def execute_collaboration_message_job(
                     activations=activations,
                     first_only=not activations,
                 )
-                ready = [match for match in possible if match[0].status in _DELIVERABLE]
+                ready = [
+                    match
+                    for match in possible
+                    if match[0].status in _DELIVERABLE
+                    and _matches_correlation(
+                        match[3], match[2].data, correlation_digest
+                    )
+                ]
                 if len(ready) == 1:
                     diagnostic = _deliver_to_recipient(
-                        session, ready[0], route=route, occurred_at=occurred_at
+                        session,
+                        ready[0],
+                        route=route,
+                        message_payload=message_payload,
+                        occurred_at=occurred_at,
                     )
                 elif possible or may_wait:
                     diagnostic = (
@@ -151,6 +166,8 @@ def execute_collaboration_message_job(
                     version_id=version_id,
                     key=key,
                     route=route,
+                    message_payload=message_payload,
+                    correlation_digest=correlation_digest,
                     occurred_at=occurred_at,
                 )
             if diagnostic is not None:
@@ -172,6 +189,8 @@ def _deliver_to_waiting_instance(
     version_id: int,
     key: str,
     route: dict[str, Any],
+    message_payload: dict[str, Any],
+    correlation_digest: str | None,
     occurred_at: datetime,
 ) -> str | None:
     matches: list[Recipient] = []
@@ -183,6 +202,7 @@ def _deliver_to_waiting_instance(
         key=key,
         process_id=route["target_process_id"],
         statuses=_DELIVERABLE,
+        for_update=True,
     ):
         if route["target_kind"] == "event_subprocess":
             recipients: list[Any] = [
@@ -200,17 +220,24 @@ def _deliver_to_waiting_instance(
                 else IntermediateCatchEvent
             )
             recipients = []
-            for task in workflow.get_tasks(state=TaskState.WAITING):
+            for task in workflow.get_tasks(
+                state=TaskState.WAITING, spec_name=route["target_ref"]
+            ):
                 if task.workflow is not workflow:
                     continue
                 definition = getattr(task.task_spec, "event_definition", None)
-                if (
-                    task.task_spec.name == route["target_ref"]
-                    and isinstance(task.task_spec, catch_type)
-                    and isinstance(definition, CollaborationCatchDefinition)
+                if isinstance(task.task_spec, catch_type) and isinstance(
+                    definition, CollaborationCatchDefinition
                 ):
                     recipients.append((task, definition))
         for recipient, definition in recipients:
+            data = (
+                scope_data(workflow)
+                if route["target_kind"] == "event_subprocess"
+                else recipient.data
+            )
+            if not _matches_correlation(definition, data, correlation_digest):
+                continue
             matches.append((instance, workflow, recipient, definition))
             if len(matches) > 1:
                 return "ambiguous_recipient"
@@ -218,12 +245,31 @@ def _deliver_to_waiting_instance(
         return "waiting_for_recipient"
 
     return _deliver_to_recipient(
-        session, matches[0], route=route, occurred_at=occurred_at
+        session,
+        matches[0],
+        route=route,
+        message_payload=message_payload,
+        occurred_at=occurred_at,
+    )
+
+
+def _matches_correlation(
+    definition: Any, data: dict[str, Any], correlation_digest: str | None
+) -> bool:
+    paths = getattr(definition, "binding_paths", {})
+    return not paths or (
+        correlation_digest is not None
+        and _key_digest(data, paths) == correlation_digest
     )
 
 
 def _deliver_to_recipient(
-    session: Session, match: Recipient, *, route: dict[str, Any], occurred_at: datetime
+    session: Session,
+    match: Recipient,
+    *,
+    route: dict[str, Any],
+    message_payload: dict[str, Any],
+    occurred_at: datetime,
 ) -> str | None:
     instance, workflow, task, definition = match
     tenant_id = instance.m8f_tenant_id
@@ -240,7 +286,7 @@ def _deliver_to_recipient(
             return "waiting_for_recipient"
         seed_handler_data(task, scope_data(workflow))
         definition = task.task_spec.event_definition
-    _catch_collaboration_message(task, definition)
+    _catch_collaboration_message(task, message_payload, event_definition=definition)
     rearm_boundary(task)
     _advance_waiting_workflow(
         session, process_instance=instance, workflow=workflow, occurred_at=occurred_at

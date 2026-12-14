@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
@@ -17,7 +18,11 @@ from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 
 
 def _complete_pending(
-    connection: Connection, tenant_id: str, user_id: int, expected: str
+    connection: Connection,
+    tenant_id: str,
+    user_id: int,
+    expected: str,
+    task_payload: dict[str, object] | None = None,
 ) -> None:
     with Session(bind=connection) as session:
         [item] = api.execute_query(session, api.GetPendingTasksQuery(tenant_id))
@@ -25,7 +30,8 @@ def _complete_pending(
         item_id = item.id
     api.execute_command(connection, api.ClaimTaskCommand(tenant_id, item_id, user_id))
     api.execute_command(
-        connection, api.CompleteTaskCommand(tenant_id, item_id, user_id)
+        connection,
+        api.CompleteTaskCommand(tenant_id, item_id, user_id, task_payload=task_payload),
     )
 
 
@@ -106,5 +112,95 @@ def test_postgres_compensation_survives_restart_and_connection_dispatch(
                 session, api.GetProcessInstanceQuery(tenant_id, instance_id)
             )
             assert instance.status == "complete"
+    finally:
+        restarted_engine.dispose()
+
+
+@pytest.mark.parametrize("wait", [True, False])
+def test_postgres_inline_compensation_restart_and_rollback(postgres_engine, wait):
+    from m8flow_core.services.compensation_runtime import coordinator
+    from m8flow_core.services.workflow_engine import _restore_workflow
+
+    tenant_id = "inline-compensation-" + uuid4().hex
+    fixture = Path(__file__).parents[1] / (
+        "tests/fixtures/compensation_event_subprocess/row41-compensation-event-subprocess.bpmn"
+    )
+    source = fixture.read_text(encoding="utf-8").replace(
+        '<bpmn:scriptTask id="Evt_void" name="Void receipt">'
+        "<bpmn:script>undo_log.append(&quot;Void receipt&quot;)</bpmn:script>"
+        "</bpmn:scriptTask>",
+        '<bpmn:userTask id="Evt_void" name="Void receipt"/>',
+    )
+    if not wait:
+        source = source.replace(
+            'waitForCompletion="true" activityRef="Sub_payment"',
+            'waitForCompletion="false" activityRef="Sub_payment"',
+        )
+    with Session(postgres_engine) as session:
+        now = datetime.now(UTC)
+        session.add(M8flowTenantModel(id=tenant_id, name=tenant_id, slug=tenant_id))
+        user = UserModel(
+            username=tenant_id,
+            service=tenant_id,
+            service_id=tenant_id,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(user)
+        session.flush()
+        ensure_v1_role(
+            session, tenant_id=tenant_id, role_name=ROLE_ADMIN, user_ids=[user.id]
+        )
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id, tenant_id, user.id, source
+            ),
+        )
+        instance = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id, definition.id, user.id
+            ),
+        )
+        instance_id, user_id = instance.id, user.id
+        session.commit()
+    journal = api.GetProcessInstanceCompensationsQuery(tenant_id, instance_id)
+    with postgres_engine.begin() as connection:
+        _complete_pending(
+            connection, tenant_id, user_id, "Task_confirm", {"keep_order": "No"}
+        )
+        [record] = api.execute_query(connection, journal)
+        assert record.activity_id == "Sub_payment" and record.status == "running"
+        handler_guid = record.handler_task_guid
+    with postgres_engine.connect() as connection:
+        transaction = connection.begin()
+        _complete_pending(connection, tenant_id, user_id, "Evt_void")
+        assert api.execute_query(connection, journal)[0].status == "completed"
+        transaction.rollback()
+    restarted_engine = create_engine(postgres_engine.url)
+    try:
+        with restarted_engine.begin() as connection:
+            [record] = api.execute_query(connection, journal)
+            assert (
+                record.status == "running" and record.handler_task_guid == handler_guid
+            )
+            _complete_pending(connection, tenant_id, user_id, "Evt_void")
+        with Session(restarted_engine) as session:
+            [record] = api.execute_query(session, journal)
+            assert record.status == "completed" and record.attempts == 1
+            instance = api.execute_query(
+                session, api.GetProcessInstanceQuery(tenant_id, instance_id)
+            )
+            assert instance.status == "complete"
+            comp = coordinator(_restore_workflow(instance.workflow_state_json))
+            [handler] = comp.handlers.values()
+            assert handler.data["undo_log"] == ["Refund card"]
+            assert comp.workflow.data["undo_log"] == []
+            with pytest.raises(api.NotFoundError):
+                api.execute_query(
+                    session,
+                    api.GetProcessInstanceCompensationsQuery("other", instance_id),
+                )
     finally:
         restarted_engine.dispose()

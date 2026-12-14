@@ -102,7 +102,9 @@ from m8flow_core.services.event_subprocess_runtime import (
 from m8flow_core.services.lane_assignment import (
     assign_work_item_potential_owners,
 )
+from m8flow_core.services.message_model import read_message_catches
 from m8flow_core.services.message_registry import (
+    _key_digest,
     has_managed_messages,
     sync_instance_messages,
 )
@@ -528,6 +530,7 @@ def _start_collaboration_participant(
     call_activity_resolver: CallActivityResolver | None = None,
     start_event_id: str | None = None,
     timer_start: bool = False,
+    message_payload: dict[str, Any] | None = None,
 ) -> ProcessInstanceModel:
     tenant_id = process_definition.m8f_tenant_id
     if collaboration_correlation_key is None:
@@ -590,7 +593,10 @@ def _start_collaboration_participant(
         ),
     )
     _activate_collaboration_start(
-        workflow, start_event_id=start_event_id, timer_start=timer_start
+        workflow,
+        start_event_id=start_event_id,
+        timer_start=timer_start,
+        message_payload=message_payload,
     )
     if timer_start and start_event_id is not None:
         _cancel_unselected_process_start_events(
@@ -654,7 +660,11 @@ def _cancel_unselected_process_start_events(
 
 
 def _activate_collaboration_start(
-    workflow: BpmnWorkflow, *, start_event_id: str | None, timer_start: bool
+    workflow: BpmnWorkflow,
+    *,
+    start_event_id: str | None,
+    timer_start: bool,
+    message_payload: dict[str, Any] | None = None,
 ) -> None:
     _prime_collaboration_start_events(workflow)
     event_type = (
@@ -683,17 +693,22 @@ def _activate_collaboration_start(
         )
         task.task_spec._update(task)
     elif start_event_id is not None and not timer_start:
-        _catch_collaboration_message(task)
+        _catch_collaboration_message(task, message_payload)
     task.run()
 
 
-def _catch_collaboration_message(task: Any, event_definition: Any = None) -> None:
-    definition = (
-        task.task_spec.event_definition
-        if event_definition is None
-        else event_definition
+def _catch_collaboration_message(
+    task: Any, payload: dict[str, Any] | None = None, *, event_definition: Any = None
+) -> None:
+    task.task_spec.catch(
+        task,
+        BpmnEvent(
+            task.task_spec.event_definition
+            if event_definition is None
+            else event_definition,
+            payload=payload if payload is not None else {},
+        ),
     )
-    task.task_spec.catch(task, BpmnEvent(definition, payload={}))
     task.task_spec._update(task)
 
 
@@ -1871,6 +1886,7 @@ def _enqueue_collaboration_messages(
 ) -> None:
     definition = process_instance.bpmn_process_definition
     routes = definition.collaboration_metadata["message_flows"]
+    catches = None
     gateway_targets = None
     for event in workflow.get_events():
         if not isinstance(event.event_definition, CollaborationThrowDefinition):
@@ -1883,6 +1899,10 @@ def _enqueue_collaboration_messages(
                 or route["target_kind"] is None
             ):
                 continue
+            if catches is None:
+                catches = read_message_catches(_require_source_bpmn_xml(definition))
+            target = (route["target_process_id"], route["target_ref"])
+            message_payload = event.payload.get("message_payload", {})
             qualifier = _hash_payload(
                 {"task_id": event.payload["task_id"], "flow_id": route["id"]}
             )
@@ -1893,13 +1913,17 @@ def _enqueue_collaboration_messages(
                 "message_ref": route["routed_message_ref"],
                 "bpmn_version_id": process_instance.bpmn_version_id,
                 "correlation_key": process_instance.collaboration_correlation_key,
+                "message_payload": message_payload,
+                "correlation_digest": _key_digest(
+                    message_payload, catches[target].property_paths
+                ),
             }
             if route["target_kind"] == "catch":
                 if gateway_targets is None:
                     gateway_targets = collaboration_gateway_targets(
                         definition.source_bpmn_xml
                     )
-                if (route["target_process_id"], route["target_ref"]) in gateway_targets:
+                if target in gateway_targets:
                     payload["gateway_activations"] = capture_gateway_activations(
                         session, process_instance, route
                     )
@@ -1942,6 +1966,14 @@ def _cancel_compensation(
             record["status"] = "cancelled"
     _persist_workflow_state(
         session, process_instance, workflow, occurred_at=occurred_at
+    )
+    # Handler work items may have been created after the instance's relationship
+    # collection was loaded. Close them from the tenant-scoped query as well.
+    _sync_inactive_work_items(
+        session,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
     )
 
 

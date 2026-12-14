@@ -207,9 +207,21 @@ class CompensationBpmnParser(SpiffBpmnParser):
                 event_definitions = [
                     child
                     for child in node.iterchildren("*")
-                    if child.tag.endswith("EventDefinition")
+                    if child.tag.endswith(("EventDefinition", "eventDefinitionRef"))
                 ]
                 if len(compensation) != 1 or len(event_definitions) != 1:
+                    parent = parents.get(node)
+                    if (
+                        node.tag == BPMN + "startEvent"
+                        and parent is not None
+                        and parent.tag == BPMN + "subProcess"
+                        and parent.get("triggeredByEvent") in {"true", "1"}
+                    ):
+                        raise ValidationError(
+                            "Compensation event subprocess start event "
+                            f"{node.get('id')!r} must have exactly one event "
+                            "definition, which must be compensation"
+                        )
                     raise ValidationError(
                         "Compensation events require one event definition"
                     )
@@ -218,6 +230,7 @@ class CompensationBpmnParser(SpiffBpmnParser):
                         "activityRef", compensation[0].get("activityRef").split(":")[-1]
                     )
         self._validate_cancel_events(root, nodes, parents)
+        event_handlers = self._compile_event_subprocesses(root, parents)
         scopes = {
             node
             for node in root.iter("*")
@@ -255,7 +268,7 @@ class CompensationBpmnParser(SpiffBpmnParser):
             for node in root.iter("*")
             if node.get("isForCompensation") in {"true", "1"}
         ]
-        bound: set[str] = set()
+        bound: set[str] = event_handlers
         for scope in scopes:
             for boundary in list(scope):
                 event = boundary.find(BPMN + "compensateEventDefinition")
@@ -426,6 +439,95 @@ class CompensationBpmnParser(SpiffBpmnParser):
                     break
             parents[handler].remove(handler)
             self.compensation_handlers[handler_id] = helper_id
+
+    def _compile_event_subprocesses(
+        self, root: Any, parents: dict[Any, Any]
+    ) -> set[str]:
+        """Bind inline handlers to completed embedded subprocess occurrences."""
+        handlers: set[str] = set()
+        for handler in list(root.iter(BPMN + "subProcess")):
+            if handler.get("triggeredByEvent") not in {"true", "1"}:
+                continue
+            starts = handler.findall(BPMN + "startEvent")
+            if not any(
+                start.find(BPMN + "compensateEventDefinition") is not None
+                for start in starts
+            ):
+                # Other event-subprocess combinations keep their existing rejection.
+                continue
+            if len(starts) != 1:
+                raise ValidationError(
+                    "Compensation event subprocess requires exactly one start event"
+                )
+            start = starts[0]
+            event = start.find(BPMN + "compensateEventDefinition")
+            if event is None:
+                raise ValidationError(
+                    "Compensation event subprocess requires a compensation start"
+                )
+            parent = parents[handler]
+            if (
+                parent.tag != BPMN + "subProcess"
+                or parent.get("triggeredByEvent") in {"true", "1"}
+                or any(
+                    ancestor.get("isForCompensation") in {"true", "1"}
+                    or ancestor.get("triggeredByEvent") in {"true", "1"}
+                    for ancestor in handler.iterancestors()
+                )
+            ):
+                raise ValidationError(
+                    "Compensation event subprocess must belong to a regular "
+                    "embedded subprocess"
+                )
+            handler_id, parent_id = handler.get("id"), parent.get("id")
+            if not handler_id or not parent_id:
+                raise ValidationError("Compensation subprocesses require identifiers")
+            if parent_id in self.compensation_bindings:
+                raise ValidationError(
+                    "An activity must have exactly one compensation handler"
+                )
+            internal_nodes = set(handler.iter("*"))
+            internal_ids = {node.get("id") for node in internal_nodes if node.get("id")}
+            for flow in root.iter(BPMN + "sequenceFlow"):
+                source, target = (
+                    flow.get(ref, "").split(":")[-1]
+                    for ref in ("sourceRef", "targetRef")
+                )
+                touches_handler = (
+                    source in internal_ids
+                    or target in internal_ids
+                    or flow in internal_nodes
+                )
+                if touches_handler and not (
+                    source in internal_ids
+                    and target in internal_ids
+                    and flow in internal_nodes
+                ):
+                    raise ValidationError(
+                        "Compensation event subprocess cannot have external "
+                        "sequence flows"
+                    )
+            if any(
+                node is not event
+                and node.tag
+                in {BPMN + "compensateEventDefinition", BPMN + "cancelEventDefinition"}
+                for node in handler.iter("*")
+            ):
+                raise ValidationError(
+                    "Recursive compensation inside a compensation event "
+                    "subprocess is unsupported"
+                )
+            self.compensation_bindings[parent_id] = {
+                "handler_id": handler_id,
+                "scope": parents[parent].get("id"),
+                "handler_kind": "event_subprocess",
+            }
+            handlers.add(handler_id)
+            # Only the private compiled XML changes; the saved model stays intact.
+            handler.attrib.pop("triggeredByEvent")
+            handler.set("isForCompensation", "true")
+            start.remove(event)
+        return handlers
 
     @staticmethod
     def _validate_cancel_events(

@@ -105,7 +105,7 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
         {
             **SPIFF_CONFIG,
             PersistentDataStore: BpmnDataSpecificationConverter,
-            CollaborationCatchDefinition: MessageEventDefinitionConverter,
+            CollaborationCatchDefinition: RuntimeMessageConverter,
             CollaborationThrowDefinition: MessageEventDefinitionConverter,
             CompensationThrow: CompensationEventConverter,
             CompensationEnd: CompensationEventConverter,
@@ -346,7 +346,11 @@ def _build_workflow(
     subprocess_specs = parser.get_subprocess_specs(selected_process_id)
     if collaboration:
         _bind_collaboration_events(
-            spec, subprocess_specs, selected_process_id, collaboration
+            spec,
+            subprocess_specs,
+            selected_process_id,
+            collaboration,
+            read_message_catches(source),
         )
     bind_data_store_specs(
         [spec, *subprocess_specs.values()], data_store_session, service_task_context
@@ -386,6 +390,7 @@ def _bind_collaboration_events(
     subprocess_specs: Mapping[str, Any],
     process_id: str,
     collaboration: Mapping[str, Any],
+    catches: dict[tuple[str, str], MessageCatch],
 ) -> None:
     for flow in collaboration["message_flows"]:
         if flow["target_kind"] is None:
@@ -412,6 +417,7 @@ def _bind_collaboration_events(
                 None,
             )
             if catch is not None:
+                declaration = catches.get((process_id, flow["target_ref"]))
                 gateways = [
                     gateway
                     for gateway in spec.task_specs.values()
@@ -422,11 +428,19 @@ def _bind_collaboration_events(
                     for gateway in gateways:
                         index = gateway.outputs.index(catch)
                         events = gateway.event_definition.event_definitions
-                        event = events[index]
-                        events[index] = CollaborationCatchDefinition(event.name)
+                        events[index] = (
+                            CollaborationCatchDefinition.from_catch(declaration)
+                            if declaration is not None
+                            else CollaborationCatchDefinition(events[index].name)
+                        )
                     continue
                 catch.event_definition = CollaborationCatchDefinition(
-                    catch.event_definition.name
+                    catch.event_definition.name,
+                    property_paths=declaration.property_paths if declaration else {},
+                    binding_paths=declaration.binding_paths if declaration else {},
+                    message_var=declaration.message_var
+                    if declaration
+                    else catch.event_definition.message_var,
                 )
 
 

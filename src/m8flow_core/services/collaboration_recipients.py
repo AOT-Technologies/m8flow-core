@@ -76,6 +76,7 @@ def _target_workflows(
     key: str | None,
     process_id: str,
     statuses: tuple[ProcessInstanceStatus, ...] | None,
+    for_update: bool = False,
 ) -> Iterator[tuple[ProcessInstanceModel, BpmnWorkflow]]:
     query = select(ProcessInstanceModel).where(
         ProcessInstanceModel.m8f_tenant_id == tenant_id,
@@ -85,6 +86,12 @@ def _target_workflows(
     )
     if statuses is not None:
         query = query.where(ProcessInstanceModel.status.in_(statuses))
+    if for_update:
+        query = (
+            query.order_by(ProcessInstanceModel.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
     for instance in session.scalars(query):
         # Check exact equality even on databases with case-insensitive collation.
         if instance.collaboration_correlation_key != key:

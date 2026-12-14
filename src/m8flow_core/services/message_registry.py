@@ -21,6 +21,10 @@ from sqlalchemy.orm import Session
 
 from m8flow_core.models.messages import MessageSubscriptionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.services.correlation_expressions import (
+    CorrelationPaths,
+    evaluate_expression,
+)
 from m8flow_core.services.message_runtime import RuntimeMessageDefinition
 from m8flow_core.services.signal_runtime import event_starts, scope_key, scopes
 from m8flow_core.services.workflow_engine import _restore_workflow
@@ -36,12 +40,10 @@ def _digest(value: object) -> str:
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
-def _key_digest(data: Mapping[str, Any], paths: dict[str, str]) -> str | None:
+def _key_digest(data: Mapping[str, Any], paths: CorrelationPaths) -> str | None:
     values = {}
     for prop, path in paths.items():
-        value: Any = data
-        for part in path.split("/"):
-            value = value.get(part) if isinstance(value, Mapping) else None
+        value = evaluate_expression(data, path)
         if type(value) not in {str, bool, int, float}:
             return None
         if isinstance(value, float) and not math.isfinite(value):
@@ -211,5 +213,7 @@ def _subscribe(
 
 def refresh_instance_messages(session: Session, instance: ProcessInstanceModel) -> None:
     state = instance.workflow_state_json
-    if state and "RuntimeMessageDefinition" in state:
+    if state and (
+        "RuntimeMessageDefinition" in state or "CollaborationCatchDefinition" in state
+    ):
         sync_instance_messages(session, instance, _restore_workflow(state))
