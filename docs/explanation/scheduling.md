@@ -151,6 +151,15 @@ unfinished, or failed instances therefore do not delay later occurrences.
 If an automatic script or service task fails, its instance is saved in `error`
 and that occurrence is consumed; the next cadence remains scheduled.
 
+A cron `timeCycle` uses Camunda's six fields—seconds, minutes, hours,
+day-of-month, month, and day-of-week—with an optional seventh year field. For
+example, `0 0/1 * * * ?` fires at the start of every minute. Cron timers use
+UTC on every worker, regardless of the host's local timezone. UTC has no
+daylight-saving transitions, so cron schedules do not shift at DST boundaries.
+When polling is delayed, each occurrence is calculated from the prior
+scheduled fire time; missed occurrences are caught up on later polls rather
+than moving the cadence to the poll time.
+
 ### Intermediate and boundary timer lifecycle
 
 Intermediate timer catch events and interrupting timer boundary events share

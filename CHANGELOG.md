@@ -16,8 +16,16 @@ and what each version part means.
 
 ## [Unreleased]
 
+### Changed
+
+- Documented cron timer-start catch-up behavior: every missed scheduled fire
+  creates its own occurrence and process instance, so a long scheduler outage
+  can leave a backlog.
+
 ### Added
 
+- Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
+  calculation and durable recurrence state.
 - Public persistent Data Store provider contract, tenant/session binding, BPMN
   associations, snapshot serialization, atomic outputs, and stale-write errors.
 
@@ -160,6 +168,10 @@ and what each version part means.
   arbitration by runtime consumption order and the one-timer limit per gateway.
   Regression coverage verifies independent timers and signal subscriptions on
   concurrent gateways across restarts.
+
+- Message correlation no longer reads correlation keys nested inside a
+  `conversation`; put them directly on the `collaboration`. Conversations are
+  modeling-only and are otherwise ignored.
 
 - Message and compensation migration revisions now use `message_correlation`
   and `compensation_journal`. Updated migration tooling translates legacy

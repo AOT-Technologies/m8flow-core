@@ -78,10 +78,14 @@ Missing:
 
 ## Timers and scheduling
 
-Timer start events, recurring `timeCycle` timer starts, intermediate timers,
-interrupting boundary timers, and scheduled retries are stored as scheduler
-jobs. Your application runs them with `run_due_scheduler_jobs`, inline or
-from Celery.
+Timer start events, ISO 8601 and Camunda-style cron recurring `timeCycle` timer
+starts, intermediate timers, interrupting boundary timers, and scheduled retries
+are stored as scheduler jobs. Your application runs them with
+`run_due_scheduler_jobs`, inline or from Celery.
+
+Cron timers use UTC. The `L` modifier in the day-of-week field is unsupported
+and fails BPMN import with a validation error. The Camunda year field supports
+1970 through 2199.
 
 Missing:
 
@@ -179,6 +183,12 @@ The following BPMN features aren't tested in the library:
   caught only by a matching error boundary. Error event subprocesses catch
   errors thrown by the model, such as by an error end event, but not these.
 - **Other non-interrupting events**, beyond the tested timer and signal forms.
+- **Conversations and Choreographies.** These modeling-only views aren't
+  executed: the parser ignores Conversation, Sub-Conversation, Call
+  Conversation, Conversation Link and Choreography elements, and message
+  correlation reads only correlation keys placed directly on the
+  collaboration, not ones nested in a Conversation. Hosts should reject them
+  so modelers aren't misled.
 
 Each event-based gateway supports at most one timer catch branch; models with
 multiple timer branches on the same gateway are rejected. This limit does not
@@ -200,7 +210,7 @@ Missing:
 
 - Search and filter APIs for workflow history
 - Audit trails for administrative actions
-- Metrics and tracing hooks
+- Metrics and tracing hooks, including scheduler lateness and backlog metrics
 - Job and process dashboards
 - Replay and recovery commands
 
