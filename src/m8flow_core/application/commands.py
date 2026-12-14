@@ -26,6 +26,8 @@ class CorrelateMessageCommand:
     process_definition_id: int | None = None
     process_instance_id: int | None = None
 
+    collaboration_correlation_key: str | None = None
+
 
 @dataclass(frozen=True, slots=True)
 class PublishSignalCommand:

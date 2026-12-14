@@ -17,9 +17,16 @@ from SpiffWorkflow.bpmn.parser.ValidationException import (
 )
 from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
 from SpiffWorkflow.bpmn.script_engine.python_environment import TaskDataEnvironment
+from SpiffWorkflow.bpmn.serializer.default.event_definition import (
+    TimerConditionalEventDefinitionConverter,
+)
 from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
 from SpiffWorkflow.bpmn.serializer.helpers import BpmnDataSpecificationConverter
 from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
+from SpiffWorkflow.bpmn.specs.event_definitions.multiple import (
+    MultipleEventDefinition,
+)
+from SpiffWorkflow.bpmn.specs.event_definitions.timer import CycleTimerEventDefinition
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.dmn.specs.model import DecisionTable
 from SpiffWorkflow.spiff.serializer.config import SPIFF_CONFIG
@@ -58,6 +65,11 @@ from m8flow_core.services.compensation_parser import (
 from m8flow_core.services.compensation_runtime import (
     CompensationCoordinator,
     connector_compensation_metadata,
+)
+from m8flow_core.services.cron_timers import (
+    CronCycleTimerEventDefinition,
+    is_cron_expression,
+    normalize_cron_expression,
 )
 from m8flow_core.services.data_stores import (
     PersistentDataStore,
@@ -100,13 +112,14 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
         {
             **SPIFF_CONFIG,
             PersistentDataStore: BpmnDataSpecificationConverter,
-            CollaborationCatchDefinition: MessageEventDefinitionConverter,
+            CollaborationCatchDefinition: RuntimeMessageConverter,
             CollaborationThrowDefinition: MessageEventDefinitionConverter,
             CompensationThrow: CompensationEventConverter,
             CompensationEnd: CompensationEventConverter,
             TransactionCancelEnd: EventConverter,
             RuntimeMessageDefinition: RuntimeMessageConverter,
             MappedCallActivity: MappedCallActivityConverter,
+            CronCycleTimerEventDefinition: TimerConditionalEventDefinitionConverter,
         }
     ),
     version=_WORKFLOW_STATE_SERIALIZER_VERSION,
@@ -175,10 +188,44 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
                 pass
         super().add_bpmn_str(bpmn_str, filename=filename)
 
+    def get_spec(self, process_id: str, required: bool = True) -> Any:
+        spec = super().get_spec(process_id, required=required)
+        if spec is not None:
+            _adapt_cron_timer_definitions(spec)
+        return spec
+
     def get_engine(self, decision_ref: str, node: object) -> Any:
         if not self._use_noop_dmn_engine:
             return super().get_engine(decision_ref, node)
         return _NoopDMNEngine(decision_ref)
+
+
+def _adapt_cron_timer_definitions(spec: Any) -> None:
+    """Replace whitespace cron cycles after Spiff has parsed the BPMN structure."""
+
+    def adapt(event_definition: Any) -> Any:
+        if isinstance(event_definition, MultipleEventDefinition):
+            event_definition.event_definitions = [
+                adapt(child) for child in event_definition.event_definitions
+            ]
+            return event_definition
+        if (
+            isinstance(event_definition, CycleTimerEventDefinition)
+            and not isinstance(event_definition, CronCycleTimerEventDefinition)
+            and is_cron_expression(event_definition.expression)
+        ):
+            normalized = normalize_cron_expression(event_definition.expression)
+            return CronCycleTimerEventDefinition(
+                name=event_definition.name,
+                expression=normalized,
+                description=event_definition.description,
+            )
+        return event_definition
+
+    for task_spec in spec.task_specs.values():
+        event_definition = getattr(task_spec, "event_definition", None)
+        if event_definition is not None:
+            task_spec.event_definition = adapt(event_definition)
 
 
 class BpmnError(Exception):
@@ -340,7 +387,11 @@ def _build_workflow(
     subprocess_specs = parser.get_subprocess_specs(selected_process_id)
     if collaboration:
         _bind_collaboration_events(
-            spec, subprocess_specs, selected_process_id, collaboration
+            spec,
+            subprocess_specs,
+            selected_process_id,
+            collaboration,
+            read_message_catches(source),
         )
     bind_data_store_specs(
         [spec, *subprocess_specs.values()], data_store_session, service_task_context
@@ -378,6 +429,7 @@ def _bind_collaboration_events(
     subprocess_specs: Mapping[str, Any],
     process_id: str,
     collaboration: Mapping[str, Any],
+    catches: dict[tuple[str, str], MessageCatch],
 ) -> None:
     for flow in collaboration["message_flows"]:
         if flow["target_kind"] is None:
@@ -404,8 +456,14 @@ def _bind_collaboration_events(
                 None,
             )
             if catch is not None:
+                declaration = catches.get((process_id, flow["target_ref"]))
                 catch.event_definition = CollaborationCatchDefinition(
-                    catch.event_definition.name
+                    catch.event_definition.name,
+                    property_paths=declaration.property_paths if declaration else {},
+                    binding_paths=declaration.binding_paths if declaration else {},
+                    message_var=declaration.message_var
+                    if declaration
+                    else catch.event_definition.message_var,
                 )
 
 

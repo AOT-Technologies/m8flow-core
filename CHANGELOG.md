@@ -16,16 +16,30 @@ and what each version part means.
 
 ## [Unreleased]
 
+### Changed
+
+- Documented cron timer-start catch-up behavior: every missed scheduled fire
+  creates its own occurrence and process instance, so a long scheduler outage
+  can leave a backlog.
+
 ### Added
 
+- Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
+  calculation and durable recurrence state.
 - Top-level Multiple and Parallel Multiple Signal Starts, durable partial
   progress, and a host API for activating published Signal Starts.
-
 - Public persistent Data Store provider contract, tenant/session binding, BPMN
   associations, snapshot serialization, atomic outputs, and stale-write errors.
 
 
 ### Fixed
+
+- Embedded compensation event subprocesses now compile as private undo handlers,
+  register on parent completion, and execute with occurrence-specific snapshots.
+  Journal recovery, human/timer waits, retry, and caller-owned transactions are
+  preserved. Termination also closes handler work items created after the
+  instance task collection was loaded. A mixed compensation start reports the
+  offending event and requires exactly one compensation event definition.
 
 - Clarified that Data Store providers must use `context.session` and its current
   transaction and savepoint, without independent persistence, commits, or
@@ -71,6 +85,13 @@ and what each version part means.
   errored instance.
 
 ### Added
+
+- BPMN correlation keys, properties, subscriptions and bindings now select
+  collaboration recipients within their shared group. Retrieval and binding
+  expressions support explicit/inherited Python in addition to legacy paths.
+  Internal jobs persist payloads and evaluated correlation digests across retries.
+  External delivery accepts `collaboration_correlation_key` or an explicit instance.
+  A process can mix keyed and unkeyed catches for different messages.
 
 - Standard BPMN call-activity input and output data associations with isolated
   directional mappings, persisted across child waits. Directions without
@@ -123,6 +144,10 @@ and what each version part means.
   `nrOfCompletedInstances`, and a `completionCondition` can use them.
 
 ### Changed
+
+- Message correlation no longer reads correlation keys nested inside a
+  `conversation`; put them directly on the `collaboration`. Conversations are
+  modeling-only and are otherwise ignored.
 
 - Message and compensation migration revisions now use `message_correlation`
   and `compensation_journal`. Updated migration tooling translates legacy

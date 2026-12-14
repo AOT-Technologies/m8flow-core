@@ -265,6 +265,11 @@ def collaboration_parser_source(source: bytes) -> bytes:
             ref = _local_ref(node, attribute, namespace)
             if ref is not None:
                 node.set(attribute, ref)
+    # Core owns correlation compilation. Keep it out of Spiff's native router;
+    # this normalized document is only a parser copy, never the stored source.
+    for node in list(root.iter()):
+        if isinstance(node.tag, str) and node.tag.startswith(_BPMN + "correlation"):
+            node.getparent().remove(node)
     for process in root.findall(_BPMN + "process"):
         if process.get("isExecutable") == "1":
             process.set("isExecutable", "true")
