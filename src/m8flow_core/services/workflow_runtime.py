@@ -18,11 +18,18 @@ from uuid import UUID, uuid4
 from defusedxml import ElementTree
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.specs.control import StartEventSplit
+from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
+    ConditionalEventDefinition,
+)
 from SpiffWorkflow.bpmn.specs.event_definitions.item_aware_event import (
     ErrorEventDefinition,
 )
+from SpiffWorkflow.bpmn.specs.event_definitions.multiple import MultipleEventDefinition
 from SpiffWorkflow.bpmn.specs.event_definitions.simple import NoneEventDefinition
-from SpiffWorkflow.bpmn.specs.event_definitions.timer import TimerEventDefinition
+from SpiffWorkflow.bpmn.specs.event_definitions.timer import (
+    CycleTimerEventDefinition,
+    TimerEventDefinition,
+)
 from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import BoundaryEvent
 from SpiffWorkflow.bpmn.specs.mixins.events.start_event import StartEvent
 from SpiffWorkflow.bpmn.util import BpmnEvent
@@ -79,7 +86,9 @@ from m8flow_core.services.call_activities import (
 from m8flow_core.services.collaboration_events import (
     CollaborationThrowDefinition,
 )
+from m8flow_core.services.collaboration_recipients import capture_gateway_activations
 from m8flow_core.services.collaborations import (
+    collaboration_gateway_targets,
     collaboration_parser_source,
     lock_collaboration_definition,
     lock_collaboration_instance,
@@ -101,7 +110,9 @@ from m8flow_core.services.lane_assignment import (
     assign_work_item_potential_owners,
 )
 from m8flow_core.services.manual_task_retries import retryable_bpmn_task_ids
+from m8flow_core.services.message_model import read_message_catches
 from m8flow_core.services.message_registry import (
+    _key_digest,
     has_managed_messages,
     sync_instance_messages,
 )
@@ -119,7 +130,9 @@ from m8flow_core.services.scheduler_jobs import (
     upsert_scheduler_job,
 )
 from m8flow_core.services.signal_runtime import (
-    RuntimeSignalDefinition,
+    _runtime_signal_definitions,
+    signal_start_requires_event,
+    top_level_signal_start_ids,
 )
 from m8flow_core.services.tenant_users import (
     ensure_user_belongs_to_tenant,
@@ -234,6 +247,16 @@ def initialize_process_instance_workflow(
             process_instance_id=process_instance_id,
         ),
     )
+    _cancel_conditional_starts(workflow, manual=True)
+    signal_starts = top_level_signal_start_ids(bpmn_xml, bpmn_process_id)
+    if signal_starts and any(
+        isinstance(start.event_definition, NoneEventDefinition)
+        for start in workflow.spec.bpmn_start_events
+    ):
+        _prime_collaboration_start_events(workflow)
+        for task in workflow.get_tasks(state=TaskState.READY | TaskState.WAITING):
+            if task.workflow is workflow and task.task_spec.name in signal_starts:
+                task.cancel()
     try:
         _run_workflow_with_service_task_failure_handling(
             session,
@@ -336,6 +359,16 @@ def initialize_process_instance_from_definition(
             )
     if collaboration_correlation_key is not None:
         raise ValidationError("A correlation key requires a collaboration definition")
+    if signal_start_requires_event(
+        _require_source_bpmn_xml(process_definition), bpmn_process_id=bpmn_process_id
+    ):
+        raise ValidationError("This process starts through a modeled signal")
+    from m8flow_core.services.conditional_starts import starts_only_on_conditions
+
+    if starts_only_on_conditions(
+        _require_source_bpmn_xml(process_definition), bpmn_process_id
+    ):
+        raise ValidationError(CONDITIONAL_START_ONLY_MESSAGE)
     process_instance, selected_process_id = _prepare_process_instance_from_definition(
         session,
         tenant_id=tenant_id,
@@ -441,6 +474,7 @@ def _initialize_process_instance_from_timer_start_definition(
             process_instance_id=process_instance.id,
         ),
     )
+    _cancel_conditional_starts(workflow, manual=False)
     try:
         has_plain_start = any(
             isinstance(start.event_definition, NoneEventDefinition)
@@ -543,6 +577,7 @@ def _start_collaboration_participant(
     start_event_id: str | None = None,
     timer_start: bool = False,
     message_payload: dict[str, Any] | None = None,
+    conditional_data: Mapping[str, Any] | None = None,
 ) -> ProcessInstanceModel:
     tenant_id = process_definition.m8f_tenant_id
     if collaboration_correlation_key is None:
@@ -613,6 +648,7 @@ def _start_collaboration_participant(
         start_event_id=start_event_id,
         timer_start=timer_start,
         message_payload=message_payload,
+        conditional_data=conditional_data,
     )
     if timer_start and start_event_id is not None:
         _cancel_unselected_process_start_events(
@@ -628,13 +664,13 @@ def _start_collaboration_participant(
             occurred_at=occurred_at,
         )
     except (ServiceTaskExecutionError, CompensationExecutionError):
-        if not timer_start:
+        if not timer_start and conditional_data is None:
             raise
         # Keep the transition to error in this savepoint. Letting the failure
         # escape would roll back the timer-created participant with the savepoint.
         return process_instance
     except WorkflowTaskException as exc:
-        if not timer_start:
+        if not timer_start and conditional_data is None:
             raise
         failed_task = _failed_task(workflow, exc)
         _transition_process_instance_to_error_for_failed_workflow_task(
@@ -681,7 +717,18 @@ def _activate_collaboration_start(
     start_event_id: str | None,
     timer_start: bool,
     message_payload: dict[str, Any] | None = None,
+    conditional_data: Mapping[str, Any] | None = None,
 ) -> None:
+    # Priming runs every start event's update, which evaluates conditions, so
+    # settle the conditional starts first.
+    if conditional_data is not None:
+        if start_event_id is None:
+            raise ValidationError("A conditional start needs its start event id")
+        _select_conditional_start(workflow, start_event_id, conditional_data)
+    else:
+        _cancel_conditional_starts(
+            workflow, manual=start_event_id is None and not timer_start
+        )
     _prime_collaboration_start_events(workflow)
     event_type = (
         NoneEventDefinition
@@ -690,12 +737,20 @@ def _activate_collaboration_start(
         if timer_start
         else MessageEventDefinition
     )
+
+    def matches(definition: object) -> bool:
+        if conditional_data is not None:
+            return _conditional_definition(definition) is not None
+        if timer_start:
+            return _timer_definition(definition) is not None
+        return isinstance(definition, event_type)
+
     starts = [
         task
         for task in workflow.get_tasks(state=TaskState.READY | TaskState.WAITING)
         if task.workflow is workflow
         and isinstance(task.task_spec, StartEvent)
-        and isinstance(task.task_spec.event_definition, event_type)
+        and matches(task.task_spec.event_definition)
         and (start_event_id is None or task.task_spec.name == start_event_id)
     ]
     if len(starts) != 1:
@@ -703,7 +758,13 @@ def _activate_collaboration_start(
             "The participant needs exactly one matching start event"
         )
     task = starts[0]
-    if timer_start and task.state == TaskState.WAITING:
+    if conditional_data is not None:
+        _deliver_condition(task)
+        if task.state != TaskState.READY:
+            raise ValidationError(
+                f"The condition of start event {start_event_id!r} is not true"
+            )
+    elif timer_start and task.state == TaskState.WAITING:
         task.internal_data["event_value"] = _forced_due_timer_event_value(
             task.internal_data.get("event_value")
         )
@@ -713,13 +774,209 @@ def _activate_collaboration_start(
     task.run()
 
 
+CONDITIONAL_START_ONLY_MESSAGE = (
+    "This process starts automatically when its condition becomes true. "
+    "It has no start event that can be started by hand."
+)
+
+
+def _conditional_definition(
+    event_definition: object,
+) -> ConditionalEventDefinition | None:
+    """Return a start event's condition, including one inside a Multiple trigger."""
+    if isinstance(event_definition, ConditionalEventDefinition):
+        return event_definition
+    if isinstance(event_definition, MultipleEventDefinition) and not (
+        event_definition.parallel
+    ):
+        return next(
+            (
+                item
+                for item in event_definition.event_definitions
+                if isinstance(item, ConditionalEventDefinition)
+            ),
+            None,
+        )
+    return None
+
+
+def _top_start_tasks(workflow: BpmnWorkflow) -> list[Task]:
+    return [
+        task
+        for task in workflow.get_tasks()
+        if task.workflow is workflow and isinstance(task.task_spec, StartEvent)
+    ]
+
+
+def _cancel_conditional_starts(workflow: BpmnWorkflow, *, manual: bool) -> None:
+    """Keep conditional start events out of a start triggered another way.
+
+    Spiff activates every start event of a process at once, and a conditional
+    start evaluates its condition straight away against an instance that has
+    no data yet. Only the condition watcher starts these events. A Multiple
+    start never evaluates its condition itself, so it can stay.
+    """
+    starts = _top_start_tasks(workflow)
+    conditional = [
+        task
+        for task in starts
+        if isinstance(task.task_spec.event_definition, ConditionalEventDefinition)
+    ]
+    if manual and conditional and len(conditional) == len(starts):
+        raise ValidationError(CONDITIONAL_START_ONLY_MESSAGE)
+    for task in conditional:
+        if not task.has_state(TaskState.FINISHED_MASK):
+            task.cancel()
+
+
+def _select_conditional_start(
+    workflow: BpmnWorkflow, start_event_id: str, data: Mapping[str, Any]
+) -> Task:
+    """Seed the condition's facts and cancel every other start event."""
+    workflow.task_tree.set_data(**dict(data))
+    chosen = None
+    for task in _top_start_tasks(workflow):
+        if task.task_spec.name == start_event_id:
+            chosen = task
+        elif not task.has_state(TaskState.FINISHED_MASK):
+            task.cancel()
+    if (
+        chosen is None
+        or _conditional_definition(chosen.task_spec.event_definition) is None
+    ):
+        raise ValidationError(
+            f"Start event {start_event_id!r} is not a conditional start"
+        )
+    return chosen
+
+
+def _deliver_condition(task: Task) -> None:
+    """Fire a condition that sits inside a Multiple trigger.
+
+    Spiff evaluates a plain conditional start itself, but never the condition
+    inside a Multiple, so deliver it as the trigger that fired.
+    """
+    definition = task.task_spec.event_definition
+    if isinstance(definition, MultipleEventDefinition):
+        condition = _conditional_definition(definition)
+        task.task_spec.catch(task, BpmnEvent(condition, payload={}))
+        task.task_spec._update(task)
+
+
+def _initialize_process_instance_from_conditional_start(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_definition_id: int,
+    process_initiator_id: int,
+    start_event_id: str,
+    bpmn_process_id: str | None,
+    data: Mapping[str, Any],
+    started_at: datetime | None = None,
+) -> ProcessInstanceModel:
+    """Start one instance from a conditional start event with its facts."""
+    ensure_user_belongs_to_tenant(
+        session,
+        tenant_id=tenant_id,
+        user_id=process_initiator_id,
+    )
+    process_definition = _load_process_definition(
+        session,
+        tenant_id=tenant_id,
+        bpmn_process_definition_id=process_definition_id,
+    )
+    if process_definition.collaboration_metadata is not None:
+        lock_collaboration_definition(session, process_definition)
+        return _start_collaboration_participant(
+            session,
+            process_definition=process_definition,
+            process_initiator_id=process_initiator_id,
+            bpmn_process_id=bpmn_process_id,
+            started_at=started_at,
+            start_event_id=start_event_id,
+            conditional_data=data,
+        )
+    process_model_identifier = process_definition.process_model_identifier or str(
+        process_definition.id
+    )
+    process_instance, selected_process_id = (
+        _prepare_process_instance_from_definition_in_session(
+            session,
+            tenant_id=tenant_id,
+            process_definition=process_definition,
+            process_model_identifier=process_model_identifier,
+            process_initiator_id=process_initiator_id,
+            submission_metadata=None,
+            summary=None,
+            process_version=1,
+            started_at=started_at,
+            bpmn_process_id=bpmn_process_id,
+        )
+    )
+    occurred_at = _resolve_timestamp(started_at)
+    workflow = _build_workflow(
+        bpmn_xml=_require_source_bpmn_xml(process_definition),
+        dmn_xml=process_definition.source_dmn_xml,
+        bpmn_process_id=selected_process_id,
+        service_task_context=_service_task_execution_context(
+            tenant_id=tenant_id,
+            process_instance_id=process_instance.id,
+            process_definition_id=process_definition.id,
+        ),
+    )
+    _seed_runtime_definitions(
+        session,
+        tenant_id=tenant_id,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+    )
+    chosen = _select_conditional_start(workflow, start_event_id, data)
+    _deliver_condition(chosen)
+    try:
+        _run_workflow_with_service_task_failure_handling(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+        )
+    except WorkflowTaskException as exc:
+        failed_task = _failed_task(workflow, exc)
+        _transition_process_instance_to_error_for_failed_workflow_task(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            failed_task_guid=(str(failed_task.id) if failed_task is not None else None),
+        )
+        return process_instance
+    except (ServiceTaskExecutionError, CompensationExecutionError):
+        # The runtime persisted the failed instance; it still counts as started.
+        return process_instance
+    if not chosen.has_state(TaskState.COMPLETED):
+        raise ValidationError(
+            f"The condition of start event {start_event_id!r} is not true"
+        )
+    return _finalize_initialized_process_instance_workflow(
+        session,
+        tenant_id=tenant_id,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+    )
+
+
 def _catch_collaboration_message(
-    task: Any, payload: dict[str, Any] | None = None
+    task: Any, payload: dict[str, Any] | None = None, *, event_definition: Any = None
 ) -> None:
     task.task_spec.catch(
         task,
         BpmnEvent(
-            task.task_spec.event_definition,
+            task.task_spec.event_definition
+            if event_definition is None
+            else event_definition,
             payload=payload if payload is not None else {},
         ),
     )
@@ -1422,9 +1679,7 @@ def _failure_state_may_use_independent_session(
         and not coordinator(workflow)
         and not has_managed_messages(workflow)
         and not any(
-            isinstance(
-                getattr(task_spec, "event_definition", None), RuntimeSignalDefinition
-            )
+            _runtime_signal_definitions(getattr(task_spec, "event_definition", None))
             for spec in [workflow.spec, *workflow.subprocess_specs.values()]
             for task_spec in spec.task_specs.values()
         )
@@ -1440,9 +1695,11 @@ def _run_workflow_with_service_task_failure_handling(
     occurred_at: datetime,
     autonomous_failure_state_persistence: bool = False,
 ) -> None:
+    from m8flow_core.services.conditional_starts import bind_fact_runtime
     from m8flow_core.services.signal_registry import bind_signal_runtime
 
     bind_signal_runtime(session, process_instance, workflow, occurred_at)
+    bind_fact_runtime(session, process_instance, workflow, occurred_at)
     try:
         if comp := coordinator(workflow):
             comp.run()
@@ -1950,10 +2207,8 @@ def _enqueue_collaboration_messages(
 ) -> None:
     definition = process_instance.bpmn_process_definition
     routes = definition.collaboration_metadata["message_flows"]
-    from m8flow_core.services.message_model import read_message_catches
-    from m8flow_core.services.message_registry import _key_digest
-
-    catches = read_message_catches(_require_source_bpmn_xml(definition))
+    catches = None
+    gateway_targets = None
     for event in workflow.get_events():
         if not isinstance(event.event_definition, CollaborationThrowDefinition):
             workflow.bpmn_events.append(event)
@@ -1965,9 +2220,34 @@ def _enqueue_collaboration_messages(
                 or route["target_kind"] is None
             ):
                 continue
+            if catches is None:
+                catches = read_message_catches(_require_source_bpmn_xml(definition))
+            target = (route["target_process_id"], route["target_ref"])
+            message_payload = event.payload.get("message_payload", {})
             qualifier = _hash_payload(
                 {"task_id": event.payload["task_id"], "flow_id": route["id"]}
             )
+            payload = {
+                "flow_id": route["id"],
+                "source_ref": event.payload["source_ref"],
+                "source_task_id": event.payload["task_id"],
+                "message_ref": route["routed_message_ref"],
+                "bpmn_version_id": process_instance.bpmn_version_id,
+                "correlation_key": process_instance.collaboration_correlation_key,
+                "message_payload": message_payload,
+                "correlation_digest": _key_digest(
+                    message_payload, catches[target].property_paths
+                ),
+            }
+            if route["target_kind"] == "catch":
+                if gateway_targets is None:
+                    gateway_targets = collaboration_gateway_targets(
+                        definition.source_bpmn_xml
+                    )
+                if target in gateway_targets:
+                    payload["gateway_activations"] = capture_gateway_activations(
+                        session, process_instance, route
+                    )
             upsert_scheduler_job(
                 session,
                 tenant_id=process_instance.m8f_tenant_id,
@@ -1980,21 +2260,7 @@ def _enqueue_collaboration_messages(
                 process_instance_id=process_instance.id,
                 bpmn_process_definition_id=definition.id,
                 run_at=occurred_at,
-                payload_json={
-                    "flow_id": route["id"],
-                    "source_ref": event.payload["source_ref"],
-                    "source_task_id": event.payload["task_id"],
-                    "message_ref": route["routed_message_ref"],
-                    "bpmn_version_id": process_instance.bpmn_version_id,
-                    "correlation_key": process_instance.collaboration_correlation_key,
-                    "message_payload": event.payload.get("message_payload", {}),
-                    "correlation_digest": _key_digest(
-                        event.payload.get("message_payload", {}),
-                        catches[
-                            (route["target_process_id"], route["target_ref"])
-                        ].property_paths,
-                    ),
-                },
+                payload_json=payload,
                 created_at=occurred_at,
                 updated_at=occurred_at,
             )
@@ -2974,7 +3240,7 @@ def _collect_timer_start_payloads_for_definition(
         for process_id in collaboration["executable_process_ids"]:
             spec = parser.get_spec(process_id)
             if not any(
-                isinstance(start.event_definition, TimerEventDefinition)
+                _timer_definition(start.event_definition) is not None
                 for start in spec.bpmn_start_events
             ):
                 continue
@@ -3001,6 +3267,55 @@ def _collect_timer_start_payloads_for_definition(
     # persistent data-store writes during definition import.
     _prime_collaboration_start_events(workflow)
     return _collect_timer_start_payloads(workflow, include_ready=True)
+
+
+def _timer_definition(event_definition: object) -> TimerEventDefinition | None:
+    """Return a start event's timer, including one inside a Multiple trigger.
+
+    A Multiple start fires on any one of its triggers, so its timer is scheduled
+    like a plain timer start. A Parallel Multiple start needs every trigger at
+    once, which one timer job can't satisfy, so it has none.
+    """
+    if isinstance(event_definition, TimerEventDefinition):
+        return event_definition
+    if isinstance(event_definition, MultipleEventDefinition) and not (
+        event_definition.parallel
+    ):
+        return next(
+            (
+                item
+                for item in event_definition.event_definitions
+                if isinstance(item, TimerEventDefinition)
+            ),
+            None,
+        )
+    return None
+
+
+def _prime_multiple_start_timer(
+    task: Task, timer_definition: TimerEventDefinition
+) -> None:
+    """Compute the due time of a timer inside a Multiple start trigger.
+
+    Spiff only does this for a plain timer start, so a Multiple start has no
+    event_value until core sets one the same way.
+    """
+    if task.internal_data.get("event_value") is not None:
+        return
+    if isinstance(timer_definition, CycleTimerEventDefinition):
+        expression = task.workflow.script_engine.evaluate(
+            task, timer_definition.expression
+        )
+        cycles, start, duration = TimerEventDefinition.parse_iso_recurring_interval(
+            expression
+        )
+        task.internal_data["event_value"] = {
+            "cycles": cycles,
+            "next": start.isoformat(),
+            "duration": duration.total_seconds(),
+        }
+        return
+    timer_definition.has_fired(task)
 
 
 def _definition_contains_timer_start_event(source_bpmn_xml: str | bytes) -> bool:
@@ -3044,10 +3359,6 @@ def _collect_waiting_timer_payloads(
     timer_payloads: list[dict[str, Any]] = []
     states = TaskState.WAITING | TaskState.READY if include_ready else TaskState.WAITING
     for task in runtime_tasks(workflow, state=states):
-        # A Multiple event subprocess start may wait for a timer too.
-        event_definition = pending_timer(task)
-        if event_definition is None:
-            continue
         # Only the top-level process's start events start new instances. An
         # event subprocess's timer start runs inside a live instance, so it is
         # scheduled like an intermediate timer.
@@ -3058,6 +3369,15 @@ def _collect_waiting_timer_payloads(
             continue
         if start_event_type_name == "only" and not is_start_event:
             continue
+        if is_start_event:
+            event_definition = _timer_definition(task.task_spec.event_definition)
+        else:
+            # Gateways and Multiple event subprocess starts can contain a timer.
+            event_definition = pending_timer(task)
+        if event_definition is None:
+            continue
+        if is_start_event and event_definition is not task.task_spec.event_definition:
+            _prime_multiple_start_timer(task, event_definition)
 
         raw_event_value = _waiting_timer_event_value(task)
         timer_payloads.append(
@@ -3092,10 +3412,17 @@ def _force_waiting_timer_start_task_due(
         if type(task.task_spec).__name__ != "StartEvent":
             continue
         event_definition = getattr(task.task_spec, "event_definition", None)
-        if not isinstance(event_definition, TimerEventDefinition):
+        timer_definition = _timer_definition(event_definition)
+        if timer_definition is None:
             continue
         if getattr(task.task_spec, "name", None) != timer_start_task_spec_name:
             continue
+        if timer_definition is not event_definition:
+            # Spiff doesn't run a timer inside a Multiple trigger on its own, so
+            # deliver the due timer as the trigger that fired.
+            task.task_spec.catch(task, BpmnEvent(timer_definition, payload={}))
+            task.task_spec._update(task)
+            return True
 
         internal_data = getattr(task, "internal_data", None)
         if not isinstance(internal_data, MutableMapping):

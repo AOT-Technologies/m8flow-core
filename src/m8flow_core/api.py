@@ -15,10 +15,18 @@ Import BPMN collaborations with ``ImportBpmnProcessDefinitionCommand``,
 select a participant when starting an instance, and poll modeled messages
 with ``run_due_scheduler_jobs``. An explicit ``process_xml_digest`` identifies
 an immutable collaboration deployment; omitting it uses the source SHA-256.
+
+Exclusive event-based gateways support signal races with timers and modeled
+collaboration messages. The first event consumed wins; losing waits are retired.
+An overdue timer does not take priority over a later signal consumed first.
+Each gateway supports at most one timer catch branch.
+Queued signals are consumed by ``run_signal_deliveries`` and timers and modeled
+messages by ``run_due_scheduler_jobs``, within the caller's transaction.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any
 
@@ -89,6 +97,7 @@ from m8flow_core.models.process_instance_event import (
     TaskEventType,
 )
 from m8flow_core.models.signals import SignalDeliveryModel, SignalPublicationModel
+from m8flow_core.services import conditional_starts as _conditional_starts
 from m8flow_core.services.authorization import (
     MESSAGE_CORRELATE_COMMAND,
     PROCESS_DEFINITION_IMPORT_COMMAND,
@@ -116,6 +125,7 @@ from m8flow_core.services.call_activities import (
 )
 from m8flow_core.services.compensation_journal import get_process_instance_compensations
 from m8flow_core.services.compensation_parser import validate_compensation_bpmn
+from m8flow_core.services.conditional_starts import FactWriteResult
 from m8flow_core.services.connector_proxy_service_tasks import (
     ConnectorProxyServiceTaskConnector,
     build_connector_proxy_service_task_connectors,
@@ -174,6 +184,12 @@ from m8flow_core.services.service_tasks import (
     set_default_service_task_registry_factory,
     split_service_task_operation_id,
 )
+from m8flow_core.services.signal_registry import (
+    reconcile_signal_start_definitions as _reconcile_signal_start_definitions,
+)
+from m8flow_core.services.signal_runtime import (
+    signal_start_requires_event as signal_start_requires_event,
+)
 from m8flow_core.services.signals import (
     get_signal_publication as _get_signal_publication,
 )
@@ -194,6 +210,7 @@ from m8flow_core.services.tasks import (
     get_pending_tasks,
 )
 from m8flow_core.services.workflow_runtime import (
+    CONDITIONAL_START_ONLY_MESSAGE,
     advance_process_instance_workflow,
 )
 
@@ -232,6 +249,24 @@ def run_signal_deliveries(
             session,
             tenant_id=tenant_id,
             limit=limit,
+            now=now,
+        )
+
+
+def reconcile_signal_start_definitions(
+    session_or_connection: Session | Connection,
+    *,
+    tenant_id: str,
+    process_model_identifier: str,
+    definition_ids: Collection[int],
+    now: datetime | None = None,
+) -> None:
+    with _session_scope(session_or_connection) as session:
+        _reconcile_signal_start_definitions(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=process_model_identifier,
+            definition_ids=definition_ids,
             now=now,
         )
 
@@ -304,6 +339,35 @@ def run_due_scheduler_jobs(
         )
 
 
+def _in_session(function: Any) -> Any:
+    """Wrap a session-first service so it also accepts a connection."""
+
+    def call(session_or_connection: Session | Connection, **kwargs: Any) -> Any:
+        with _session_scope(session_or_connection) as session:
+            return function(session, **kwargs)
+
+    call.__name__ = function.__name__
+    call.__doc__ = function.__doc__
+    return call
+
+
+write_process_model_facts = _in_session(_conditional_starts.write_process_model_facts)
+reconcile_conditional_starts = _in_session(
+    _conditional_starts.reconcile_conditional_starts
+)
+list_process_model_facts = _in_session(_conditional_starts.list_process_model_facts)
+list_process_model_fact_log = _in_session(
+    _conditional_starts.list_process_model_fact_log
+)
+list_conditional_starts = _in_session(_conditional_starts.list_conditional_starts)
+list_fact_sources = _in_session(_conditional_starts.list_fact_sources)
+save_fact_source = _in_session(_conditional_starts.save_fact_source)
+delete_fact_source = _in_session(_conditional_starts.delete_fact_source)
+prune_process_model_fact_log = _in_session(
+    _conditional_starts.prune_process_model_fact_log
+)
+
+
 __all__ = [
     "DataStoreConflictError",
     "DataStoreExecutionError",
@@ -315,6 +379,17 @@ __all__ = [
     "data_store_provider_scope",
     "set_default_data_store_provider_factory",
     "validate_data_store_bpmn",
+    "write_process_model_facts",
+    "reconcile_conditional_starts",
+    "list_process_model_facts",
+    "list_process_model_fact_log",
+    "list_conditional_starts",
+    "list_fact_sources",
+    "save_fact_source",
+    "delete_fact_source",
+    "prune_process_model_fact_log",
+    "FactWriteResult",
+    "CONDITIONAL_START_ONLY_MESSAGE",
     "CorrelateMessageCommand",
     "MessageDeliveryReceiptModel",
     "AmbiguousMessageCorrelationError",
@@ -329,6 +404,8 @@ __all__ = [
     "SIGNAL_PUBLISH_COMMAND",
     "publish_signal",
     "run_signal_deliveries",
+    "reconcile_signal_start_definitions",
+    "signal_start_requires_event",
     "get_signal_publication",
     "list_signal_deliveries",
     "AuthorizationError",

@@ -137,6 +137,11 @@ preserve caller-owned transactions, including when dispatched with a
 `Connection`.
 
 Signal Start subscriptions are supported for single-process definitions.
+Each matching Start Event starts independently. Multiple Starts made entirely
+of signals accept any member. Parallel Multiple Starts wait for each distinct
+member across runner calls and reset after starting. A partial or repeated
+member has a delivered receipt without a process instance ID. The receipt for
+the member that completes the cycle contains the new instance ID.
 Signal names match exactly and case-sensitively within the tenant. Name and
 occurrence ID must be non-blank strings of at most 255 characters. The payload
 must be JSON serializable, including JSON null; non-finite numbers are rejected.
@@ -148,6 +153,25 @@ original publication and its original recipients. Conflicting reuse raises
 the same registry with internally generated execution identities and record
 local delivery immediately. Other instances and Signal Starts require the
 runner; publication does not execute them inline.
+
+Import and initialization raise `ValidationError` naming the gateway when it
+has `eventGatewayType="Parallel"`, has `instantiate="true"` (or `"1"`), or has
+more than one timer catch branch. Separate gateways may each have their own
+timer.
+
+Exclusive event-based gateways support signal catches racing another signal,
+a timer, or a catch targeted by a modeled message flow from another pool in the
+same BPMN diagram. The flow selects its exact catch even when messages share a
+display name. The first event consumed by the runtime
+selects one branch, even if another event is already due. If timer processing is
+delayed, a signal published after the timer deadline still wins when the runtime
+consumes that signal first. If the runtime consumes the timer first, later signal
+delivery cannot change the winner. Losing signal
+subscriptions are retired and the gateway timer job is removed. Late events
+cannot reopen that gateway activation after a restart. Signal delivery is
+tenant-scoped. Publication time does not arbitrate queued deliveries against
+timers. External `CorrelateMessageCommand` delivery and Receive Tasks after an
+event-based gateway are outside this support.
 
 The runner serializes overlapping calls for a tenant through the caller's
 transaction before selecting a bounded batch of due candidates. All
@@ -179,6 +203,19 @@ See [Publish signals](../how-to/publish-signals.md) for the embedding loop,
 definition version policy, recovery, and payload examples, and the
 [database reference](database-schema.md#signal-registry) for model columns.
 
+`reconcile_signal_start_definitions(session_or_connection, *, tenant_id,
+process_model_identifier, definition_ids, now=None)` activates the specified
+definitions for one model in the caller's transaction. Pass an empty collection
+to retire all of its starts. Retiring skips pending start deliveries and clears
+unfinished parallel cycles. Unknown definitions and definitions outside the
+given tenant and model raise `ValidationError`. This API is for a trusted host's
+catalog lifecycle.
+
+`signal_start_requires_event(source, *, bpmn_process_id=None)` reports whether a
+selected single process has a Signal Start and lacks a None Start. A manual
+start from such a definition raises `ValidationError` before creating an
+instance. If both starts are present, a manual start uses the None Start path.
+
 ### `ImportBpmnProcessDefinitionCommand`
 
 Stores BPMN XML, and optional DMN XML, as a process definition. One definition
@@ -201,6 +238,7 @@ It takes the following fields:
 | `process_xml_digest` | `str \| None` | No | Caller-owned deployment identity; defaults to SHA-256 of the BPMN source |
 | `created_at` | `datetime \| None` | No | |
 | `updated_at` | `datetime \| None` | No | |
+| `activate_signal_starts` | `bool` | No | Default `True`. A host that reconciles its own deployments can pass `False` to defer activation |
 
 Returns `BpmnProcessDefinitionModel`. Importing a definition with a timer start
 event also creates or refreshes its scheduler jobs.
@@ -697,7 +735,8 @@ api.run_due_scheduler_jobs(
 ```
 
 Runs due timer starts, intermediate and boundary timers, recurring timer
-starts, scheduled retries, and collaboration messages. It's a service
+starts, scheduled retries, collaboration messages, conditional starts, and
+fact source polls. It's a service
 function, not a command, because your application calls it from a worker loop,
 not on behalf of a user. It takes the following parameters:
 
@@ -714,7 +753,9 @@ count includes each scheduling and execution job that was completed.
 | `tenant_id` | Runs only this tenant's jobs |
 
 Returns the number of due jobs processed. A collaboration message deferred
-while it waits for a unique recipient is counted when delivered.
+while it waits for a unique recipient is counted when delivered. A queued
+message for a resolved event-based gateway activation is counted when the
+scheduler discards it.
 
 Raises:
 
@@ -725,6 +766,44 @@ Raises:
 
 [Run timers and scheduled retries](../how-to/run-timers-and-retries.md) shows
 how to call it.
+
+## Conditional starts and facts
+
+Conditional start events start an instance when a condition over a process
+model's facts turns from false to true. These are service functions, not
+commands: each takes a `Session` or `Connection` and keyword arguments, and
+leaves the transaction to the caller.
+[Start processes when a condition becomes true](../how-to/start-processes-on-conditions.md)
+shows how to use them.
+
+| Function | Description |
+|---|---|
+| `reconcile_conditional_starts(session, *, tenant_id, process_model_identifier, active_definition_ids, timestamp=None)` | Activates the conditional starts of the given definitions and deactivates the model's others. On activation, every key whose condition is already true starts one instance. An empty list stops watching and drops pending starts. Returns one outcome per evaluated start and key. |
+| `write_process_model_facts(session, *, tenant_id, process_model_identifier, values, source, source_ref, key=None, delivery_id=None, timestamp=None)` | Saves facts for one key and evaluates the active starts that read a changed fact and match the write's key mode. `source` is `push`, `workflow`, or `pull`. A repeated `delivery_id` returns the first write's result, also when the writes run concurrently. Returns `FactWriteResult`. |
+| `list_process_model_facts(session, *, tenant_id, process_model_identifier, key=None)` | The current facts, optionally for one key |
+| `list_process_model_fact_log(session, *, tenant_id, process_model_identifier, key=None, limit=50, offset=0)` | Fact changes with their start outcomes, newest first |
+| `list_conditional_starts(session, *, tenant_id, process_model_identifier)` | Each active start as `{"start": ConditionalStartModel, "states": [ConditionalStartStateModel, ...]}`, with its memory per key |
+| `save_fact_source(session, *, tenant_id, process_model_identifier, name, connector, parameters, value_path, interval_seconds, items_path=None, key_path=None, enabled=True, timestamp=None)` | Creates or replaces a scheduled connector read that fills the fact `name`. With `items_path` and `key_path`, each reply is a snapshot of every key: a key the source wrote before and no longer lists is dropped and its starts re-arm. |
+| `list_fact_sources(session, *, tenant_id, process_model_identifier)` | The model's fact sources, by name |
+| `delete_fact_source(session, *, tenant_id, process_model_identifier, name)` | Deletes a fact source and its poll job |
+| `prune_process_model_fact_log(session, *, tenant_id, older_than)` | Deletes fact log entries recorded before `older_than`. Returns the count. |
+
+`FactWriteResult` has `changed` (the fact names whose value changed), `starts`
+(one outcome per evaluated start), and `replayed`. Each outcome is a dict with
+`bpmnProcessId`, `startEventId`, `result`, `action`, and, for an evaluation
+error, `error`. `action` is one of `queued`, `held`, `rearmed`, `none`,
+`waiting_for_facts`, `error`, `skipped_active`, or `refused_loop`.
+
+A queued start runs from `run_due_scheduler_jobs`. The instance receives every
+fact of its key as variables, plus the key under the start's `key` name, and
+the metadata `conditional_start_event`, `conditional_start_key`, and
+`conditional_start_depth`. Script tasks can call
+`set_fact(model, name, value, key=None)`; a chain of `MAX_START_DEPTH` (10)
+starts that feed each other is refused as a loop.
+
+Starting a definition by hand whose only start events are conditional raises
+`ValidationError` with `CONDITIONAL_START_ONLY_MESSAGE`. An invalid condition or
+option fails `ImportBpmnProcessDefinitionCommand` with `ValidationError`.
 
 ## Service task hooks
 

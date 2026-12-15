@@ -190,6 +190,21 @@ The following BPMN features aren't tested in the library:
   collaboration, not ones nested in a Conversation. Hosts should reject them
   so modelers aren't misled.
 
+Each event-based gateway supports at most one timer catch branch; models with
+multiple timer branches on the same gateway are rejected. This limit does not
+apply across separate gateways or to independent timer catches.
+
+Exclusive event-based gateways cover signal races with another signal, a timer,
+or a message flow from another pool in the same BPMN diagram. External message
+correlation and Receive Tasks behind these gateways, parallel/instantiating
+gateways, and Multiple/Parallel Multiple events outside the supported
+top-level signal starts and event subprocess starts remain outside the
+supported contract. Queued event publication timestamps do not override
+runtime consumption order.
+An overdue timer has no priority over a signal published after its deadline:
+if timer processing is delayed and the runtime consumes that signal first,
+the signal wins. Once the timer is consumed, later signal delivery cannot win.
+
 ## Operations and observability
 
 Missing:

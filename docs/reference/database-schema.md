@@ -63,6 +63,11 @@ The library defines the following tables:
 | `task_retry_attempt` | `TaskRetryAttemptModel` | Yes | Accepted manual retries per task run, including actor, attempt number, timestamps, outcome, request metadata, and failure details |
 | `scheduler_job` | `SchedulerJobModel` | Yes | Due timers, retries, and collaboration messages. [About scheduling](../explanation/scheduling.md#the-scheduler-job-table) lists its columns. |
 | `future_task` | `FutureTaskModel` | Yes | Runtime tasks waiting to run, with `run_at` and `queued_to_run_at` |
+| `conditional_start` | `ConditionalStartModel` | Yes | Conditional start events of each definition. See [Conditional starts and facts](#conditional-starts-and-facts). |
+| `conditional_start_state` | `ConditionalStartStateModel` | Yes | Each conditional start's memory per key |
+| `process_model_fact` | `ProcessModelFactModel` | Yes | The latest value of each fact, per process model and key |
+| `process_model_fact_log` | `ProcessModelFactLogModel` | Yes | Every fact change and what it started |
+| `process_model_fact_source` | `ProcessModelFactSourceModel` | Yes | Scheduled connector reads that fill a fact |
 
 ## External message correlation
 
@@ -105,7 +110,7 @@ instance's reference before retrying.
 
 ## Signal registry
 
-All four signal tables have tenant-qualified ownership and remain in the
+The signal tables have tenant-qualified ownership and remain in the
 caller's transaction. Publications and receipts retain audit history when
 subscriptions retire. Foreign keys from receipts to publications/subscriptions
 include `m8f_tenant_id`, preventing cross-tenant associations. Subscription
@@ -121,6 +126,11 @@ and definition tables.
 | `signal_publication` | `id`, `m8f_tenant_id`, `occurrence_id`, `signal_name`, `payload_json`, `source_process_instance_id`, `source_task_guid`, `published_by_user_id`, `published_at` |
 | `signal_subscription` | `id`, `m8f_tenant_id`, `subscription_key`, `signal_name`, `kind`, `process_instance_id`, `definition_id`, `scope_id`, `task_guid`, `task_spec_name`, `process_model_identifier`, `repeatable`, `active`, `reserved`, `created_at` |
 | `signal_delivery` | `id`, `m8f_tenant_id`, `publication_id`, `subscription_id`, `status`, `attempts`, `retry_at`, `delivered_at`, `last_error`, `process_instance_id` |
+| `signal_start_progress` | `m8f_tenant_id`, `subscription_id`, `publication_id` |
+
+Parallel Multiple progress records the first received publication for each
+required subscription. Both references are tenant-qualified. Completion and
+release retirement remove the progress rows in the same transaction.
 
 Occurrence IDs are unique per tenant. Subscription keys identify an activation
 or persistent handler within the tenant. Receipt uniqueness is
@@ -131,6 +141,30 @@ definition and no instance. The other kinds require an instance. Receipt
 `pending`, `delivered`, or `skipped`. All timestamps use UTC datetimes.
 `payload_json` accepts JSON null and arbitrary JSON values. Source identifiers
 are retained audit references; they are not cascading foreign keys.
+
+## Conditional starts and facts
+
+Revision `conditional_start_watcher` adds five tenant-owned tables. Each has
+`id` and `m8f_tenant_id`. Facts and memory are kept per process model, not per
+definition, so a new version keeps the previous one's results.
+
+| Table | Stable columns |
+|---|---|
+| `conditional_start` | `definition_id`, `process_model_identifier`, `bpmn_process_id`, `start_event_id`, `condition_expression`, `fact_names`, `key_name`, `single_active`, `hold_for_seconds`, `active`, `created_at` |
+| `conditional_start_state` | `process_model_identifier`, `bpmn_process_id`, `start_event_id`, `fact_key`, `last_result`, `true_since`, `last_fired_at`, `last_process_instance_id`, `last_error`, `evaluated_at` |
+| `process_model_fact` | `process_model_identifier`, `fact_key`, `name`, `value_json`, `updated_at`, `updated_by` |
+| `process_model_fact_log` | `process_model_identifier`, `fact_key`, `changes_json`, `source`, `source_ref`, `delivery_id`, `outcome_json`, `recorded_at` |
+| `process_model_fact_source` | `process_model_identifier`, `name`, `connector`, `parameters_json`, `items_path`, `key_path`, `value_path`, `interval_seconds`, `enabled`, `failure_count`, `last_run_at`, `last_success_at`, `last_error`, `created_at`, `updated_at` |
+
+`conditional_start` is unique per definition, process, and start event, and
+references its definition. `conditional_start_state` is unique per process
+model, process, start event, and key. `process_model_fact` is unique per
+process model, key, and name. `fact_key` is an empty string for unkeyed facts.
+`process_model_fact_log.source` is `push`, `workflow`, or `pull`, and
+`delivery_id` is unique per process model. Each `changes_json` entry is
+`{"old": ..., "new": ...}`; a key dropped by a fact source snapshot adds
+`"removed": true`. `process_model_fact_source` is unique per process model and
+name.
 
 ## Tenant-scoped JSON payloads
 

@@ -61,6 +61,7 @@ def import_bpmn_process_definition(
     process_xml_digest: str | None = None,
     created_at: datetime | None = None,
     updated_at: datetime | None = None,
+    activate_signal_starts: bool = True,
 ) -> BpmnProcessDefinitionModel:
     ensure_user_belongs_to_tenant(
         session,
@@ -102,7 +103,10 @@ def import_bpmn_process_definition(
         )
     actual_digest = _hash_text(source_bpmn_xml_text)
 
-    from m8flow_core.services.signal_registry import validate_signal_source
+    from m8flow_core.services.signal_registry import (
+        MANAGED_SIGNAL_STARTS,
+        validate_signal_source,
+    )
 
     for process_id in participant_ids or process_ids:
         validate_signal_source(
@@ -197,6 +201,14 @@ def import_bpmn_process_definition(
         elif created_at is not None:
             definition.updated_at = created_at
     definition.process_model_identifier = bpmn_identifier
+    if (
+        not activate_signal_starts
+        or MANAGED_SIGNAL_STARTS in definition.properties_json
+    ):
+        definition.properties_json = {
+            **definition.properties_json,
+            MANAGED_SIGNAL_STARTS: not activate_signal_starts,
+        }
     definition.source_bpmn_xml = source_bpmn_xml_text
     if source_dmn_xml is not None:
         definition.source_dmn_xml = source_dmn_xml_text
@@ -248,6 +260,16 @@ def import_bpmn_process_definition(
 
     _ensure_registry(session, tenant_id, snapshot_timestamp)
     sync_definition_signals(session, definition, snapshot_timestamp)
+    from m8flow_core.services.conditional_starts import (
+        sync_definition_conditional_starts,
+    )
+
+    try:
+        sync_definition_conditional_starts(session, definition, snapshot_timestamp)
+    except ValidationError:
+        raise
+    except Exception as exc:
+        raise ValidationError(f"Invalid conditional start: {exc}") from exc
     enroll_definition_lane_owners(
         session,
         tenant_id=tenant_id,

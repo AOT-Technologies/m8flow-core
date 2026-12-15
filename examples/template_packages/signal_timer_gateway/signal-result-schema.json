@@ -1,0 +1,12 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SIGNAL won",
+  "description": "Only this outcome should appear after an early signal. Confirm TIMER won must never appear for this instance.",
+  "type": "object",
+  "properties": {
+    "tester_note": {
+      "type": "string",
+      "title": "Optional test note"
+    }
+  }
+}
