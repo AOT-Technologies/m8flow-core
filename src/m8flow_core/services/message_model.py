@@ -159,6 +159,11 @@ def compile_message_catches(
         if sum(p.get("isExecutable") in {"true", "1"} for p in executable) > 1
         else None
     )
+    modeled_catches = {
+        flow["target_ref"]
+        for flow in (collaboration["message_flows"] if collaboration else ())
+        if flow["target_kind"] == "catch"
+    }
 
     message_nodes = root.findall(BPMN + "message")
     messages = _index(message_nodes)
@@ -250,9 +255,13 @@ def compile_message_catches(
                 or child.tag == BPMN + "eventDefinitionRef"
             )
         ]
-        if catch.get("id") in gateway_targets:
+        if (
+            catch.get("id") in gateway_targets
+            and catch.get("id") not in modeled_catches
+        ):
             raise ValidationError(
-                "Event-based gateways cannot target a Message Catch Event"
+                "Event-based gateways cannot target a Message Catch Event "
+                "without a modeled collaboration Message Flow"
             )
         if len(event_elements) != 1:
             raise ValidationError(

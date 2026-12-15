@@ -54,13 +54,33 @@ def request(actor, *, key="group", order=17, delivery_id="payment", **kwargs):
     )
 
 
-def test_internal_selects_property_and_group_after_restart(engine, session):
+@pytest.mark.parametrize("via_gateway", [False, True], ids=["catch", "gateway"])
+def test_internal_selects_property_and_group_after_restart(
+    engine, session, via_gateway
+):
     actor = seed_actor(session, "correlated")
-    definition = deploy(session, actor, SOURCE)
+    source = SOURCE
+    if via_gateway:
+        source = source.replace(
+            '<message id="OrderMessage"',
+            '<signal id="FallbackSignal" name="Fallback"/>\n'
+            '  <message id="OrderMessage"',
+        ).replace(
+            '<sequenceFlow id="R1" sourceRef="ReceiverStart" targetRef="Receive"/>',
+            '<eventBasedGateway id="WaitForOrder"/>\n'
+            '<intermediateCatchEvent id="Fallback"><signalEventDefinition '
+            'signalRef="FallbackSignal"/></intermediateCatchEvent>\n'
+            '<sequenceFlow id="R1" sourceRef="ReceiverStart" '
+            'targetRef="WaitForOrder"/>\n'
+            '<sequenceFlow id="R3" sourceRef="WaitForOrder" targetRef="Receive"/>\n'
+            '<sequenceFlow id="R4" sourceRef="WaitForOrder" targetRef="Fallback"/>\n'
+            '<sequenceFlow id="R5" sourceRef="Fallback" targetRef="ReceiverEnd"/>',
+        )
+    definition = deploy(session, actor, source)
     one = start(session, actor, definition)
     two = start(session, actor, definition, order=18)
     other_group = start(session, actor, definition, key="other")
-    other_version = deploy(session, actor, SOURCE + "\n")
+    other_version = deploy(session, actor, source + "\n")
     wrong_version = start(session, actor, other_version)
     sender = start(session, actor, definition, "Sender")
     ids = [one.id, two.id, other_group.id, wrong_version.id]
@@ -73,8 +93,16 @@ def test_internal_selects_property_and_group_after_restart(engine, session):
         "order": {"id": 17, "region": "west"}
     }
     assert job.payload_json["correlation_digest"]
+    if via_gateway:
+        assert set(job.payload_json["gateway_activations"]) == {
+            str(one.id),
+            str(two.id),
+        }
     session.commit()
     with Session(engine) as restarted:
+        if via_gateway:
+            with pytest.raises(api.NotFoundError):
+                api.execute_command(restarted, request(actor))
         assert api.run_due_scheduler_jobs(restarted, tenant_id=actor[0], now=NOW) == 1
         instances = [restarted.get(ProcessInstanceModel, id_) for id_ in ids]
         assert [instance.status for instance in instances] == [
