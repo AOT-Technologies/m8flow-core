@@ -1,0 +1,13 @@
+{
+  "type": "VerticalLayout",
+  "elements": [
+    {
+      "type": "Label",
+      "text": "Only this outcome should appear after an early signal. Confirm TIMER won must never appear for this instance."
+    },
+    {
+      "type": "Control",
+      "scope": "#/properties/tester_note"
+    }
+  ]
+}

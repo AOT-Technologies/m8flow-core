@@ -79,7 +79,9 @@ from m8flow_core.services.call_activities import (
 from m8flow_core.services.collaboration_events import (
     CollaborationThrowDefinition,
 )
+from m8flow_core.services.collaboration_recipients import capture_gateway_activations
 from m8flow_core.services.collaborations import (
+    collaboration_gateway_targets,
     collaboration_parser_source,
     lock_collaboration_definition,
     lock_collaboration_instance,
@@ -100,7 +102,9 @@ from m8flow_core.services.event_subprocess_runtime import (
 from m8flow_core.services.lane_assignment import (
     assign_work_item_potential_owners,
 )
+from m8flow_core.services.message_model import read_message_catches
 from m8flow_core.services.message_registry import (
+    _key_digest,
     has_managed_messages,
     sync_instance_messages,
 )
@@ -118,7 +122,7 @@ from m8flow_core.services.scheduler_jobs import (
     upsert_scheduler_job,
 )
 from m8flow_core.services.signal_runtime import (
-    RuntimeSignalDefinition,
+    _runtime_signal_definitions,
 )
 from m8flow_core.services.tenant_users import (
     ensure_user_belongs_to_tenant,
@@ -701,12 +705,14 @@ def _activate_collaboration_start(
 
 
 def _catch_collaboration_message(
-    task: Any, payload: dict[str, Any] | None = None
+    task: Any, payload: dict[str, Any] | None = None, *, event_definition: Any = None
 ) -> None:
     task.task_spec.catch(
         task,
         BpmnEvent(
-            task.task_spec.event_definition,
+            task.task_spec.event_definition
+            if event_definition is None
+            else event_definition,
             payload=payload if payload is not None else {},
         ),
     )
@@ -1409,9 +1415,7 @@ def _failure_state_may_use_independent_session(
         and not coordinator(workflow)
         and not has_managed_messages(workflow)
         and not any(
-            isinstance(
-                getattr(task_spec, "event_definition", None), RuntimeSignalDefinition
-            )
+            _runtime_signal_definitions(getattr(task_spec, "event_definition", None))
             for spec in [workflow.spec, *workflow.subprocess_specs.values()]
             for task_spec in spec.task_specs.values()
         )
@@ -1889,10 +1893,8 @@ def _enqueue_collaboration_messages(
 ) -> None:
     definition = process_instance.bpmn_process_definition
     routes = definition.collaboration_metadata["message_flows"]
-    from m8flow_core.services.message_model import read_message_catches
-    from m8flow_core.services.message_registry import _key_digest
-
-    catches = read_message_catches(_require_source_bpmn_xml(definition))
+    catches = None
+    gateway_targets = None
     for event in workflow.get_events():
         if not isinstance(event.event_definition, CollaborationThrowDefinition):
             workflow.bpmn_events.append(event)
@@ -1904,9 +1906,34 @@ def _enqueue_collaboration_messages(
                 or route["target_kind"] is None
             ):
                 continue
+            if catches is None:
+                catches = read_message_catches(_require_source_bpmn_xml(definition))
+            target = (route["target_process_id"], route["target_ref"])
+            message_payload = event.payload.get("message_payload", {})
             qualifier = _hash_payload(
                 {"task_id": event.payload["task_id"], "flow_id": route["id"]}
             )
+            payload = {
+                "flow_id": route["id"],
+                "source_ref": event.payload["source_ref"],
+                "source_task_id": event.payload["task_id"],
+                "message_ref": route["routed_message_ref"],
+                "bpmn_version_id": process_instance.bpmn_version_id,
+                "correlation_key": process_instance.collaboration_correlation_key,
+                "message_payload": message_payload,
+                "correlation_digest": _key_digest(
+                    message_payload, catches[target].property_paths
+                ),
+            }
+            if route["target_kind"] == "catch":
+                if gateway_targets is None:
+                    gateway_targets = collaboration_gateway_targets(
+                        definition.source_bpmn_xml
+                    )
+                if target in gateway_targets:
+                    payload["gateway_activations"] = capture_gateway_activations(
+                        session, process_instance, route
+                    )
             upsert_scheduler_job(
                 session,
                 tenant_id=process_instance.m8f_tenant_id,
@@ -1919,21 +1946,7 @@ def _enqueue_collaboration_messages(
                 process_instance_id=process_instance.id,
                 bpmn_process_definition_id=definition.id,
                 run_at=occurred_at,
-                payload_json={
-                    "flow_id": route["id"],
-                    "source_ref": event.payload["source_ref"],
-                    "source_task_id": event.payload["task_id"],
-                    "message_ref": route["routed_message_ref"],
-                    "bpmn_version_id": process_instance.bpmn_version_id,
-                    "correlation_key": process_instance.collaboration_correlation_key,
-                    "message_payload": event.payload.get("message_payload", {}),
-                    "correlation_digest": _key_digest(
-                        event.payload.get("message_payload", {}),
-                        catches[
-                            (route["target_process_id"], route["target_ref"])
-                        ].property_paths,
-                    ),
-                },
+                payload_json=payload,
                 created_at=occurred_at,
                 updated_at=occurred_at,
             )
@@ -2983,7 +2996,7 @@ def _collect_waiting_timer_payloads(
     timer_payloads: list[dict[str, Any]] = []
     states = TaskState.WAITING | TaskState.READY if include_ready else TaskState.WAITING
     for task in runtime_tasks(workflow, state=states):
-        # A Multiple event subprocess start may wait for a timer too.
+        # Gateways and Multiple event subprocess starts can contain a timer.
         event_definition = pending_timer(task)
         if event_definition is None:
             continue
