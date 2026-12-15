@@ -45,7 +45,8 @@ COMPENSATION_REVISION = "compensation_journal"
 MERGE_REVISION = "m8f_merge_runtime"
 DEFINITION_TENANT_REVISION = "m8f_instance_definition_tenant"
 PROCESS_TENANT_REVISION = "m8f_instance_process_tenant"
-HEAD_REVISION = "message_correlation"
+MESSAGE_REVISION = "message_correlation"
+HEAD_REVISION = "signal_start_progress"
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
 
@@ -129,7 +130,8 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
     revisions = list(script.walk_revisions())
 
     assert {revision.revision: revision.down_revision for revision in revisions} == {
-        HEAD_REVISION: PROCESS_TENANT_REVISION,
+        HEAD_REVISION: MESSAGE_REVISION,
+        MESSAGE_REVISION: PROCESS_TENANT_REVISION,
         PROCESS_TENANT_REVISION: DEFINITION_TENANT_REVISION,
         DEFINITION_TENANT_REVISION: MERGE_REVISION,
         MERGE_REVISION: (COLLABORATION_REVISION, COMPENSATION_REVISION),
@@ -166,6 +168,7 @@ _DATABASES = [
         COMPENSATION_REVISION,
         MERGE_REVISION,
         DEFINITION_TENANT_REVISION,
+        MESSAGE_REVISION,
     ),
 )
 def test_upgrade_from_existing_revision_matches_models_and_downgrade_removes_tables(
@@ -535,7 +538,7 @@ _LEGACY_REVISIONS = [
     pytest.param(
         COMPENSATION_REVISION, _LEGACY_COMPENSATION_REVISION, True, id="parallel-heads"
     ),
-    pytest.param(HEAD_REVISION, _LEGACY_MESSAGE_REVISION, False, id="message-head"),
+    pytest.param(MESSAGE_REVISION, _LEGACY_MESSAGE_REVISION, False, id="message-head"),
 ]
 
 
@@ -641,7 +644,7 @@ def test_legacy_stamps_preserve_journals_and_messages(
                 )
             )
             tables = ["compensation_scope", "compensation_run", "compensation_record"]
-            if revision == HEAD_REVISION:
+            if revision == MESSAGE_REVISION:
                 connection.execute(
                     sa.text(
                         "INSERT INTO message_subscription "
@@ -775,7 +778,7 @@ def test_legacy_stamp_normalization_rolls_back_with_failed_schema_upgrade(
     "revision,legacy",
     [
         (COMPENSATION_REVISION, _LEGACY_COMPENSATION_REVISION),
-        (HEAD_REVISION, _LEGACY_MESSAGE_REVISION),
+        (MESSAGE_REVISION, _LEGACY_MESSAGE_REVISION),
     ],
 )
 def test_legacy_and_current_revision_collision_is_rejected(
@@ -846,7 +849,7 @@ def test_unsupported_historical_names_do_not_change_stamps(
     "revision,legacy",
     [
         (COMPENSATION_REVISION, _LEGACY_COMPENSATION_REVISION),
-        (HEAD_REVISION, _LEGACY_MESSAGE_REVISION),
+        (MESSAGE_REVISION, _LEGACY_MESSAGE_REVISION),
     ],
 )
 @pytest.mark.parametrize(
@@ -872,7 +875,7 @@ def test_historical_schema_is_validated_before_translation(
 ) -> None:
     if (
         damage in {"missing-check", "altered-check", "cascade"}
-        and revision != HEAD_REVISION
+        and revision != MESSAGE_REVISION
     ):
         pytest.skip("Message-specific constraint")
     if damage == "unique" and revision != COMPENSATION_REVISION:
@@ -1013,14 +1016,14 @@ def test_historical_schema_is_validated_before_translation(
 
 _LEGACY_LOOKUP_INDEXES = [
     (
-        HEAD_REVISION,
+        MESSAGE_REVISION,
         _LEGACY_MESSAGE_REVISION,
         "message_subscription",
         "m8f_msg_sub_match",
         ("m8f_tenant_id", "message_name", "correlation_digest"),
     ),
     (
-        HEAD_REVISION,
+        MESSAGE_REVISION,
         _LEGACY_MESSAGE_REVISION,
         "message_subscription",
         "m8f_msg_sub_definition",
@@ -1141,8 +1144,8 @@ def test_historical_lookup_indexes_are_validated_before_translation(
 
 
 _LEGACY_TABLES = [
-    (HEAD_REVISION, _LEGACY_MESSAGE_REVISION, "message_subscription"),
-    (HEAD_REVISION, _LEGACY_MESSAGE_REVISION, "message_delivery_receipt"),
+    (MESSAGE_REVISION, _LEGACY_MESSAGE_REVISION, "message_subscription"),
+    (MESSAGE_REVISION, _LEGACY_MESSAGE_REVISION, "message_delivery_receipt"),
     *[
         (COMPENSATION_REVISION, _LEGACY_COMPENSATION_REVISION, table)
         for table in ("compensation_scope", "compensation_run", "compensation_record")

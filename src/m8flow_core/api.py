@@ -26,6 +26,7 @@ messages by ``run_due_scheduler_jobs``, within the caller's transaction.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any
 
@@ -168,6 +169,12 @@ from m8flow_core.services.service_tasks import (
     set_default_service_task_registry_factory,
     split_service_task_operation_id,
 )
+from m8flow_core.services.signal_registry import (
+    reconcile_signal_start_definitions as _reconcile_signal_start_definitions,
+)
+from m8flow_core.services.signal_runtime import (
+    signal_start_requires_event as signal_start_requires_event,
+)
 from m8flow_core.services.signals import (
     get_signal_publication as _get_signal_publication,
 )
@@ -225,6 +232,24 @@ def run_signal_deliveries(
             session,
             tenant_id=tenant_id,
             limit=limit,
+            now=now,
+        )
+
+
+def reconcile_signal_start_definitions(
+    session_or_connection: Session | Connection,
+    *,
+    tenant_id: str,
+    process_model_identifier: str,
+    definition_ids: Collection[int],
+    now: datetime | None = None,
+) -> None:
+    with _session_scope(session_or_connection) as session:
+        _reconcile_signal_start_definitions(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=process_model_identifier,
+            definition_ids=definition_ids,
             now=now,
         )
 
@@ -298,6 +323,8 @@ __all__ = [
     "SIGNAL_PUBLISH_COMMAND",
     "publish_signal",
     "run_signal_deliveries",
+    "reconcile_signal_start_definitions",
+    "signal_start_requires_event",
     "get_signal_publication",
     "list_signal_deliveries",
     "AuthorizationError",

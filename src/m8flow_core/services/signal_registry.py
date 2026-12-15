@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import NotFoundError, ValidationError
@@ -27,6 +27,7 @@ from m8flow_core.models.signals import (
     SignalDeliveryModel,
     SignalPublicationModel,
     SignalRegistryStateModel,
+    SignalStartProgressModel,
     SignalSubscriptionModel,
 )
 from m8flow_core.services.signal_runtime import (
@@ -37,8 +38,13 @@ from m8flow_core.services.signal_runtime import (
     interrupting_starts,
     scope_key,
     scopes,
+    signal_start_members,
+    top_level_signal_start_ids,
 )
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
+
+MANAGED_SIGNAL_STARTS = "__m8f_managed_signal_starts"
+PARALLEL_START_KEY_PREFIX = "parallel-start:"
 
 
 def _timestamp(value: datetime | None) -> datetime:
@@ -184,7 +190,7 @@ def validate_signal_source(
     except Exception as exc:
         raise ValidationError(f"Signal BPMN definition is invalid: {exc}") from exc
     if collaboration and any(
-        isinstance(start.event_definition, RuntimeSignalDefinition)
+        signal_start_members(start.event_definition)
         for start in workflow.spec.bpmn_start_events
     ):
         raise ValidationError(
@@ -193,8 +199,8 @@ def validate_signal_source(
     for spec in [workflow.spec, *workflow.subprocess_specs.values()]:
         for task_spec in spec.task_specs.values():
             event = getattr(task_spec, "event_definition", None)
-            if isinstance(event, RuntimeSignalDefinition):
-                _identifier(event.name, "Signal name")
+            for signal in _runtime_signal_definitions(event):
+                _identifier(signal.name, "Signal name")
     return workflow
 
 
@@ -203,10 +209,9 @@ def sync_definition_signals(
     definition: BpmnProcessDefinitionModel,
     timestamp: datetime,
 ) -> None:
-    source = definition.source_bpmn_xml
-    if source is None:
+    if definition.properties_json.get(MANAGED_SIGNAL_STARTS):
         return
-
+    _lock_registry(session, definition.m8f_tenant_id)
     for row in _subscriptions(
         session,
         definition.m8f_tenant_id,
@@ -216,8 +221,17 @@ def sync_definition_signals(
             row.process_model_identifier == definition.process_model_identifier
         ):
             row.active = False
-    if definition.collaboration_metadata is not None:
-        session.flush()
+    _register_definition_starts(session, definition, timestamp)
+    session.flush()
+
+
+def _register_definition_starts(
+    session: Session,
+    definition: BpmnProcessDefinitionModel,
+    timestamp: datetime,
+) -> None:
+    source = definition.source_bpmn_xml
+    if source is None or definition.collaboration_metadata is not None:
         return
     workflow = validate_signal_source(
         source,
@@ -225,28 +239,102 @@ def sync_definition_signals(
         definition.bpmn_identifier,
     )
     if workflow is None:
-        session.flush()
         return
+    start_ids = top_level_signal_start_ids(source, definition.bpmn_identifier)
     for start in workflow.spec.bpmn_start_events:
-        event = start.event_definition
-        if not isinstance(event, RuntimeSignalDefinition):
+        if start.name not in start_ids:
             continue
-        _identifier(event.name, "Signal name")
-        _upsert_subscription(
-            session,
-            definition.m8f_tenant_id,
-            f"start:{definition.id}:{start.name}",
-            timestamp,
-            signal_name=event.name,
-            kind="start",
-            definition_id=definition.id,
-            process_instance_id=None,
-            scope_id=None,
-            task_guid=None,
-            task_spec_name=start.name,
-            process_model_identifier=definition.process_model_identifier,
-            repeatable=True,
+        members = signal_start_members(start.event_definition)
+        base_key = f"start:{definition.id}:{start.name}"
+        for name in dict.fromkeys(member.name for member in members):
+            key = base_key
+            if len(members) > 1:
+                digest = hashlib.sha256(
+                    json.dumps([base_key, name]).encode()
+                ).hexdigest()
+                prefix = (
+                    PARALLEL_START_KEY_PREFIX
+                    if start.event_definition.parallel
+                    else "multiple-start:"
+                )
+                key = prefix + digest
+            _upsert_subscription(
+                session,
+                definition.m8f_tenant_id,
+                key,
+                timestamp,
+                signal_name=name,
+                kind="start",
+                definition_id=definition.id,
+                process_instance_id=None,
+                scope_id=None,
+                task_guid=None,
+                task_spec_name=start.name,
+                process_model_identifier=definition.process_model_identifier,
+                repeatable=True,
+            )
+
+
+def reconcile_signal_start_definitions(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_model_identifier: str,
+    definition_ids: Collection[int],
+    now: datetime | None = None,
+) -> None:
+    """Set the active definitions for one hosted model in the caller's transaction."""
+    timestamp = _timestamp(now)
+    selected_ids = set(definition_ids)
+    _ensure_registry(session, tenant_id, timestamp)
+    _lock_registry(session, tenant_id)
+    definitions = list(
+        session.scalars(
+            select(BpmnProcessDefinitionModel).where(
+                BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
+                BpmnProcessDefinitionModel.id.in_(selected_ids),
+            )
         )
+    )
+    if len(definitions) != len(selected_ids) or any(
+        definition.process_model_identifier != process_model_identifier
+        for definition in definitions
+    ):
+        raise ValidationError(
+            "Signal start definitions must belong to the tenant and model"
+        )
+    retired = [
+        row
+        for row in _subscriptions(
+            session, tenant_id, model_identifier=process_model_identifier
+        )
+        if row.definition_id not in selected_ids
+    ]
+    for row in retired:
+        row.active = False
+    if retired:
+        retired_ids = [row.id for row in retired]
+        session.execute(
+            delete(SignalStartProgressModel).where(
+                SignalStartProgressModel.m8f_tenant_id == tenant_id,
+                SignalStartProgressModel.subscription_id.in_(retired_ids),
+            )
+        )
+        session.execute(
+            update(SignalDeliveryModel)
+            .where(
+                SignalDeliveryModel.m8f_tenant_id == tenant_id,
+                SignalDeliveryModel.subscription_id.in_(retired_ids),
+                SignalDeliveryModel.status == "pending",
+            )
+            .values(
+                status="skipped",
+                last_error="Signal start release is no longer deployed",
+                delivered_at=timestamp,
+            )
+        )
+    for definition in definitions:
+        _register_definition_starts(session, definition, timestamp)
     session.flush()
 
 
@@ -343,9 +431,9 @@ def _ensure_registry(session: Session, tenant_id: str, timestamp: datetime) -> N
     if session.get(M8flowTenantModel, tenant_id) is None:
         raise NotFoundError(f"Tenant {tenant_id!r} was not found")
     state = session.get(SignalRegistryStateModel, tenant_id)
-    if state is not None and state.version == 1:
+    if state is not None and state.version == 2:
         return
-    if state is not None and state.version != 0:
+    if state is not None and state.version not in (0, 1):
         raise ValidationError("Unsupported signal registry version")
     from m8flow_core.services.authorization import _get_or_create
     from m8flow_core.services.workflow_engine import _restore_workflow
@@ -358,7 +446,9 @@ def _ensure_registry(session: Session, tenant_id: str, timestamp: datetime) -> N
         values={"m8f_tenant_id": tenant_id, "version": 0},
         conflict_columns=["m8f_tenant_id"],
     )
-    if marker.version == 1:
+    _lock_registry(session, tenant_id)
+    session.refresh(marker)
+    if marker.version == 2:
         return
     definitions = list(
         session.scalars(
@@ -369,9 +459,38 @@ def _ensure_registry(session: Session, tenant_id: str, timestamp: datetime) -> N
             .order_by(BpmnProcessDefinitionModel.id)
         )
     )
+    if marker.version == 1:
+        active_ids = set(
+            session.scalars(
+                select(SignalSubscriptionModel.definition_id).where(
+                    SignalSubscriptionModel.m8f_tenant_id == tenant_id,
+                    SignalSubscriptionModel.kind == "start",
+                    SignalSubscriptionModel.active.is_(True),
+                )
+            )
+        )
+        latest = {
+            definition.process_model_identifier: definition
+            for definition in definitions
+        }
+        active_models = {
+            definition.process_model_identifier
+            for definition in definitions
+            if definition.id in active_ids
+        }
+        for definition in definitions:
+            model_id = definition.process_model_identifier
+            if definition.id in active_ids or (
+                model_id not in active_models
+                and latest[model_id] is definition
+                and not definition.properties_json.get(MANAGED_SIGNAL_STARTS)
+            ):
+                _register_definition_starts(session, definition, timestamp)
+        marker.version = 2
+        session.flush()
+        return
     for definition in definitions:
-        if definition.source_bpmn_xml:
-            sync_definition_signals(session, definition, timestamp)
+        sync_definition_signals(session, definition, timestamp)
     for instance in session.scalars(
         select(ProcessInstanceModel).where(
             ProcessInstanceModel.m8f_tenant_id == tenant_id,
@@ -382,8 +501,18 @@ def _ensure_registry(session: Session, tenant_id: str, timestamp: datetime) -> N
             workflow = _restore_workflow(instance.workflow_state_json)
             sync_instance_signals(session, instance, workflow, timestamp)
             _persist_workflow_recovery_state(session, instance, workflow)
-    marker.version = 1
+    marker.version = 2
     session.flush()
+
+
+def _lock_registry(session: Session, tenant_id: str) -> None:
+    # A no-op write also serializes SQLite writers, where FOR UPDATE is ignored.
+    session.execute(
+        update(SignalRegistryStateModel)
+        .where(SignalRegistryStateModel.m8f_tenant_id == tenant_id)
+        .values(version=SignalRegistryStateModel.version)
+        .execution_options(synchronize_session=False)
+    )
 
 
 def publish_signal(
@@ -437,15 +566,7 @@ def _publish(
     except (TypeError, ValueError) as exc:
         raise ValidationError("Signal payload must be JSON serializable") from exc
     _ensure_registry(session, tenant_id, timestamp)
-    # A no-op UPDATE serializes publication/reservations on SQLite too, where
-    # SELECT FOR UPDATE is ignored. The lock lasts until the caller commits.
-    session.execute(
-        update(SignalRegistryStateModel)
-        .where(
-            SignalRegistryStateModel.m8f_tenant_id == tenant_id,
-        )
-        .values(version=SignalRegistryStateModel.version)
-    )
+    _lock_registry(session, tenant_id)
     previous = session.scalar(
         select(SignalPublicationModel).where(
             SignalPublicationModel.m8f_tenant_id == tenant_id,

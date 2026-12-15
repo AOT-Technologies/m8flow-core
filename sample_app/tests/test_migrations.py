@@ -29,12 +29,13 @@ SIGNAL_TABLES = {
     "signal_publication",
     "signal_subscription",
     "signal_delivery",
+    "signal_start_progress",
 }
 COMPENSATION_TABLES = {"compensation_scope", "compensation_run", "compensation_record"}
 COLLABORATION_REVISION = "20261112_0005"
 COLLABORATION_INDEX = "ix_process_instance_collaboration_lookup"
 COLLABORATION_FK = "fk_process_instance_definition_tenant"
-HEAD_REVISION = "20261117_0007"
+HEAD_REVISION = "20261210_0008"
 PROCESS_TENANT_INDEX = "m8f_bpmn_process_tenant_id_key"
 PROCESS_TENANT_FK = "fk_process_instance_process_tenant"
 PARENT_INDEXES = {
@@ -101,6 +102,22 @@ def test_fresh_migration_creates_signal_schema_and_is_repeatable(migration_datab
     engine, config = migration_database
     command.upgrade(config, "head")
     assert_signal_schema(engine)
+    command.upgrade(config, "head")
+    assert_signal_schema(engine)
+
+
+def test_upgrade_from_message_revision_adds_signal_start_progress(migration_database):
+    engine, config = migration_database
+    message_revision = "20261117_0007"
+    command.upgrade(config, message_revision)
+    assert not inspect(engine).has_table("signal_start_progress")
+
+    command.upgrade(config, "head")
+    assert_signal_schema(engine)
+
+    command.downgrade(config, message_revision)
+    assert not inspect(engine).has_table("signal_start_progress")
+    assert inspect(engine).has_table("signal_delivery")
     command.upgrade(config, "head")
     assert_signal_schema(engine)
 

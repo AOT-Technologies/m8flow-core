@@ -108,6 +108,7 @@ from m8flow_core.services.service_tasks import (
 from m8flow_core.services.signal_runtime import (
     adapt_signal_definitions,
     configure_signal_serializer,
+    resolve_signal_event_references,
 )
 
 _WORKFLOW_STATE_SERIALIZER_VERSION = "5"
@@ -185,6 +186,7 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
 
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
         validate_event_gateway_source(bpmn_str)
+        bpmn_str = resolve_signal_event_references(bpmn_str)
         if self._manage_external_messages and b"messageEventDefinition" in bpmn_str:
             try:
                 self.message_catches.update(read_message_catches(bpmn_str))

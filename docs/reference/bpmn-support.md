@@ -44,6 +44,7 @@ The following elements are supported:
 | Signal intermediate catch | Receives matching publications while waiting |
 | Signal boundary event | Interrupting and repeatable non-interrupting handlers |
 | Signal start event | Creates one instance per matching active start subscription and occurrence in a single-process definition |
+| Multiple and Parallel Multiple signal start events | For a single-process definition, any signal starts a Multiple Start. A Parallel Multiple Start waits for each distinct modeled signal and then resets. |
 | Signal event subprocess | Interrupting and repeatable non-interrupting starts, including nested scopes and human tasks |
 | Sequence flow with condition expression | Python expressions evaluated against task data |
 | User task | Becomes a human task that users claim and complete |
@@ -169,7 +170,8 @@ The following elements and behaviors aren't covered:
   Multiple, Parallel Multiple, error, escalation and embedded compensation forms
 - Error event subprocesses catching errors raised by task code
 - Non-interrupting boundary events other than signals
-- Multiple/Parallel Multiple events outside event subprocess starts
+- Multiple/Parallel Multiple events outside the supported top-level
+  signal starts and event subprocess starts
 - Parallel or instantiating event-based gateways
 - Asynchronous service tasks that complete through a callback
 - Conversations and Choreographies, which are ignored; correlation keys must
