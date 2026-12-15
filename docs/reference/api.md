@@ -137,6 +137,11 @@ preserve caller-owned transactions, including when dispatched with a
 `Connection`.
 
 Signal Start subscriptions are supported for single-process definitions.
+Each matching Start Event starts independently. Multiple Starts made entirely
+of signals accept any member. Parallel Multiple Starts wait for each distinct
+member across runner calls and reset after starting. A partial or repeated
+member has a delivered receipt without a process instance ID. The receipt for
+the member that completes the cycle contains the new instance ID.
 Signal names match exactly and case-sensitively within the tenant. Name and
 occurrence ID must be non-blank strings of at most 255 characters. The payload
 must be JSON serializable, including JSON null; non-finite numbers are rejected.
@@ -148,6 +153,25 @@ original publication and its original recipients. Conflicting reuse raises
 the same registry with internally generated execution identities and record
 local delivery immediately. Other instances and Signal Starts require the
 runner; publication does not execute them inline.
+
+Import and initialization raise `ValidationError` naming the gateway when it
+has `eventGatewayType="Parallel"`, has `instantiate="true"` (or `"1"`), or has
+more than one timer catch branch. Separate gateways may each have their own
+timer.
+
+Exclusive event-based gateways support signal catches racing another signal,
+a timer, or a catch targeted by a modeled message flow from another pool in the
+same BPMN diagram. The flow selects its exact catch even when messages share a
+display name. The first event consumed by the runtime
+selects one branch, even if another event is already due. If timer processing is
+delayed, a signal published after the timer deadline still wins when the runtime
+consumes that signal first. If the runtime consumes the timer first, later signal
+delivery cannot change the winner. Losing signal
+subscriptions are retired and the gateway timer job is removed. Late events
+cannot reopen that gateway activation after a restart. Signal delivery is
+tenant-scoped. Publication time does not arbitrate queued deliveries against
+timers. External `CorrelateMessageCommand` delivery and Receive Tasks after an
+event-based gateway are outside this support.
 
 The runner serializes overlapping calls for a tenant through the caller's
 transaction before selecting a bounded batch of due candidates. All
@@ -179,6 +203,19 @@ See [Publish signals](../how-to/publish-signals.md) for the embedding loop,
 definition version policy, recovery, and payload examples, and the
 [database reference](database-schema.md#signal-registry) for model columns.
 
+`reconcile_signal_start_definitions(session_or_connection, *, tenant_id,
+process_model_identifier, definition_ids, now=None)` activates the specified
+definitions for one model in the caller's transaction. Pass an empty collection
+to retire all of its starts. Retiring skips pending start deliveries and clears
+unfinished parallel cycles. Unknown definitions and definitions outside the
+given tenant and model raise `ValidationError`. This API is for a trusted host's
+catalog lifecycle.
+
+`signal_start_requires_event(source, *, bpmn_process_id=None)` reports whether a
+selected single process has a Signal Start and lacks a None Start. A manual
+start from such a definition raises `ValidationError` before creating an
+instance. If both starts are present, a manual start uses the None Start path.
+
 ### `ImportBpmnProcessDefinitionCommand`
 
 Stores BPMN XML, and optional DMN XML, as a process definition. One definition
@@ -201,6 +238,7 @@ It takes the following fields:
 | `process_xml_digest` | `str \| None` | No | Caller-owned deployment identity; defaults to SHA-256 of the BPMN source |
 | `created_at` | `datetime \| None` | No | |
 | `updated_at` | `datetime \| None` | No | |
+| `activate_signal_starts` | `bool` | No | Default `True`. A host that reconciles its own deployments can pass `False` to defer activation |
 
 Returns `BpmnProcessDefinitionModel`. Importing a definition with a timer start
 event also creates or refreshes its scheduler jobs.
@@ -712,7 +750,9 @@ count includes each scheduling and execution job that was completed.
 | `tenant_id` | Runs only this tenant's jobs |
 
 Returns the number of due jobs processed. A collaboration message deferred
-while it waits for a unique recipient is counted when delivered.
+while it waits for a unique recipient is counted when delivered. A queued
+message for a resolved event-based gateway activation is counted when the
+scheduler discards it.
 
 Raises:
 

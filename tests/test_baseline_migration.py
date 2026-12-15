@@ -46,6 +46,7 @@ MERGE_REVISION = "m8f_merge_runtime"
 DEFINITION_TENANT_REVISION = "m8f_instance_definition_tenant"
 PROCESS_TENANT_REVISION = "m8f_instance_process_tenant"
 MESSAGE_REVISION = "message_correlation"
+SIGNAL_START_REVISION = "signal_start_progress"
 HEAD_REVISION = "task_assignment"
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
@@ -130,7 +131,8 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
     revisions = list(script.walk_revisions())
 
     assert {revision.revision: revision.down_revision for revision in revisions} == {
-        HEAD_REVISION: MESSAGE_REVISION,
+        HEAD_REVISION: SIGNAL_START_REVISION,
+        SIGNAL_START_REVISION: MESSAGE_REVISION,
         MESSAGE_REVISION: PROCESS_TENANT_REVISION,
         PROCESS_TENANT_REVISION: DEFINITION_TENANT_REVISION,
         DEFINITION_TENANT_REVISION: MERGE_REVISION,
@@ -169,6 +171,7 @@ _DATABASES = [
         MERGE_REVISION,
         DEFINITION_TENANT_REVISION,
         MESSAGE_REVISION,
+        SIGNAL_START_REVISION,
     ),
 )
 def test_upgrade_from_existing_revision_matches_models_and_downgrade_removes_tables(

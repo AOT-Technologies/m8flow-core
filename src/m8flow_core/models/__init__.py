@@ -66,6 +66,7 @@ __all__ = [
     "SignalDeliveryModel",
     "SignalPublicationModel",
     "SignalRegistryStateModel",
+    "SignalStartProgressModel",
     "SignalSubscriptionModel",
     "Base",
     "CompensationRecordModel",
@@ -114,5 +115,6 @@ from m8flow_core.models.signals import (
     SignalDeliveryModel,
     SignalPublicationModel,
     SignalRegistryStateModel,
+    SignalStartProgressModel,
     SignalSubscriptionModel,
 )

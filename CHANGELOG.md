@@ -30,11 +30,34 @@ and what each version part means.
   user's claim requires `task.override`, which the basic `admin` role holds.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
+- Top-level Multiple and Parallel Multiple Signal Starts, durable partial
+  progress, and a host API for activating published Signal Starts.
 - Public persistent Data Store provider contract, tenant/session binding, BPMN
   associations, snapshot serialization, atomic outputs, and stale-write errors.
 
 
 ### Fixed
+
+- Reject parallel and instantiating event-based gateways during BPMN import
+  and initialization with a `ValidationError` naming the gateway.
+
+- Reject event-based gateways with multiple timer catch branches during BPMN
+  import and initialization instead of scheduling only the first timer. Restoring
+  an unsupported gateway also fails explicitly. Each separate gateway may still
+  have its own timer.
+
+- Exclusive event-based gateways now schedule nested timers and receive modeled
+  cross-pool messages. Modeled message flows select their exact gateway catch
+  even when messages share a display name. Gateway races consume only
+  the first event, cancel competing outcomes and retire losing signal listeners
+  and timer jobs, including after workflow restoration. External message
+  correlation after event-based gateways remains unsupported.
+  Arbitration uses runtime consumption order: a signal published after the
+  timer deadline can win if delayed timer processing has not consumed the timer.
+  Gateways inside re-armed event subprocess handlers retain their own timer
+  activations after the handler's start timer has fired.
+  The scheduler retires queued modeled messages for a resolved activation so
+  they cannot win a later loop iteration, including after a restart.
 
 - Embedded compensation event subprocesses now compile as private undo handlers,
   register on parent completion, and execute with occurrence-specific snapshots.
@@ -146,6 +169,11 @@ and what each version part means.
   `nrOfCompletedInstances`, and a `completionCondition` can use them.
 
 ### Changed
+
+- Explicit acceptance criteria now document exclusive event-based gateway
+  arbitration by runtime consumption order and the one-timer limit per gateway.
+  Regression coverage verifies independent timers and signal subscriptions on
+  concurrent gateways across restarts.
 
 - Message correlation no longer reads correlation keys nested inside a
   `conversation`; put them directly on the `collaboration`. Conversations are

@@ -14,8 +14,11 @@ no parent and builds the 1.0 schema on an empty database. The signal revision
 branch. The merge revision `m8f_merge_runtime` joins it with the collaboration
 revision `m8f_collaboration_01`. The following revisions,
 `m8f_instance_definition_tenant` and `m8f_instance_process_tenant`, enforce
-tenant ownership of an instance's definition and BPMN process. The current
-head, `message_correlation`, adds external message correlation. See
+tenant ownership of an instance's definition and BPMN process. The
+`message_correlation` revision adds external message correlation, and
+`signal_start_progress` records progress for Parallel Multiple Signal Starts.
+The current head, `task_assignment`, adds the task claim timestamp and
+assignment audit details. See
 [Upgrade to 1.0](../how-to/upgrade-to-1.0.md) for existing databases.
 
 Table and column names are part of the compatibility contract, because host
@@ -103,7 +106,7 @@ instance's reference before retrying.
 
 ## Signal registry
 
-All four signal tables have tenant-qualified ownership and remain in the
+The signal tables have tenant-qualified ownership and remain in the
 caller's transaction. Publications and receipts retain audit history when
 subscriptions retire. Foreign keys from receipts to publications/subscriptions
 include `m8f_tenant_id`, preventing cross-tenant associations. Subscription
@@ -119,6 +122,11 @@ and definition tables.
 | `signal_publication` | `id`, `m8f_tenant_id`, `occurrence_id`, `signal_name`, `payload_json`, `source_process_instance_id`, `source_task_guid`, `published_by_user_id`, `published_at` |
 | `signal_subscription` | `id`, `m8f_tenant_id`, `subscription_key`, `signal_name`, `kind`, `process_instance_id`, `definition_id`, `scope_id`, `task_guid`, `task_spec_name`, `process_model_identifier`, `repeatable`, `active`, `reserved`, `created_at` |
 | `signal_delivery` | `id`, `m8f_tenant_id`, `publication_id`, `subscription_id`, `status`, `attempts`, `retry_at`, `delivered_at`, `last_error`, `process_instance_id` |
+| `signal_start_progress` | `m8f_tenant_id`, `subscription_id`, `publication_id` |
+
+Parallel Multiple progress records the first received publication for each
+required subscription. Both references are tenant-qualified. Completion and
+release retirement remove the progress rows in the same transaction.
 
 Occurrence IDs are unique per tenant. Subscription keys identify an activation
 or persistent handler within the tenant. Receipt uniqueness is

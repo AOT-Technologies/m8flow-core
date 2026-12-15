@@ -15,10 +15,18 @@ Import BPMN collaborations with ``ImportBpmnProcessDefinitionCommand``,
 select a participant when starting an instance, and poll modeled messages
 with ``run_due_scheduler_jobs``. An explicit ``process_xml_digest`` identifies
 an immutable collaboration deployment; omitting it uses the source SHA-256.
+
+Exclusive event-based gateways support signal races with timers and modeled
+collaboration messages. The first event consumed wins; losing waits are retired.
+An overdue timer does not take priority over a later signal consumed first.
+Each gateway supports at most one timer catch branch.
+Queued signals are consumed by ``run_signal_deliveries`` and timers and modeled
+messages by ``run_due_scheduler_jobs``, within the caller's transaction.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any
 
@@ -168,6 +176,12 @@ from m8flow_core.services.service_tasks import (
     set_default_service_task_registry_factory,
     split_service_task_operation_id,
 )
+from m8flow_core.services.signal_registry import (
+    reconcile_signal_start_definitions as _reconcile_signal_start_definitions,
+)
+from m8flow_core.services.signal_runtime import (
+    signal_start_requires_event as signal_start_requires_event,
+)
 from m8flow_core.services.signals import (
     get_signal_publication as _get_signal_publication,
 )
@@ -229,6 +243,24 @@ def run_signal_deliveries(
             session,
             tenant_id=tenant_id,
             limit=limit,
+            now=now,
+        )
+
+
+def reconcile_signal_start_definitions(
+    session_or_connection: Session | Connection,
+    *,
+    tenant_id: str,
+    process_model_identifier: str,
+    definition_ids: Collection[int],
+    now: datetime | None = None,
+) -> None:
+    with _session_scope(session_or_connection) as session:
+        _reconcile_signal_start_definitions(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=process_model_identifier,
+            definition_ids=definition_ids,
             now=now,
         )
 
@@ -302,6 +334,8 @@ __all__ = [
     "SIGNAL_PUBLISH_COMMAND",
     "publish_signal",
     "run_signal_deliveries",
+    "reconcile_signal_start_definitions",
+    "signal_start_requires_event",
     "get_signal_publication",
     "list_signal_deliveries",
     "AuthorizationError",
