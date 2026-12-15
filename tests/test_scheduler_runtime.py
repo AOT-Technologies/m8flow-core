@@ -272,6 +272,20 @@ class FailingTimerServiceTaskConnector:
         raise RuntimeError("automatic timer task failed")
 
 
+class CountingTimerServiceTaskConnector:
+    connector_key = "timer-test"
+
+    def __init__(self) -> None:
+        self.call_count = 0
+
+    def list_commands(self) -> tuple[api.ServiceTaskCommandDefinition, ...]:
+        return (api.ServiceTaskCommandDefinition("timer-test", "Count"),)
+
+    def execute(self, request: api.ServiceTaskRequest) -> api.ServiceTaskResult:
+        self.call_count += 1
+        return api.ServiceTaskResult(payload={"operation_id": request.operation_id})
+
+
 BOUNDARY_TIMER_BPMN = (
     """<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions
@@ -487,31 +501,47 @@ def test_run_due_scheduler_jobs_advances_past_due_intermediate_timer(
     assert scheduler_jobs == []
 
 
-def test_delayed_intermediate_cron_timer_catches_up_from_each_boundary(
+def test_delayed_intermediate_cron_timer_skips_missed_boundaries(
     session: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tenant, user = _seed_timer_actor(session)
-    poll_time = datetime(2026, 12, 14, 12, 17, tzinfo=UTC)
+    poll_time = datetime(2026, 12, 15, 12, 17, tzinfo=UTC)
     scheduled_at = datetime(2026, 12, 14, 12, 5, tzinfo=UTC)
     monkeypatch.setattr(cron_timers, "utc_now", lambda: poll_time)
-    definition = _import_process_definition(
-        session,
-        tenant_id=tenant.id,
-        user_id=user.id,
-        bpmn_identifier="intermediate-cron-timer-loop",
-        bpmn_name="Intermediate Cron Timer Loop",
-        source_bpmn_xml=INTERMEDIATE_CRON_TIMER_LOOP_BPMN,
+    connector = CountingTimerServiceTaskConnector()
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    bpmn_xml = INTERMEDIATE_CRON_TIMER_LOOP_BPMN.replace(
+        'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"',
+        'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+        'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"',
+    ).replace(
+        '<bpmn:scriptTask id="CountBoundary" name="CountBoundary" '
+        'scriptFormat="python">\n'
+        "      <bpmn:script>fire_count = fire_count + 1</bpmn:script>\n"
+        "    </bpmn:scriptTask>",
+        '<bpmn:serviceTask id="CountBoundary" name="CountBoundary">'
+        "<bpmn:extensionElements><spiffworkflow:serviceTaskOperator "
+        'id="timer-test/Count" /></bpmn:extensionElements></bpmn:serviceTask>',
     )
-    process_instance = api.execute_command(
-        session,
-        api.InitializeProcessInstanceFromDefinitionCommand(
+    with api.service_task_registry_scope(registry):
+        definition = _import_process_definition(
+            session,
             tenant_id=tenant.id,
-            bpmn_process_definition_id=definition.id,
-            process_initiator_id=user.id,
-            started_at=scheduled_at - timedelta(minutes=5),
-        ),
-    )
+            user_id=user.id,
+            bpmn_identifier="intermediate-cron-timer-loop",
+            bpmn_name="Intermediate Cron Timer Loop",
+            source_bpmn_xml=bpmn_xml,
+        )
+        process_instance = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                started_at=scheduled_at - timedelta(minutes=5),
+            ),
+        )
     timer_task = next(
         task
         for task in process_instance.tasks
@@ -533,30 +563,26 @@ def test_delayed_intermediate_cron_timer_catches_up_from_each_boundary(
     session.flush()
 
     observed: list[tuple[int, datetime]] = []
-    for _ in range(2):
-        processed = api.run_due_scheduler_jobs(
-            session,
-            now=poll_time,
-            tenant_id=tenant.id,
-        )
-        session.commit()
-        session.expire_all()
+    with api.service_task_registry_scope(registry):
+        for _ in range(2):
+            processed = api.run_due_scheduler_jobs(
+                session,
+                now=poll_time,
+                tenant_id=tenant.id,
+            )
+            session.commit()
+            session.expire_all()
 
-        scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
-        observed.append((processed, scheduler_job.run_at))
+            scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
+            observed.append((processed, scheduler_job.run_at))
 
-    assert observed == [
-        (1, scheduled_at + timedelta(minutes=15)),
-        (0, scheduled_at + timedelta(minutes=15)),
-    ]
+    next_boundary = poll_time.replace(minute=20, second=0)
+    assert observed == [(1, next_boundary), (0, next_boundary)]
 
     process_instance = session.get(ProcessInstanceModel, process_instance.id)
     assert process_instance is not None
     assert process_instance.status == api.ProcessInstanceStatus.waiting.value
-    restored_workflow = _restore_workflow(process_instance.workflow_state_json)
-    count_tasks = restored_workflow.get_tasks(spec_name="CountBoundary")
-    assert len(count_tasks) == 3
-    assert all(task.data.get("fire_count") == 1 for task in count_tasks)
+    assert connector.call_count == 1
 
 
 def test_run_due_scheduler_jobs_executes_interrupting_boundary_timer(
@@ -1393,8 +1419,12 @@ def test_forced_due_cron_timer_uses_occurrence_time_instead_of_epoch() -> None:
     assert event_value["timer_start_occurrence_once"] is True
 
 
-def test_forced_due_timer_is_strictly_in_the_past_for_future_occurrences() -> None:
-    future_due_at = datetime.now(UTC) + timedelta(days=1)
+def test_forced_due_timer_uses_cron_clock_for_future_occurrences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cron_now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: cron_now)
+    future_due_at = cron_now + timedelta(days=1)
 
     event_value = workflow_runtime._forced_due_timer_event_value(
         "2099-01-01T00:00:00+00:00",
@@ -1402,9 +1432,52 @@ def test_forced_due_timer_is_strictly_in_the_past_for_future_occurrences() -> No
     )
 
     assert isinstance(event_value, str)
-    assert datetime.fromisoformat(event_value) <= datetime.now(UTC) - timedelta(
-        seconds=1
+    assert datetime.fromisoformat(event_value) == cron_now - timedelta(seconds=1)
+
+
+def test_timer_start_occurrence_fires_when_due_time_is_ahead_of_cron_clock(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    cron_now = datetime(2026, 12, 9, 8, 0, tzinfo=UTC)
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: cron_now)
+    source = TIMER_START_CYCLE_BPMN.replace("'R3/PT5M'", "'0 0/1 * * * ?'")
+    definition = _import_process_definition(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        bpmn_identifier="timer-start-cron-clock-seam",
+        bpmn_name="Timer Start Cron Clock Seam",
+        source_bpmn_xml=source,
     )
+    fire_at = cron_now + timedelta(minutes=1)
+
+    # The poll declares this occurrence due while the cron clock seam remains
+    # behind it. The forced BPMN event must still become ready under that clock.
+    assert api.run_due_scheduler_jobs(session, now=fire_at, tenant_id=tenant.id) == 1
+    assert api.run_due_scheduler_jobs(session, now=fire_at, tenant_id=tenant.id) == 1
+
+    instances = list(
+        session.scalars(
+            select(ProcessInstanceModel).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+    )
+    assert len(instances) == 1
+    assert instances[0].status == api.ProcessInstanceStatus.user_input_required
+    open_work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id,
+                WorkItemModel.completed.is_(False),
+            )
+        )
+    )
+    assert len(open_work_items) == 1
+    assert open_work_items[0].task_name == "Task_1"
 
 
 def test_forced_due_recurring_timer_preserves_its_scheduled_boundary() -> None:

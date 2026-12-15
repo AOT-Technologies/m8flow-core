@@ -36,6 +36,10 @@ and what each version part means.
   of advancing repeatedly from the forced 1970 due marker. The recurring
   scheduler remains responsible for the next cron boundary.
 
+- Overdue intermediate cron timers now fire once and calculate the next loop
+  boundary from the current time, skipping missed boundaries instead of
+  replaying an unbounded number of loop iterations in one scheduler job.
+
 - Embedded compensation event subprocesses now compile as private undo handlers,
   register on parent completion, and execute with occurrence-specific snapshots.
   Journal recovery, human/timer waits, retry, and caller-owned transactions are

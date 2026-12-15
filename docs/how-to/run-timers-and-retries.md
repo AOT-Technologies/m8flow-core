@@ -83,13 +83,11 @@ Applications should continue polling until this backlog drains. The library
 does not currently report schedule lateness or backlog metrics; see
 [limitations](../reference/limitations.md#operations-and-observability).
 
-Intermediate cron timers keep their cadence from each scheduled boundary too.
-If the process loops back to the same timer after it fires, overdue boundaries
-are caught up within that process-instance refresh until the next future
-boundary. Those loop iterations run inside one intermediate-timer job, so the
-scheduler's `limit` does not cap how many timer cycles that job may execute. A
-long outage and a short cycle can therefore keep one job busy for an extended
-time.
+An overdue intermediate cron timer fires once. If the process loops back to
+that timer, its next boundary is calculated from the current time and missed
+boundaries are skipped. This prevents one intermediate-timer job from replaying
+an unbounded number of loop iterations after a long outage. Timer-start
+catch-up follows the separate cadence policy described above.
 
 ## Deliver collaboration messages
 

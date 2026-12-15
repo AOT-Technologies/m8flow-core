@@ -257,7 +257,10 @@ class CronCycleTimerEventDefinition(CycleTimerEventDefinition):
             if event_value.get("timer_start_occurrence_once"):
                 event_value["cycles"] = 0
             else:
-                following_at = next_cron_datetime(self.expression, next_at)
+                # A delayed intermediate timer fires once. If its path loops
+                # back, schedule from now so downtime doesn't replay every
+                # missed cron boundary inside one workflow transaction.
+                following_at = next_cron_datetime(self.expression, utc_now())
                 event_value["cycles"] = -1 if following_at is not None else 0
                 if following_at is not None:
                     event_value["next"] = following_at.isoformat()

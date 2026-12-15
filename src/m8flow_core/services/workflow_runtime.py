@@ -68,6 +68,7 @@ from m8flow_core.models.scheduler_job import (
 from m8flow_core.models.task import M8F_TERMINATED_TASK_STATE, TaskModel
 from m8flow_core.models.task_definition import TaskDefinitionModel
 from m8flow_core.models.work_item import WorkItemModel
+from m8flow_core.services import cron_timers
 from m8flow_core.services.authorization import (
     PROCESS_START_COMMAND,
     require_command_authorization,
@@ -3077,8 +3078,9 @@ def _forced_due_timer_event_value(
     due_at: datetime,
     timer_start_occurrence: bool = False,
 ) -> str | dict[str, Any]:
-    forced_current_time = datetime.now(UTC) - timedelta(seconds=1)
-    forced_due_at = min(_resolve_timestamp(due_at), forced_current_time).isoformat()
+    # Keep forced timers just in the past so cycle_complete sees them as due.
+    forced_current_time = cron_timers.utc_now() - timedelta(seconds=1)
+    forced_due_at = min(due_at, forced_current_time).isoformat()
     if isinstance(event_value, str):
         return forced_due_at
     if isinstance(event_value, Mapping):
