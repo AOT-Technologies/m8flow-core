@@ -11,6 +11,7 @@ it, or leaves its variable unset, starts nothing and leaves no row behind.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -21,6 +22,7 @@ from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionMode
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
+from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.services.authorization import ensure_v1_role
 from m8flow_core.services.workflow_runtime import (
     _prepare_process_instance_from_definition,
@@ -160,6 +162,26 @@ def test_one_matching_conditional_start_of_several_starts(session, stock_level) 
 
     assert instance.status == "user_input_required"
     assert _instance_count(session) == 1
+
+
+def test_overlapping_conditional_starts_run_the_process_once(session) -> None:
+    definition_id, user_id = _definition(
+        session, _two_conditional_starts("stock_level &lt; 20")
+    )
+
+    instance = _start(session, definition_id, user_id, {"stock_level": "5"})
+
+    tasks = json.loads(instance.workflow_state_json or "{}")["tasks"].values()
+    specs = [task["task_spec"] for task in tasks]
+    assert specs.count("Reorder") == 1
+    assert specs.count("Approve") == 1
+    work_items = select(func.count()).select_from(WorkItemModel)
+    assert (
+        session.scalar(
+            work_items.where(WorkItemModel.process_instance_id == instance.id)
+        )
+        == 1
+    )
 
 
 def test_no_matching_conditional_start_of_several_starts_nothing(session) -> None:

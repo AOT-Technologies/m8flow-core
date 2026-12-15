@@ -129,9 +129,9 @@ and what each version part means.
   conditions are checked before the instance is created, an unset variable
   counts as false, and data that meets no condition raises the new
   `StartConditionNotMetError` without creating an instance. With several
-  conditional starts the process starts when any condition holds; the others
-  are cancelled, and a condition that fails to evaluate raises
-  `ValidationError`. Surrounding whitespace in a condition is ignored.
+  conditional starts the process starts when any condition holds, and only
+  once when several hold; the others are cancelled, and a condition that fails
+  to evaluate raises `ValidationError`. Surrounding whitespace in a condition is ignored.
   `InitializeProcessInstanceWorkflowCommand` applies the same check to the
   instance's metadata. Previously the start raised a raw SpiffWorkflow error and left an orphan instance, or left
   the instance waiting forever on a false condition.
