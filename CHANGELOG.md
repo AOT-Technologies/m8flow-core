@@ -26,9 +26,22 @@ and what each version part means.
 
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
+- Top-level Multiple and Parallel Multiple Signal Starts, durable partial
+  progress, and a host API for activating published Signal Starts.
 - Public persistent Data Store provider contract, tenant/session binding, BPMN
   associations, snapshot serialization, atomic outputs, and stale-write errors.
-
+- Conditional start events placed directly in a process or pool start an
+  instance when their condition over the process model's facts turns from
+  false to true, per key, with the `key`, `singleActive`, and `holdFor` options
+  on `m8flow:conditionalStart`. New functions write and read facts
+  (`write_process_model_facts`, `list_process_model_facts`,
+  `list_process_model_fact_log`, `prune_process_model_fact_log`), activate a
+  release's starts (`reconcile_conditional_starts`, `list_conditional_starts`),
+  and poll connectors for facts (`save_fact_source`, `list_fact_sources`,
+  `delete_fact_source`). Scripts write facts with `set_fact`. Migration
+  `conditional_start_watcher` adds five tenant-owned tables, and the scheduler
+  runs three new job types. See
+  [Start processes when a condition becomes true](docs/how-to/start-processes-on-conditions.md).
 
 ### Fixed
 
@@ -39,6 +52,27 @@ and what each version part means.
 - Overdue intermediate cron timers now fire once and calculate the next loop
   boundary from the current time, skipping missed boundaries instead of
   replaying an unbounded number of loop iterations in one scheduler job.
+
+- Reject parallel and instantiating event-based gateways during BPMN import
+  and initialization with a `ValidationError` naming the gateway.
+
+- Reject event-based gateways with multiple timer catch branches during BPMN
+  import and initialization instead of scheduling only the first timer. Restoring
+  an unsupported gateway also fails explicitly. Each separate gateway may still
+  have its own timer.
+
+- Exclusive event-based gateways now schedule nested timers and receive modeled
+  cross-pool messages. Modeled message flows select their exact gateway catch
+  even when messages share a display name. Gateway races consume only
+  the first event, cancel competing outcomes and retire losing signal listeners
+  and timer jobs, including after workflow restoration. External message
+  correlation after event-based gateways remains unsupported.
+  Arbitration uses runtime consumption order: a signal published after the
+  timer deadline can win if delayed timer processing has not consumed the timer.
+  Gateways inside re-armed event subprocess handlers retain their own timer
+  activations after the handler's start timer has fired.
+  The scheduler retires queued modeled messages for a resolved activation so
+  they cannot win a later loop iteration, including after a restart.
 
 - Embedded compensation event subprocesses now compile as private undo handlers,
   register on parent completion, and execute with occurrence-specific snapshots.
@@ -150,6 +184,11 @@ and what each version part means.
   `nrOfCompletedInstances`, and a `completionCondition` can use them.
 
 ### Changed
+
+- Explicit acceptance criteria now document exclusive event-based gateway
+  arbitration by runtime consumption order and the one-timer limit per gateway.
+  Regression coverage verifies independent timers and signal subscriptions on
+  concurrent gateways across restarts.
 
 - Message correlation no longer reads correlation keys nested inside a
   `conversation`; put them directly on the `collaboration`. Conversations are

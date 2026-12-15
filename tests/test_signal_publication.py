@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import Event
 
 import pytest
+from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import delete, event, insert, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -18,6 +20,7 @@ from m8flow_core import api
 from m8flow_core.models import (
     M8flowTenantModel,
     ProcessInstanceModel,
+    SchedulerJobModel,
     SignalDeliveryModel,
     SignalPublicationModel,
     SignalRegistryStateModel,
@@ -105,6 +108,188 @@ def start_model(process: str = "signal_start") -> str:
     )
 
 
+def multiple_start_model(*, parallel: bool, reusable: bool = False) -> str:
+    flag = "1" if parallel else "false"
+    xml = (
+        start_model("multiple_start")
+        .replace("<process id=", '<signal id="other" name="Other"/><process id=', 1)
+        .replace(
+            '<startEvent id="signal_start">',
+            f'<startEvent id="signal_start" parallelMultiple="{flag}">',
+        )
+    )
+    other = '<signalEventDefinition signalRef="other"/>'
+    if reusable:
+        xml = xml.replace(
+            "<process id=", f"{other.replace('/>', ' id="otherDef"/>')}<process id=", 1
+        )
+        other = "<eventDefinitionRef>otherDef</eventDefinitionRef>"
+    return xml.replace("</startEvent>", f"{other}</startEvent>", 1)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_multiple_signal_start_cycles(session, actor, parallel):
+    definition = deploy(
+        session, actor, multiple_start_model(parallel=parallel, reusable=True)
+    )
+    with pytest.raises(api.ValidationError, match="modeled signal"):
+        start(session, actor, definition)
+
+    for offset, (name, count) in enumerate(
+        [
+            ("Notice", 0 if parallel else 1),
+            ("Notice", 0 if parallel else 2),
+            ("Other", 1 if parallel else 3),
+            ("Other", 1 if parallel else 4),
+            ("Notice", 2 if parallel else 5),
+        ]
+    ):
+        publish(session, actor, str(offset), signal_name=name)
+        session.commit()
+        with Session(session.get_bind()) as worker:
+            delivered = run(worker, actor[0])
+            assert [row.status for row in delivered] == ["delivered"]
+            assert run(worker, actor[0]) == []
+            worker.commit()
+        instances = api.list_process_instances(session, tenant_id=actor[0])
+        assert len(instances) == count
+        assert all(data(instance)["started_by_signal"] for instance in instances)
+        session.commit()
+
+
+def test_reconciling_host_signal_starts_cancels_queue_and_partial_progress(
+    session, actor
+):
+    definition = deploy(session, actor, multiple_start_model(parallel=True), "receiver")
+    publish(session, actor, "before-pause-a")
+    assert run(session, actor[0])[0].process_instance_id is None
+    publish(session, actor, "before-pause-b", signal_name="Other")
+    with pytest.raises(api.ValidationError, match="tenant and model"):
+        api.reconcile_signal_start_definitions(
+            session,
+            tenant_id=actor[0],
+            process_model_identifier="unrelated",
+            definition_ids={definition.id},
+            now=NOW,
+        )
+    for definition_ids in (set(), {definition.id}):
+        api.reconcile_signal_start_definitions(
+            session,
+            tenant_id=actor[0],
+            process_model_identifier="receiver",
+            definition_ids=definition_ids,
+            now=NOW,
+        )
+    publish(session, actor, "after-resume-b", signal_name="Other")
+    assert run(session, actor[0])[0].process_instance_id is None
+    [old] = api.list_signal_deliveries(
+        session, tenant_id=actor[0], occurrence_id="before-pause-b"
+    )
+    assert old.status == "skipped"
+    publish(session, actor, "after-resume-a")
+    assert run(session, actor[0])[0].process_instance_id is not None
+
+
+def test_signal_and_none_starts_are_independent(session, actor):
+    xml = start_model().replace(
+        '<startEvent id="signal_start">',
+        '<startEvent id="manual"/>'
+        + flow("manual", "manual_path")
+        + script("manual_path", "manual_input = seed")
+        + flow("manual_path", "end")
+        + '<startEvent id="signal_start">',
+    )
+    definition = deploy(session, actor, xml, "mixed")
+    manual = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=actor[0],
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=actor[1],
+            submission_metadata={"seed": "42"},
+            started_at=NOW,
+        ),
+    )
+    assert manual.status == "complete"
+    assert data(manual)["manual_input"] == 42
+    assert "started_by_signal" not in data(manual)
+    publish(session, actor)
+    [delivery] = run(session, actor[0])
+    assert delivery.status == "delivered"
+    started = session.get(ProcessInstanceModel, delivery.process_instance_id)
+    assert data(started)["started_by_signal"] is True
+
+
+def test_one_signal_triggers_each_matching_start_event_independently(session, actor):
+    xml = start_model().replace(
+        '<startEvent id="signal_start">',
+        '<startEvent id="second_start">'
+        '<signalEventDefinition signalRef="sig"/></startEvent>'
+        + flow("second_start", "second_path")
+        + script("second_path", "second_start_ran = True")
+        + flow("second_path", "end")
+        + '<startEvent id="signal_start">',
+    )
+    deploy(session, actor, xml)
+    publish(session, actor)
+    assert len(run(session, actor[0])) == 2
+    instances = api.list_process_instances(session, tenant_id=actor[0])
+    assert {
+        ("started_by_signal" in data(row), "second_start_ran" in data(row))
+        for row in instances
+    } == {
+        (True, False),
+        (False, True),
+    }
+
+
+def test_one_signal_starts_each_active_definition(session, actor):
+    tenant_id = actor[0]
+    definition_ids = []
+    for identifier in ("first_receiver", "second_receiver"):
+        definition = deploy(
+            session,
+            actor,
+            start_model(identifier),
+            identifier,
+            activate_signal_starts=False,
+        )
+        definition_ids.append(definition.id)
+        api.reconcile_signal_start_definitions(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=identifier,
+            definition_ids={definition.id},
+            now=NOW,
+        )
+
+    emitter = start(session, actor, deploy(session, actor, thrower(), "publisher"))
+    assert emitter.status == "complete"
+    session.commit()
+    instances = api.list_process_instances(session, tenant_id=tenant_id)
+    assert [row.id for row in instances] == [emitter.id]
+
+    deliveries = run(session, tenant_id)
+    assert len(deliveries) == 2
+    assert all(delivery.status == "delivered" for delivery in deliveries)
+    assert run(session, tenant_id) == []
+
+    receivers = [
+        row
+        for row in api.list_process_instances(session, tenant_id=tenant_id)
+        if row.id != emitter.id
+    ]
+    assert sorted(row.bpmn_process_definition_id for row in receivers) == sorted(
+        definition_ids
+    )
+    assert {delivery.process_instance_id for delivery in deliveries} == {
+        row.id for row in receivers
+    }
+    for receiver in receivers:
+        assert receiver.status == "complete"
+        assert data(receiver)["started_by_signal"] is True
+
+
 @pytest.fixture()
 def actor(session: Session) -> tuple[str, int]:
     return seed_actor(session, "signals")
@@ -125,7 +310,12 @@ def seed_actor(session: Session, tenant: str) -> tuple[str, int]:
 
 
 def deploy(
-    session: Session, actor: tuple[str, int], xml: str, identifier: str = "model"
+    session: Session,
+    actor: tuple[str, int],
+    xml: str,
+    identifier: str = "model",
+    *,
+    activate_signal_starts: bool = True,
 ):
     return api.execute_command(
         session,
@@ -135,6 +325,7 @@ def deploy(
             user_id=actor[1],
             source_bpmn_xml=xml,
             created_at=NOW,
+            activate_signal_starts=activate_signal_starts,
         ),
     )
 
@@ -739,6 +930,291 @@ def test_event_based_gateway_signal_catches_are_tenant_scoped_and_idempotent(
     foreign_workflow = _restore_workflow(foreign.workflow_state_json)
     assert foreign_workflow.get_tasks(spec_name="gateway")[0].state == TaskState.WAITING
     assert run(session, actor[0]) == []
+
+
+SIGNAL_TIMER_MODEL = (
+    Path(__file__).parent / "fixtures/signal_timer_gateway.bpmn"
+).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "winner",
+    ["signal", "overdue_signal", "timer", "late_signal", "late_signal_timer"],
+)
+@pytest.mark.parametrize("timer_kind", ["date", "duration"])
+def test_signal_timer_gateway_consumes_only_first_event(
+    session, actor, monkeypatch, winner, timer_kind
+):
+    from SpiffWorkflow.bpmn.specs.event_definitions import timer
+
+    clock = [NOW]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(timer, "datetime", Clock)
+    xml = SIGNAL_TIMER_MODEL
+    if timer_kind == "duration":
+        xml = xml.replace(
+            "<timeDate>'2099-01-01T00:00:00+00:00'</timeDate>",
+            "<timeDuration>'PT5M'</timeDuration>",
+        )
+    instance = start(session, actor, deploy(session, actor, xml))
+    instance_id = instance.id
+    other = seed_actor(session, "foreign-gateway")
+    foreign = start(session, other, deploy(session, other, xml))
+    foreign_id = foreign.id
+    job = session.scalar(
+        select(SchedulerJobModel).where(
+            SchedulerJobModel.process_instance_id == instance_id
+        )
+    )
+    assert job is not None
+    due = job.run_at.replace(tzinfo=UTC)
+    assert job.payload_json["timer_tasks"][0]["task_spec_name"] == "wait"
+    if timer_kind == "duration":
+        assert due == NOW + timedelta(minutes=5)
+    # A delayed scheduler can leave the timer pending even when a signal is
+    # published after its deadline. Neither timestamp decides the winner.
+    published_at = due + timedelta(seconds=1) if winner.startswith("late_") else NOW
+    clock[0] = published_at
+    publication = api.execute_command(
+        session,
+        api.PublishSignalCommand(
+            actor[0], "Notice", actor[1], "race", published_at=published_at
+        ),
+    )
+    assert publication.published_at.replace(tzinfo=UTC) == published_at
+    session.commit()
+
+    # Deliver a queued signal or poll the timer after reopening the database.
+    if winner != "signal":
+        clock[0] = due + timedelta(seconds=1)
+    with Session(session.get_bind()) as fresh:
+        if winner.startswith("late_"):
+            pending_timer = fresh.scalar(
+                select(SchedulerJobModel).where(
+                    SchedulerJobModel.process_instance_id == instance_id
+                )
+            )
+            assert pending_timer.run_at.replace(tzinfo=UTC) < published_at
+        if winner in ("timer", "late_signal_timer"):
+            assert (
+                api.run_due_scheduler_jobs(fresh, tenant_id=actor[0], now=clock[0]) == 1
+            )
+        else:
+            assert [
+                receipt.status
+                for receipt in api.run_signal_deliveries(
+                    fresh, tenant_id=actor[0], now=clock[0]
+                )
+            ] == ["delivered"]
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        timer_wins = winner in ("timer", "late_signal_timer")
+        expected = "timer_won" if timer_wins else "signal_won"
+        restored = fresh.get(ProcessInstanceModel, instance_id)
+        workflow = _restore_workflow(restored.workflow_state_json)
+        assert [
+            t.task_spec.name for t in workflow.get_tasks(state=TaskState.READY)
+        ] == [expected]
+        assert {
+            item.task_name
+            for item in api.get_pending_tasks(
+                fresh, tenant_id=actor[0], user_id=actor[1]
+            )
+        } == {expected}
+        assert (
+            fresh.scalar(
+                select(SchedulerJobModel).where(
+                    SchedulerJobModel.process_instance_id == instance_id
+                )
+            )
+            is None
+        )
+        assert (
+            fresh.scalar(
+                select(SignalSubscriptionModel).where(
+                    SignalSubscriptionModel.process_instance_id == instance_id,
+                    SignalSubscriptionModel.active.is_(True),
+                )
+            )
+            is None
+        )
+        clock[0] = due + timedelta(seconds=2)
+        late = api.run_signal_deliveries(fresh, tenant_id=actor[0], now=clock[0])
+        assert [receipt.status for receipt in late] == (
+            ["skipped"] if timer_wins else []
+        )
+        assert api.run_due_scheduler_jobs(fresh, tenant_id=actor[0], now=clock[0]) == 0
+        assert run(fresh, actor[0]) == []
+        fresh.refresh(restored)
+        workflow = _restore_workflow(restored.workflow_state_json)
+        assert [
+            t.task_spec.name for t in workflow.get_tasks(state=TaskState.READY)
+        ] == [expected]
+        assert fresh.get(ProcessInstanceModel, foreign_id).status == "waiting"
+        fresh.commit()
+
+
+@pytest.mark.parametrize("earlier", ["left", "right"])
+def test_concurrent_gateways_keep_independent_timers_across_restart(
+    session, actor, monkeypatch, earlier
+):
+    from SpiffWorkflow.bpmn.specs.event_definitions import timer
+
+    clock = [NOW]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(timer, "datetime", Clock)
+    body = (
+        '<startEvent id="start"/>'
+        + flow("start", "fork")
+        + '<parallelGateway id="fork"/>'
+    )
+    for name in ("left", "right"):
+        duration = "PT1M" if name == earlier else "PT2M"
+        body += (
+            flow("fork", name)
+            + f'<eventBasedGateway id="{name}" eventGatewayType="Exclusive"/>'
+            + flow(name, f"{name}_signal")
+            + f'<intermediateCatchEvent id="{name}_signal">'
+            '<signalEventDefinition signalRef="sig"/></intermediateCatchEvent>'
+            + flow(name, f"{name}_timer")
+            + f'<intermediateCatchEvent id="{name}_timer"><timerEventDefinition>'
+            f"<timeDuration>'{duration}'</timeDuration>"
+            "</timerEventDefinition></intermediateCatchEvent>"
+        )
+        for outcome in ("signal", "timer"):
+            task = f"{name}_{outcome}_won"
+            body += (
+                flow(f"{name}_{outcome}", task)
+                + f'<userTask id="{task}" name="{task}"/>'
+                + flow(task, f"{task}_end")
+                + f'<endEvent id="{task}_end"/>'
+            )
+    instance_id = start(session, actor, deploy(session, actor, model(body))).id
+    remaining = "right" if earlier == "left" else "left"
+    timer_job = select(SchedulerJobModel).where(
+        SchedulerJobModel.process_instance_id == instance_id
+    )
+    active_subscriptions = select(SignalSubscriptionModel).where(
+        SignalSubscriptionModel.process_instance_id == instance_id,
+        SignalSubscriptionModel.active.is_(True),
+    )
+    job = session.scalar(timer_job)
+    assert job is not None
+    assert job.run_at.replace(tzinfo=UTC) == NOW + timedelta(minutes=1)
+    assert {
+        item["task_spec_name"]: datetime.fromtimestamp(item["run_at_in_seconds"], UTC)
+        for item in job.payload_json["timer_tasks"]
+    } == {
+        earlier: NOW + timedelta(minutes=1),
+        remaining: NOW + timedelta(minutes=2),
+    }
+    assert {row.task_spec_name for row in session.scalars(active_subscriptions)} == {
+        "left",
+        "right",
+    }
+    session.commit()
+
+    clock[0] = NOW + timedelta(seconds=61)
+    with Session(session.get_bind()) as fresh:
+        assert api.run_due_scheduler_jobs(fresh, tenant_id=actor[0], now=clock[0]) == 1
+        fresh.commit()
+
+    # Reopen after timer consumption: only the resolved gateway lost its waits.
+    with Session(session.get_bind()) as fresh:
+        assert {
+            item.task_name
+            for item in api.get_pending_tasks(
+                fresh, tenant_id=actor[0], user_id=actor[1]
+            )
+        } == {f"{earlier}_timer_won"}
+        job = fresh.scalar(timer_job)
+        assert job is not None
+        assert job.run_at.replace(tzinfo=UTC) == NOW + timedelta(minutes=2)
+        assert [item["task_spec_name"] for item in job.payload_json["timer_tasks"]] == [
+            remaining
+        ]
+        assert {row.task_spec_name for row in fresh.scalars(active_subscriptions)} == {
+            remaining
+        }
+        publish(fresh, actor, occurrence="remaining-gateway")
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        assert [
+            receipt.status
+            for receipt in api.run_signal_deliveries(
+                fresh, tenant_id=actor[0], now=clock[0]
+            )
+        ] == ["delivered"]
+        fresh.commit()
+
+    with Session(session.get_bind()) as fresh:
+        expected = {f"{earlier}_timer_won", f"{remaining}_signal_won"}
+        assert {
+            item.task_name
+            for item in api.get_pending_tasks(
+                fresh, tenant_id=actor[0], user_id=actor[1]
+            )
+        } == expected
+        assert fresh.scalar(timer_job) is None
+        assert fresh.scalars(active_subscriptions).all() == []
+        clock[0] = NOW + timedelta(minutes=3)
+        assert api.run_due_scheduler_jobs(fresh, tenant_id=actor[0], now=clock[0]) == 0
+        assert api.run_signal_deliveries(fresh, tenant_id=actor[0], now=clock[0]) == []
+        fresh.commit()
+
+
+@pytest.mark.parametrize("winner", ["signal", "timer"])
+def test_signal_timer_gateway_rolls_back_with_caller(session, actor, winner):
+    instance = start(session, actor, deploy(session, actor, SIGNAL_TIMER_MODEL))
+    if winner == "timer":
+        from m8flow_core.services.workflow_runtime import _persist_workflow_state
+
+        workflow = _restore_workflow(instance.workflow_state_json)
+        workflow.get_tasks(spec_name="wait")[0].internal_data["event_value"] = (
+            "1970-01-01T00:00:00+00:00"
+        )
+        _persist_workflow_state(session, instance, workflow, occurred_at=NOW)
+        job = session.scalar(
+            select(SchedulerJobModel).where(
+                SchedulerJobModel.process_instance_id == instance.id
+            )
+        )
+        job.run_at = NOW
+    publish(session, actor)
+    session.commit()
+    original = instance.workflow_state_json
+    session.commit()
+    if winner == "signal":
+        run(session, actor[0])
+    else:
+        assert api.run_due_scheduler_jobs(session, tenant_id=actor[0], now=NOW) == 1
+    session.rollback()
+    assert instance.workflow_state_json == original
+    assert instance.status == "waiting"
+    assert (
+        session.scalar(
+            select(SchedulerJobModel).where(
+                SchedulerJobModel.process_instance_id == instance.id
+            )
+        )
+        is not None
+    )
+    receipts = api.list_signal_deliveries(
+        session, tenant_id=actor[0], occurrence_id="one"
+    )
+    assert len(receipts) == 1 and receipts[0].status == "pending"
 
 
 def test_long_signal_name_hash_preserves_activation_and_delivers(session, actor):

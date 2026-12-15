@@ -14,6 +14,13 @@ from m8flow_core.models.compensation import (
     CompensationScopeModel,
     CompensationStatus,
 )
+from m8flow_core.models.conditional_starts import (
+    ConditionalStartModel,
+    ConditionalStartStateModel,
+    ProcessModelFactLogModel,
+    ProcessModelFactModel,
+    ProcessModelFactSourceModel,
+)
 from m8flow_core.models.future_task import FutureTaskModel
 from m8flow_core.models.group import GroupModel
 from m8flow_core.models.json_data import JsonDataModel
@@ -61,11 +68,15 @@ from m8flow_core.models.work_item_user import (
 )
 
 __all__ = [
+    "ProcessModelFactLogModel",
+    "ProcessModelFactModel",
+    "ProcessModelFactSourceModel",
     "MessageDeliveryReceiptModel",
     "MessageSubscriptionModel",
     "SignalDeliveryModel",
     "SignalPublicationModel",
     "SignalRegistryStateModel",
+    "SignalStartProgressModel",
     "SignalSubscriptionModel",
     "Base",
     "CompensationRecordModel",
@@ -74,6 +85,8 @@ __all__ = [
     "CompensationStatus",
     "BpmnProcessDefinitionModel",
     "BpmnProcessModel",
+    "ConditionalStartModel",
+    "ConditionalStartStateModel",
     "FutureTaskModel",
     "GroupModel",
     "JsonDataModel",
@@ -114,5 +127,6 @@ from m8flow_core.models.signals import (
     SignalDeliveryModel,
     SignalPublicationModel,
     SignalRegistryStateModel,
+    SignalStartProgressModel,
     SignalSubscriptionModel,
 )

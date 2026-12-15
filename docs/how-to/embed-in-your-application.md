@@ -287,6 +287,11 @@ idempotency metadata. See [Run compensation handlers](run-compensation.md).
 
 ## Deliver signals
 
+Hosts that distinguish drafts from deployed releases can import with
+`activate_signal_starts=False` and use `reconcile_signal_start_definitions`
+in the deployment transaction. Publish all active definition IDs together
+for the model. Pass an empty collection to retire the model's Signal Starts.
+
 BPMN signal throws publish durably in your transaction and deliver locally
 immediately. Run `api.execute_command(session,
 api.RunSignalDeliveriesCommand(tenant_id=tenant_id))` in a host-owned loop to

@@ -135,6 +135,17 @@ definition ID per process model is initially active for Signal Starts. Later
 imports select the most recently imported version, including when re-importing
 an older version. Previously queued start deliveries retain their captured version.
 
+A host with an independent publish lifecycle can import with
+`activate_signal_starts=False` and call `reconcile_signal_start_definitions`
+with its deployed definition IDs in the same transaction as publication. Use
+an empty collection when taking the model out of service.
+
+Multiple Signal Starts accept any listed signal. Parallel Multiple Starts
+persist one receipt per distinct required signal until all have arrived.
+Start another cycle by broadcasting every required signal again. For the
+M8Flow Designer, the [host sample](https://github.com/AOT-Technologies/m8flow/tree/main/docs/examples/signal-starts)
+includes sender and receiver diagrams for all three variants.
+
 Signal Starts use a dedicated tenant system user as initiator. Put their human
 tasks in lanes if they should be assigned to people. Re-run `ensure_v1_role` for
 existing manager/admin roles to provision the new publication grant.
@@ -144,3 +155,22 @@ broadcast and Signal Start example. Add `--non-interactive` for scripted runs.
 Run `uv run python examples/signal_event_gateway.py` to see local and queued
 delivery to event-based gateway catches, including tenant isolation and a
 repeat poll that does not redeliver.
+
+Run `uv run python examples/signal_event_races.py --winner signal` and then
+`uv run python examples/signal_event_races.py --winner timer` to exercise a
+persisted signal/timer race. A queued signal can lose to the timer even if it
+was published first: the first event consumed by the runtime wins. Only the
+winning branch creates a human task; subsequent delivery and scheduler polls
+cannot activate the losing branch. If timer processing is delayed, a signal
+published after the timer deadline can still win when delivered before the
+runtime consumes the timer. The deadline alone does not resolve the gateway;
+the host's delivery and scheduler processing order determines the winner.
+Model at most one timer catch branch per
+event-based gateway; multiple timer branches on one gateway are rejected during
+import and initialization.
+
+For M8Flow's Templates import, use the
+[signal/timer template ZIP](../../examples/template_packages/signal-timer-event-gateway-template.zip).
+It includes diagram layout, task forms and a
+[step-by-step test guide](../../examples/template_packages/signal_timer_gateway/README.md)
+for an early signal and a timer followed by a late signal.

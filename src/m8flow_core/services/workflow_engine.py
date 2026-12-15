@@ -23,6 +23,7 @@ from SpiffWorkflow.bpmn.serializer.default.event_definition import (
 from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
 from SpiffWorkflow.bpmn.serializer.helpers import BpmnDataSpecificationConverter
 from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
+from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
 from SpiffWorkflow.bpmn.specs.event_definitions.multiple import (
     MultipleEventDefinition,
 )
@@ -78,6 +79,11 @@ from m8flow_core.services.data_stores import (
 from m8flow_core.services.error_escalation_runtime import (
     install_scoped_error_escalation_throw,
 )
+from m8flow_core.services.event_gateway_runtime import (
+    adapt_event_gateway_specs,
+    configure_event_gateway_serializer,
+    validate_event_gateway_source,
+)
 from m8flow_core.services.event_subprocess_runtime import (
     arm_event_subprocesses,
     install_event_subprocess_handlers,
@@ -102,6 +108,7 @@ from m8flow_core.services.service_tasks import (
 from m8flow_core.services.signal_runtime import (
     adapt_signal_definitions,
     configure_signal_serializer,
+    resolve_signal_event_references,
 )
 
 _WORKFLOW_STATE_SERIALIZER_VERSION = "5"
@@ -125,6 +132,7 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
 )
 configure_signal_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_multi_instance_serializer(_WORKFLOW_SERIALIZER.registry)
+configure_event_gateway_serializer(_WORKFLOW_SERIALIZER.registry)
 
 
 class _NoopDMNEngine:
@@ -177,6 +185,8 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         self.message_catches: dict[tuple[str, str], MessageCatch] = {}
 
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
+        validate_event_gateway_source(bpmn_str)
+        bpmn_str = resolve_signal_event_references(bpmn_str)
         if self._manage_external_messages and b"messageEventDefinition" in bpmn_str:
             try:
                 self.message_catches.update(read_message_catches(bpmn_str))
@@ -244,6 +254,23 @@ def _script_environment() -> TaskDataEnvironment:
     return TaskDataEnvironment({"BpmnError": BpmnError})
 
 
+def _fact_setter(task: object) -> Any:
+    """Return ``set_fact(model, name, value, key=None)`` for a script task.
+
+    The write runs in the instance's transaction, through the conditional
+    start watcher, so it can start other process models.
+    """
+
+    def set_fact(model: str, name: str, value: object, key: str | None = None) -> None:
+        workflow = getattr(getattr(task, "workflow", None), "top_workflow", None)
+        writer = getattr(workflow, "_m8f_fact_writer", None)
+        if writer is None:
+            raise ValidationError("set_fact is only available in a running instance")
+        writer(model, name, value, key)
+
+    return set_fact
+
+
 class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
     """Script engine that routes Spiff service tasks through the registry."""
 
@@ -258,6 +285,21 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
         self._tenant_id = tenant_id
         self._process_instance_id = process_instance_id
         self._process_definition_id = process_definition_id
+
+    def execute(
+        self,
+        task: object,
+        script: str,
+        external_context: Mapping[str, object] | None = None,
+    ) -> object:
+        return super().execute(
+            task,
+            script,
+            external_context={
+                **dict(external_context or {}),
+                "set_fact": _fact_setter(task),
+            },
+        )
 
     def evaluate(
         self,
@@ -401,6 +443,7 @@ def _build_workflow(
         script_engine=_service_task_script_engine(service_task_context),
     )
     adapt_signal_definitions(spec, subprocess_specs)
+    adapt_event_gateway_specs(spec, subprocess_specs)
     adapt_multi_instance_specs(spec, subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     workflow._m8f_data_store_binding = (data_store_session, service_task_context)
@@ -412,6 +455,7 @@ def _build_workflow(
             handler_spec = parser.get_spec(process_id)
             handler_subs = parser.get_subprocess_specs(process_id)
             adapt_signal_definitions(handler_spec, handler_subs)
+            adapt_event_gateway_specs(handler_spec, handler_subs)
             comp.state["templates"][handler_id] = {
                 "spec": _WORKFLOW_SERIALIZER.to_dict(handler_spec),
                 "subprocess_specs": {
@@ -455,6 +499,22 @@ def _bind_collaboration_events(
             )
             if catch is not None:
                 declaration = catches.get((process_id, flow["target_ref"]))
+                gateways = [
+                    gateway
+                    for gateway in spec.task_specs.values()
+                    if isinstance(gateway, EventBasedGateway)
+                    and catch in gateway.outputs
+                ]
+                if gateways:
+                    for gateway in gateways:
+                        index = gateway.outputs.index(catch)
+                        events = gateway.event_definition.event_definitions
+                        events[index] = (
+                            CollaborationCatchDefinition.from_catch(declaration)
+                            if declaration is not None
+                            else CollaborationCatchDefinition(events[index].name)
+                        )
+                    continue
                 catch.event_definition = CollaborationCatchDefinition(
                     catch.event_definition.name,
                     property_paths=declaration.property_paths if declaration else {},
@@ -600,6 +660,7 @@ def _restore_workflow(
     )
     workflow.script_engine = _service_task_script_engine(service_task_context)
     adapt_signal_definitions(workflow.spec, workflow.subprocess_specs)
+    adapt_event_gateway_specs(workflow.spec, workflow.subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     workflow._m8f_data_store_binding = (data_store_session, service_task_context)
     install_event_subprocess_handlers(workflow)
