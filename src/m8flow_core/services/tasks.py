@@ -164,19 +164,19 @@ def reassign_task(
     comment: str | None = None,
 ) -> WorkItemModel:
     item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
+    # Owners hand off their own claim; assigning an unclaimed task or someone
+    # else's claim is an override.
     command = (
         TASK_REASSIGN_COMMAND
-        if item.actual_owner_id in (None, user_id)
+        if item.actual_owner_id == user_id
         else TASK_OVERRIDE_COMMAND
     )
     _authorize_task(session, item, user_id, command)
-    _require_claim(item, "reassignment")
+    _require_open(item)
     if item.actual_owner_id == assignee_id:
         return item
     if assignee_id == user_id:
-        raise ValidationError(
-            "Use takeover to assign a task held by another user to yourself"
-        )
+        raise ValidationError("Use claim or takeover to assign the task to yourself")
     if comment is not None and (not isinstance(comment, str) or len(comment) > 2000):
         raise ValidationError("Reassignment comment must be at most 2000 characters")
     _authorize_assignee(session, item, user_id, assignee_id)
@@ -335,7 +335,7 @@ def complete_task(
             _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
         except AuthorizationError as exc:
             raise AuthorizationError(
-                "User does not own this task and lacks supervisor permission"
+                "User does not own this task and lacks task override permission"
             ) from exc
     else:
         _authorize_task(session, item, user_id, TASK_COMPLETE_COMMAND)

@@ -470,8 +470,10 @@ and returns the updated `WorkItemModel`.
   permission on the task. It clears ownership and `claimed_at` and returns the
   task to `READY` for its original candidates.
 - `ReassignTaskCommand` also accepts `assignee_id` and an optional `comment`
-  of at most 2,000 characters. An owner needs `task.reassign` on the task.
-  Acting on another user's claim requires `task.override` on the tenant.
+  of at most 2,000 characters. The task doesn't have to be claimed first. An
+  owner handing off their own claim needs `task.reassign` on the task.
+  Assigning an unclaimed task, or another user's claim, requires
+  `task.override` on the tenant (the basic `admin` role has it).
   Assigning outside the original lane group also requires
   `task.reassign_cross_group` on the tenant.
 - `TakeOverTaskCommand` assigns another user's claim to the caller with
@@ -487,8 +489,8 @@ Reassignment and takeover reset `claimed_at`. The original candidates and
 group remain the queue after unclaim. Each transition records an event with
 the actor, time, and previous and new owners in the caller's transaction.
 Missing records raise `NotFoundError`. Permission or tenant failures raise
-`AuthorizationError`. Tasks that are completed, unclaimed, or changed by a
-competing write raise `InvalidStateError` when the requested transition cannot
+`AuthorizationError`. Tasks that are completed, unclaimed (for unclaim and
+takeover), or changed by a competing write raise `InvalidStateError` when the requested transition cannot
 proceed.
 
 ### `CompleteTaskCommand`
@@ -513,7 +515,7 @@ Raises:
 - `NotFoundError` if the user or work item doesn't exist.
 - `AuthorizationError` if the user is outside the tenant or lacks the
   applicable permission. The owner needs `task.complete` on the task. A
-  supervisor completing another user's claim needs `task.override` on the
+  user completing another user's claim needs `task.override` on the
   tenant. The completing user and the assignee are recorded separately.
 - `InvalidStateError` if the work item is already completed or isn't claimed
   yet.

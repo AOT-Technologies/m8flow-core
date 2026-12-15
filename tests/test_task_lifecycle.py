@@ -52,7 +52,7 @@ def _seed_assignment_queue(session):
             "asha",
             "ravi",
             "auditor",
-            "supervisor",
+            "tenant_admin",
             "administrator",
             "foreign",
         )
@@ -91,7 +91,7 @@ def _seed_assignment_queue(session):
             ]
         )
     for name, permission in (
-        ("supervisor", api.TASK_OVERRIDE_COMMAND),
+        ("tenant_admin", api.TASK_OVERRIDE_COMMAND),
         ("administrator", api.TASK_OVERRIDE_COMMAND),
         ("administrator", api.TASK_CROSS_GROUP_COMMAND),
     ):
@@ -124,7 +124,7 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
         )
     with pytest.raises(api.AuthorizationError):
         api.execute_command(
-            session, api.TakeOverTaskCommand(tenant.id, item.id, ids["supervisor"])
+            session, api.TakeOverTaskCommand(tenant.id, item.id, ids["tenant_admin"])
         )
     with session.begin_nested() as rollback:
         api.execute_command(
@@ -134,7 +134,7 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
     assert item.actual_owner_id == ids["asha"]
     for actor, recipient in (
         ("asha", "auditor"),
-        ("supervisor", "auditor"),
+        ("tenant_admin", "auditor"),
         ("administrator", "foreign"),
     ):
         with pytest.raises(api.AuthorizationError):
@@ -176,10 +176,10 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
     )
     api.execute_command(session, claim)
     api.execute_command(
-        session, api.CompleteTaskCommand(tenant.id, item.id, ids["supervisor"])
+        session, api.CompleteTaskCommand(tenant.id, item.id, ids["tenant_admin"])
     )
     assert item.actual_owner_id == ids["asha"]
-    assert item.completed_by_user_id == ids["supervisor"]
+    assert item.completed_by_user_id == ids["tenant_admin"]
     events = api.get_process_instance_events(
         session, tenant_id=tenant.id, process_instance_id=instance.id
     )
@@ -198,7 +198,78 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
         "comment": "Coverage",
     }
     assert events[-1].assignment["override"] is True
-    assert events[-1].user_id == ids["supervisor"]
+    assert events[-1].user_id == ids["tenant_admin"]
+
+
+def test_reassign_without_claim_requires_override(session) -> None:
+    tenant, _, instance, item, ids = _seed_assignment_queue(session)
+    for actor in ("asha", "ravi"):
+        with pytest.raises(api.AuthorizationError):
+            api.execute_command(
+                session,
+                api.ReassignTaskCommand(tenant.id, item.id, ids[actor], ids["ravi"]),
+            )
+    with pytest.raises(api.ValidationError):
+        api.execute_command(
+            session,
+            api.ReassignTaskCommand(
+                tenant.id, item.id, ids["tenant_admin"], ids["tenant_admin"]
+            ),
+        )
+    api.execute_command(
+        session,
+        api.ReassignTaskCommand(
+            tenant.id, item.id, ids["tenant_admin"], ids["ravi"], "Please cover"
+        ),
+    )
+    assert item.actual_owner_id == ids["ravi"]
+    assert item.claimed_at is not None
+    events = api.get_process_instance_events(
+        session, tenant_id=tenant.id, process_instance_id=instance.id
+    )
+    assert [event.event_type for event in events] == ["task_reassigned"]
+    assert events[0].user_id == ids["tenant_admin"]
+    assert events[0].assignment == {
+        "work_item_id": item.id,
+        "from_user_id": None,
+        "to_user_id": ids["ravi"],
+        "comment": "Please cover",
+    }
+    # The new owner can hand off their own claim without override.
+    api.execute_command(
+        session, api.ReassignTaskCommand(tenant.id, item.id, ids["ravi"], ids["asha"])
+    )
+    assert item.actual_owner_id == ids["asha"]
+
+
+def test_basic_admin_role_can_override_task_assignments(session) -> None:
+    from m8flow_core.services.authorization import (
+        ROLE_ADMIN,
+        ROLE_MANAGER,
+        V1_BASIC_ROLE_COMMAND_KEYS,
+    )
+
+    assert api.TASK_OVERRIDE_COMMAND in V1_BASIC_ROLE_COMMAND_KEYS[ROLE_ADMIN]
+    for role in (ROLE_USER, ROLE_MANAGER):
+        assert api.TASK_OVERRIDE_COMMAND not in V1_BASIC_ROLE_COMMAND_KEYS[role]
+    for role in (ROLE_USER, ROLE_MANAGER, ROLE_ADMIN):
+        assert api.TASK_CROSS_GROUP_COMMAND not in V1_BASIC_ROLE_COMMAND_KEYS[role]
+    tenant, _, _, item, ids = _seed_assignment_queue(session)
+    admin = UserModel(
+        username="role-admin",
+        service="https://example.test/realms/m8flow",
+        service_id="role-admin",
+        realm_identifier=tenant.id,
+    )
+    session.add(admin)
+    session.flush()
+    ensure_v1_role(
+        session, tenant_id=tenant.id, role_name=ROLE_ADMIN, user_ids=[admin.id]
+    )
+    api.execute_command(
+        session, api.ReassignTaskCommand(tenant.id, item.id, admin.id, ids["asha"])
+    )
+    assert item.actual_owner_id == ids["asha"]
 
 
 @pytest.mark.parametrize(

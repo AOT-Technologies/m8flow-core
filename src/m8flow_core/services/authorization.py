@@ -281,6 +281,7 @@ V1_BASIC_ROLE_COMMAND_KEYS: dict[str, tuple[str, ...]] = {
         TASK_COMPLETE_COMMAND,
         TASK_UNCLAIM_COMMAND,
         TASK_REASSIGN_COMMAND,
+        TASK_OVERRIDE_COMMAND,
         PROCESS_DEFINITION_IMPORT_COMMAND,
         PROCESS_SUSPEND_COMMAND,
         PROCESS_RESUME_COMMAND,
@@ -821,19 +822,25 @@ def grant_command_permissions_to_group(
     grant_type: str = PermitDeny.permit.value,
     group_name: str | None = None,
 ) -> list[PermissionAssignmentModel]:
+    # Resolve the group principal once, not once per command.
+    group = find_or_create_group(session, identifier=group_identifier, name=group_name)
+    principal = find_or_create_principal_for_group(session, group_id=group.id)
     assignments: list[PermissionAssignmentModel] = []
     for command_key in command_keys:
         spec = authorization_spec_for_command_key(command_key)
+        permission_target = find_or_create_permission_target(
+            session,
+            command=spec.command_key,
+            resource_type=RESOURCE_TENANT,
+            resource_id=group_identifier.split(":", 1)[0],
+        )
         assignments.append(
-            grant_permission_to_group(
+            _find_or_create_permission_assignment(
                 session,
-                group_identifier=group_identifier,
+                principal_id=principal.id,
+                permission_target_id=permission_target.id,
                 permission=spec.permission,
-                command=spec.command_key,
-                resource_type=RESOURCE_TENANT,
-                resource_id=group_identifier.split(":", 1)[0],
                 grant_type=grant_type,
-                group_name=group_name,
             )
         )
     return assignments
