@@ -21,7 +21,7 @@ from SpiffWorkflow.bpmn.specs.defaults import BoundaryEvent
 from SpiffWorkflow.bpmn.specs.event_definitions.simple import CancelEventDefinition
 from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
-from SpiffWorkflow.util.task import TaskState
+from SpiffWorkflow.util.task import TaskFilter, TaskState
 
 from m8flow_core.errors import (
     CompensationExecutionError,
@@ -46,11 +46,20 @@ def execution_workflows(workflow: Any) -> list[Any]:
 
 
 def runtime_tasks(workflow: Any, **kwargs: Any) -> list[Any]:
-    return [
-        task
-        for tree in execution_workflows(workflow)
-        for task in tree.get_tasks(**kwargs)
-    ]
+    task_filter = TaskFilter(**kwargs)
+    tasks: dict[UUID, Any] = {}
+    for tree in execution_workflows(workflow):
+        for scope in [tree, *tree.subprocesses.values()]:
+            pending = [scope.task_tree]
+            while pending:
+                task = pending.pop()
+                if task.id in tasks:
+                    continue
+                tasks[task.id] = task
+                # Match Spiff's depth-first iterator order for callers that
+                # select the first matching task.
+                pending.extend(reversed(task.children))
+    return [task for task in tasks.values() if task_filter.matches(task)]
 
 
 def runtime_task(workflow: Any, task_id: UUID) -> Any:

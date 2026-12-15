@@ -56,8 +56,15 @@ def manual_retry_limits(source_bpmn_xml: str | bytes) -> dict[str, int]:
             raise ValidationError(
                 f"Task {task_id!r} m8flow:manualRetries must be a non-negative integer"
             )
+        try:
+            retry_limit = int(value)
+        except ValueError as exc:
+            raise ValidationError(
+                f"Task {task_id!r} m8flow:manualRetries must be a supported "
+                "non-negative integer"
+            ) from exc
         if task_id:
-            limits[task_id] = int(value)
+            limits[task_id] = retry_limit
     return limits
 
 

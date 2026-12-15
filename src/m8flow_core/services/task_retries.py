@@ -103,12 +103,22 @@ def retry_failed_task(
     if process_instance.workflow_state_json is None:
         raise UnknownTaskRunError("The failed task run has no persisted workflow state")
 
+    try:
+        task_run_uuid = UUID(task_run_id)
+    except ValueError as exc:
+        raise UnknownTaskRunError(
+            f"Task run {task_run_id!r} is stale or missing from workflow state"
+        ) from exc
+    # UUID accepts multiple textual representations. Persist and query using
+    # its canonical form so those representations cannot split the retry budget.
+    canonical_task_run_id = str(task_run_uuid)
+
     from m8flow_core.services.workflow_runtime import runtime_task
 
     current_workflow = _restore_workflow(process_instance.workflow_state_json)
     try:
-        failed_task = runtime_task(current_workflow, UUID(task_run_id))
-    except (KeyError, ValueError, NotFoundError) as exc:
+        failed_task = runtime_task(current_workflow, task_run_uuid)
+    except (KeyError, NotFoundError) as exc:
         raise UnknownTaskRunError(
             f"Task run {task_run_id!r} is stale or missing from workflow state"
         ) from exc
@@ -146,21 +156,22 @@ def retry_failed_task(
             .where(
                 TaskRetryAttemptModel.m8f_tenant_id == tenant_id,
                 TaskRetryAttemptModel.process_instance_id == process_instance_id,
-                TaskRetryAttemptModel.task_run_id == task_run_id,
+                TaskRetryAttemptModel.task_run_id == canonical_task_run_id,
             )
         )
         or 0
     )
     if count >= maximum:
         raise TaskRetryLimitExceededError(
-            f"Task run {task_run_id!r} has reached its manual retry limit of {maximum}"
+            f"Task run {canonical_task_run_id!r} has reached its manual retry limit "
+            f"of {maximum}"
         )
 
     timestamp = _resolve_timestamp(retried_at).astimezone(UTC)
     attempt = TaskRetryAttemptModel(
         m8f_tenant_id=tenant_id,
         process_instance_id=process_instance_id,
-        task_run_id=task_run_id,
+        task_run_id=canonical_task_run_id,
         attempt_number=count + 1,
         actor_user_id=user_id,
         request_metadata=request_metadata,
@@ -179,6 +190,7 @@ def retry_failed_task(
         process_instance_id=process_instance_id,
     )
     failure: Exception | None = None
+    workflow: Any | None = None
     try:
         from m8flow_core.services.workflow_runtime import (
             _apply_metadata_to_workflow,
@@ -231,6 +243,17 @@ def retry_failed_task(
         )
     except Exception as exc:
         failure = exc
+        if workflow is not None:
+            try:
+                retried_task = runtime_task(workflow, task_run_uuid)
+            except (KeyError, NotFoundError):
+                pass
+            else:
+                # Workflow execution can continue after the selected task has
+                # completed. A later loop iteration may fail during that same
+                # run; attribute the ledger outcome to the selected task run.
+                if retried_task.state == TaskState.COMPLETED:
+                    failure = None
         process_instance.status = ProcessInstanceStatus.error.value
         process_instance.ended_at = timestamp
         process_instance.updated_at = timestamp
