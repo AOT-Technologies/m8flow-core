@@ -563,7 +563,45 @@ All four also raise:
 `RetryProcessInstanceCommand` can also raise `ServiceTaskExecutionError` if
 the retry reruns a failed service task and it fails again.
 
-These commands are idempotent: suspending a suspended instance, resuming a
+For a bounded manual retry of one failed Service Task or Script Task run, use
+`RetryFailedTaskCommand` or `retry_failed_task`. It retries in the same process
+instance from the checkpoint immediately before that task run. Pass the stable
+Spiff task-run UUID from the matching `task_failed` process event as
+`task_run_id`; a BPMN task ID alone is ambiguous for loop and multi-instance
+executions.
+
+| Field | Type | Required |
+|---|---|---|
+| `tenant_id` | `str` | Yes |
+| `process_instance_id` | `int` | Yes |
+| `task_run_id` | `str` | Yes |
+| `user_id` | `int` | Yes |
+| `retried_at` | `datetime \| None` | No |
+| `request_metadata` | `dict[str, Any] \| None` | No |
+
+The command checks tenant membership and the distinct `task.retry` permission
+on the process instance. M8Flow must apply its tenant-scoped RBAC before
+dispatch; grant ordinary task retry separately from `process.retry`, which is
+used by existing process and compensation retry flows. Core checks that the
+instance is in `error`, the selected current run is an errored Service Task or
+Script Task, and that the run has retry allowance left.
+
+The default is three additional attempts per task run. A task can override it
+in the pinned BPMN definition with
+`<m8flow:manualRetries>0</m8flow:manualRetries>` inside its
+`bpmn:extensionElements`; zero disables manual retry. The value must be a
+non-negative integer. The command returns the same `ProcessInstanceModel` after
+it reaches the next wait or completion. A failed attempt leaves the instance
+in `error` and stores its failure in `task_retry_attempt`; accepted attempts
+consume allowance even if restoring or running the checkpoint fails. The
+caller owns the transaction and must commit to retain attempt history.
+
+Typed rejections are `RetryInstanceStateError`, `NonRetryableTaskError`,
+`UnknownTaskRunError`, and `TaskRetryLimitExceededError`. The operation also
+raises `NotFoundError` for a missing instance or user and `AuthorizationError`
+for tenant membership or permission failures.
+
+The four lifecycle commands above are idempotent: suspending a suspended instance, resuming a
 running one, or terminating a terminated one returns the instance unchanged.
 
 ### `ErrorProcessInstanceCommand`
@@ -845,9 +883,13 @@ BpmnCoreError
 |  `- CallActivityResolutionError (also ValueError)
 |- AuthorizationError         (also PermissionError)
 |- NotFoundError              (also LookupError)
+|  `- UnknownTaskRunError     (also LookupError)
 |- CompensationExecutionError (also RuntimeError)
 `- ServiceTaskExecutionError  (also RuntimeError)
 ```
+
+`RetryInstanceStateError`, `NonRetryableTaskError`, and
+`TaskRetryLimitExceededError` are more specific `InvalidStateError` types.
 
 The following table shows when each error is raised:
 
@@ -857,6 +899,10 @@ The following table shows when each error is raised:
 | `InvalidStateError` | The entity's state doesn't allow the operation, such as claiming a completed work item or suspending a terminated instance | Task and lifecycle commands |
 | `AuthorizationError` | The user isn't in the tenant, lacks the command permission, isn't a potential owner, or doesn't own the claim | Any call that takes a `user_id` |
 | `NotFoundError` | The entity doesn't exist in the tenant | Any call that loads a user, work item, instance, or definition |
+| `UnknownTaskRunError` | The supplied task-run ID is unknown, stale, or has no retry checkpoint | `RetryFailedTaskCommand` |
+| `RetryInstanceStateError` | The instance isn't in `error` | `RetryFailedTaskCommand` |
+| `NonRetryableTaskError` | The selected run isn't the sole current failed Service Task or Script Task | `RetryFailedTaskCommand` |
+| `TaskRetryLimitExceededError` | The run used all configured manual retries | `RetryFailedTaskCommand` |
 | `CallActivityResolutionError` | A called process is missing, ambiguous, or invalid | Initialize a workflow containing a call activity |
 | `CompensationExecutionError` | A non-connector undo handler failed | Initialize, complete-task, retry, and scheduler calls |
 | `ServiceTaskExecutionError` | A BPMN service task failed in its connector | Initialize, complete-task, retry, and scheduler calls |

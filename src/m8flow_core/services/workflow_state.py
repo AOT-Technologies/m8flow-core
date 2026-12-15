@@ -12,9 +12,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import ValidationError
+from m8flow_core.models.bpmn_process import BpmnProcessModel
 from m8flow_core.models.json_data import JsonDataModel
 from m8flow_core.models.process_instance import (
     WORKFLOW_STATE_JSON_DATA_KEY,
@@ -82,6 +84,13 @@ def _sync_bpmn_process_from_workflow(
     serialized_state: str,
 ) -> None:
     bpmn_process = process_instance.bpmn_process
+    if bpmn_process is None and process_instance.bpmn_process_id is not None:
+        bpmn_process = session.scalar(
+            select(BpmnProcessModel).where(
+                BpmnProcessModel.m8f_tenant_id == process_instance.m8f_tenant_id,
+                BpmnProcessModel.id == process_instance.bpmn_process_id,
+            )
+        )
     if bpmn_process is None:
         return
 

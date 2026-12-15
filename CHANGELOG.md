@@ -24,6 +24,10 @@ and what each version part means.
 
 ### Added
 
+- Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
+  retries of one failed Service Task or Script Task run in its existing process
+  instance. Added the `m8flow:manualRetries` BPMN extension and
+  `task_retry_attempt` migration for durable attempt history.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Public persistent Data Store provider contract, tenant/session binding, BPMN

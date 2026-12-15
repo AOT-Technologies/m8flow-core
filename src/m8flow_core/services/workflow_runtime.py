@@ -12,7 +12,7 @@ import logging
 import math
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 from uuid import UUID, uuid4
 
 from defusedxml import ElementTree
@@ -29,7 +29,7 @@ from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 from SpiffWorkflow.task import Task
-from SpiffWorkflow.util.task import TaskState
+from SpiffWorkflow.util.task import TaskFilter, TaskState
 from sqlalchemy import delete, exists, select
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
@@ -100,6 +100,7 @@ from m8flow_core.services.event_subprocess_runtime import (
 from m8flow_core.services.lane_assignment import (
     assign_work_item_potential_owners,
 )
+from m8flow_core.services.manual_task_retries import retryable_bpmn_task_ids
 from m8flow_core.services.message_registry import (
     has_managed_messages,
     sync_instance_messages,
@@ -242,7 +243,7 @@ def initialize_process_instance_workflow(
             occurred_at=occurred_at,
             autonomous_failure_state_persistence=True,
         )
-    except WorkflowTaskException:
+    except WorkflowTaskException as exc:
         # A failing script left the new instance with no workflow state, so no
         # record of where it failed. Save that snapshot, as a service-task
         # failure does, but leave the status to the host, which handles script
@@ -256,6 +257,18 @@ def initialize_process_instance_workflow(
                 occurred_at=occurred_at,
                 transition_to_error=False,
             )
+        _persist_workflow_recovery_state(session, process_instance, workflow)
+        failed_task = _failed_task(workflow, exc)
+        if failed_task is not None and failed_task.state == TaskState.ERROR:
+            record_process_instance_event(
+                session,
+                tenant_id=tenant_id,
+                process_instance_id=process_instance.id,
+                event_type=TaskEventType.task_failed,
+                occurred_at=occurred_at,
+                task_guid=str(failed_task.id),
+            )
+        session.flush()
         raise
 
     return _finalize_initialized_process_instance_workflow(
@@ -1434,7 +1447,17 @@ def _run_workflow_with_service_task_failure_handling(
         if comp := coordinator(workflow):
             comp.run()
         else:
-            _run_all_catching_bpmn_errors(workflow)
+            source_bpmn = (
+                process_instance.bpmn_process_definition.source_bpmn_xml
+                if process_instance.bpmn_process_definition is not None
+                else None
+            )
+            retryable_ids = (
+                retryable_bpmn_task_ids(source_bpmn)
+                if source_bpmn is not None
+                else frozenset()
+            )
+            _run_all_catching_bpmn_errors(workflow, retryable_ids)
     except (
         ServiceTaskExecutionError,
         CompensationExecutionError,
@@ -1479,24 +1502,62 @@ def _run_workflow_with_service_task_failure_handling(
         raise
 
 
-def _run_all_catching_bpmn_errors(workflow: BpmnWorkflow) -> None:
+def _run_all_catching_bpmn_errors(
+    workflow: BpmnWorkflow, retryable_ids: frozenset[str] = frozenset()
+) -> None:
     """Run the workflow, handing BPMN errors raised by task code to a catcher.
 
     A script's ``BpmnError`` or a connector's coded ``ServiceTaskExecutionError``
     goes to the nearest waiting error boundary that matches its code.
     Any other failure, or one with no catcher, propagates unchanged.
     """
-    while True:
+    original_run_next = workflow.run_next
+
+    def run_next_with_retry_checkpoint(
+        use_last_task: bool = True, halt_on_manual: bool = True
+    ) -> bool | None:
+        first_task = (
+            workflow.last_task
+            if use_last_task and workflow.last_task is not None
+            else workflow.task_tree
+        )
+        task_filter = TaskFilter(
+            state=TaskState.READY,
+            manual=False if halt_on_manual else None,
+        )
+        task = workflow.get_next_task(first_task, task_filter=task_filter)
+        if task is None and use_last_task:
+            task = workflow.get_next_task(workflow.task_tree, task_filter=task_filter)
+        task_bpmn_id = getattr(task.task_spec, "bpmn_id", None) if task else None
+        checkpoint = (
+            _serialize_runtime_workflow(workflow)
+            if task is not None and task_bpmn_id in retryable_ids
+            else None
+        )
         try:
-            workflow.run_all(halt_on_manual=True)
-        except Exception as exc:
-            if not _throw_bpmn_error_from_task_code(workflow, exc):
-                raise
-            continue
-        # Conditions are checked between runs; an event subprocess that starts
-        # or is withdrawn needs another run.
-        if not advance_event_subprocesses(workflow):
-            return
+            return cast(bool | None, original_run_next(use_last_task, halt_on_manual))
+        except Exception:
+            if checkpoint is not None and task is not None:
+                task.internal_data["m8f_manual_retry_checkpoint"] = checkpoint
+            raise
+
+    setattr(  # noqa: B010 - temporary per-run wrapper captures task checkpoints
+        workflow, "run_next", run_next_with_retry_checkpoint
+    )
+    try:
+        while True:
+            try:
+                workflow.run_all(halt_on_manual=True)
+            except Exception as exc:
+                if not _throw_bpmn_error_from_task_code(workflow, exc):
+                    raise
+                continue
+            # Conditions are checked between runs; an event subprocess that starts
+            # or is withdrawn needs another run.
+            if not advance_event_subprocesses(workflow):
+                return
+    finally:
+        setattr(workflow, "run_next", original_run_next)  # noqa: B010
 
 
 def _throw_bpmn_error_from_task_code(workflow: BpmnWorkflow, exc: Exception) -> bool:

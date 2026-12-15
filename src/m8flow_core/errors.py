@@ -33,6 +33,18 @@ class InvalidStateError(ValidationError):
     """
 
 
+class RetryInstanceStateError(InvalidStateError):
+    """A task retry was requested for an instance that is not in Error."""
+
+
+class NonRetryableTaskError(InvalidStateError):
+    """The selected task run is not a failed Service Task or Script Task."""
+
+
+class TaskRetryLimitExceededError(InvalidStateError):
+    """The selected task run has exhausted its manual retry allowance."""
+
+
 class AmbiguousMessageCorrelationError(InvalidStateError):
     """More than one waiting catch matches the message."""
 
@@ -58,6 +70,10 @@ class AuthorizationError(BpmnCoreError, PermissionError):
 
 class NotFoundError(BpmnCoreError, LookupError):
     """The requested entity does not exist for the supplied tenant."""
+
+
+class UnknownTaskRunError(NotFoundError):
+    """The task run is unknown, stale, or belongs to another instance."""
 
 
 class CompensationExecutionError(BpmnCoreError, RuntimeError):
@@ -91,7 +107,11 @@ __all__ = [
     "CompensationExecutionError",
     "InvalidStateError",
     "MessageDeliveryConflictError",
+    "NonRetryableTaskError",
     "NotFoundError",
+    "RetryInstanceStateError",
     "ServiceTaskExecutionError",
+    "TaskRetryLimitExceededError",
+    "UnknownTaskRunError",
     "ValidationError",
 ]

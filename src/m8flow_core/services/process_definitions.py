@@ -36,6 +36,7 @@ from m8flow_core.services.lane_assignment import (
     enroll_definition_lane_owners,
     validate_initiator_lanes,
 )
+from m8flow_core.services.manual_task_retries import manual_retry_limits
 from m8flow_core.services.message_model import validate_message_bpmn
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_runtime import (
@@ -79,6 +80,7 @@ def import_bpmn_process_definition(
         _coerce_xml_text(source_dmn_xml) if source_dmn_xml is not None else None
     )
     source_bytes = source_bpmn_xml_text.encode("utf-8")
+    manual_retry_limits(source_bytes)
     collaboration = read_collaboration(source_bytes)
     parser_source = (
         collaboration_parser_source(source_bytes) if collaboration else source_bytes

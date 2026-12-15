@@ -170,6 +170,16 @@ class RetryProcessInstanceCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class RetryFailedTaskCommand:
+    tenant_id: str
+    process_instance_id: int
+    task_run_id: str
+    user_id: int
+    retried_at: datetime | None = None
+    request_metadata: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ScheduleProcessInstanceRetryCommand:
     tenant_id: str
     process_instance_id: int

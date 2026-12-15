@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event, Lock
 
 import pytest
 from SpiffWorkflow.util.task import TaskState
@@ -19,6 +21,7 @@ from m8flow_core.db import session_scope
 from m8flow_core.models.group import GroupModel
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.task_definition import TaskDefinitionModel
+from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
@@ -1030,6 +1033,731 @@ def test_retry_process_instance_reruns_failed_service_task(
     assert restored_workflow.get_tasks(state=TaskState.ERROR) == []
 
 
+def test_retry_failed_task_uses_same_instance_and_records_attempt(
+    session: Session,
+) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    connector = DemoServiceTaskConnector(fail_operation_id="demo/PrepareReview")
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    bpmn_xml = SERVICE_TASK_RUNTIME_BPMN_PATH.read_text(encoding="utf-8")
+    bpmn_xml = bpmn_xml.replace(
+        'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"',
+        'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" '
+        'xmlns:m8flow="urn:m8flow:bpmn:extensions"',
+    )
+    bpmn_xml = (
+        bpmn_xml.replace(
+            '<bpmn:startEvent id="StartEvent_1" />',
+            '<bpmn:startEvent id="StartEvent_1" />'
+            '<bpmn:serviceTask id="Task_upstream" name="Upstream">'
+            "<bpmn:extensionElements><spiffworkflow:serviceTaskOperator "
+            'id="demo/FinalizeReview" /></bpmn:extensionElements>'
+            "</bpmn:serviceTask>",
+            1,
+        )
+        .replace('targetRef="Task_prepare"', 'targetRef="Task_upstream"', 1)
+        .replace(
+            '<bpmn:sequenceFlow\n      id="Flow_start_to_prepare"',
+            '<bpmn:sequenceFlow id="Flow_upstream_to_prepare" '
+            'sourceRef="Task_upstream" targetRef="Task_prepare" />'
+            '<bpmn:sequenceFlow\n      id="Flow_start_to_prepare"',
+            1,
+        )
+        .replace(
+            '<bpmn:serviceTask id="Task_prepare" name="Prepare Review">\n'
+            "      <bpmn:extensionElements>",
+            '<bpmn:serviceTask id="Task_prepare" name="Prepare Review">\n'
+            "      <bpmn:extensionElements>"
+            "<m8flow:manualRetries>1</m8flow:manualRetries>",
+            1,
+        )
+    )
+    with api.service_task_registry_scope(registry):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="service-task-manual-retry",
+                user_id=user.id,
+                source_bpmn_xml=bpmn_xml,
+                properties_json={"lane_owners": {"Operations": [user.username]}},
+            ),
+        )
+        with pytest.raises(api.ServiceTaskExecutionError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant_id=tenant.id,
+                    bpmn_process_definition_id=definition.id,
+                    process_initiator_id=user.id,
+                    submission_metadata={"submission_message": "once"},
+                    started_at=datetime.fromtimestamp(20, UTC),
+                ),
+            )
+
+    process_instance = api.execute_query(
+        session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+    )[0]
+    restored_failed_workflow = _restore_workflow(process_instance.workflow_state_json)
+    failed_tasks = restored_failed_workflow.get_tasks(state=TaskState.ERROR)
+    assert len(failed_tasks) == 1
+    failed_task = failed_tasks[0]
+    assert process_instance.status == api.ProcessInstanceStatus.error
+    newer_bpmn_xml = bpmn_xml.replace(
+        "<m8flow:manualRetries>1</m8flow:manualRetries>",
+        "<m8flow:manualRetries>0</m8flow:manualRetries>",
+    )
+    newer_definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="service-task-manual-retry",
+            user_id=user.id,
+            source_bpmn_xml=newer_bpmn_xml,
+        ),
+    )
+    assert newer_definition.id != definition.id
+    connector.fail_operation_id = None
+
+    with api.service_task_registry_scope(registry):
+        retried = api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(failed_task.id),
+                user_id=user.id,
+                request_metadata={"request_id": "retry-1"},
+                retried_at=datetime.fromtimestamp(30, UTC),
+            ),
+        )
+
+    attempts = session.scalars(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.task_run_id == str(failed_task.id),
+        )
+    ).all()
+    pending = api.execute_query(
+        session, api.GetPendingTasksQuery(tenant_id=tenant.id, user_id=user.id)
+    )
+    assert retried.id == process_instance.id
+    assert retried.bpmn_process_definition_id == definition.id
+    assert retried.status == api.ProcessInstanceStatus.user_input_required
+    assert len(pending) == 1
+    assert [request.operation_id for request in connector.recorded_requests] == [
+        "demo/FinalizeReview",
+        "demo/PrepareReview",
+    ]
+    assert len(attempts) == 1
+    assert attempts[0].attempt_number == 1
+    assert attempts[0].outcome == "succeeded"
+    assert attempts[0].request_metadata == {"request_id": "retry-1"}
+    assert "manualRetries" in definition.source_bpmn_xml
+
+
+def test_failed_manual_retry_consumes_attempt_and_preserves_failure_events(
+    session: Session,
+) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    connector = DemoServiceTaskConnector(fail_operation_id="demo/PrepareReview")
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    with api.service_task_registry_scope(registry):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="service-task-manual-retry-failure",
+                user_id=user.id,
+                source_bpmn_xml=SERVICE_TASK_RUNTIME_BPMN_PATH.read_text(
+                    encoding="utf-8"
+                ),
+            ),
+        )
+        with pytest.raises(api.ServiceTaskExecutionError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant_id=tenant.id,
+                    bpmn_process_definition_id=definition.id,
+                    process_initiator_id=user.id,
+                    submission_metadata={"submission_message": "retry-fails"},
+                    started_at=datetime.fromtimestamp(20, UTC),
+                ),
+            )
+        process_instance = api.execute_query(
+            session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+        )[0]
+        failed_workflow = _restore_workflow(process_instance.workflow_state_json)
+        failed_task = failed_workflow.get_tasks(state=TaskState.ERROR)[0]
+        retried = api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(failed_task.id),
+                user_id=user.id,
+                retried_at=datetime.fromtimestamp(30, UTC),
+            ),
+        )
+
+    attempts = session.scalars(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+        )
+    ).all()
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    assert retried.status == api.ProcessInstanceStatus.error
+    assert len(attempts) == 1
+    assert attempts[0].outcome == "failed"
+    assert "demo/PrepareReview" in attempts[0].failure_message
+    assert [event.event_type for event in events].count(
+        api.TaskEventType.task_failed.value
+    ) == 2
+
+
+def test_manual_retry_rejects_non_retryable_task_without_reserving_attempt(
+    session: Session,
+) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    connector = DemoServiceTaskConnector()
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    with api.service_task_registry_scope(registry):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="service-task-manual-retry-ineligible",
+                user_id=user.id,
+                source_bpmn_xml=SERVICE_TASK_RUNTIME_BPMN_PATH.read_text(
+                    encoding="utf-8"
+                ),
+                properties_json={"lane_owners": {"Operations": [user.username]}},
+            ),
+        )
+        process_instance = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                submission_metadata={"submission_message": "eligible check"},
+            ),
+        )
+    api.error_process_instance(
+        session,
+        tenant_id=tenant.id,
+        process_instance_id=process_instance.id,
+        user_id=user.id,
+    )
+    workflow = _restore_workflow(process_instance.workflow_state_json)
+    waiting_task = workflow.get_tasks(state=TaskState.READY, manual=True)[0]
+
+    with pytest.raises(api.NonRetryableTaskError):
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(waiting_task.id),
+                user_id=user.id,
+            ),
+        )
+    with pytest.raises(api.UnknownTaskRunError):
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id="00000000-0000-0000-0000-000000000001",
+                user_id=user.id,
+            ),
+        )
+    assert session.scalar(select(TaskRetryAttemptModel.id)) is None
+
+
+def test_concurrent_manual_retries_are_serialized_and_limited(session: Session) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    connector = DemoServiceTaskConnector(fail_operation_id="demo/PrepareReview")
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    bpmn_xml = SERVICE_TASK_RUNTIME_BPMN_PATH.read_text(encoding="utf-8")
+    bpmn_xml = bpmn_xml.replace(
+        'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"',
+        'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" '
+        'xmlns:m8flow="urn:m8flow:bpmn:extensions"',
+    ).replace(
+        '<bpmn:serviceTask id="Task_prepare" name="Prepare Review">\n'
+        "      <bpmn:extensionElements>",
+        '<bpmn:serviceTask id="Task_prepare" name="Prepare Review">\n'
+        "      <bpmn:extensionElements>"
+        "<m8flow:manualRetries>1</m8flow:manualRetries>",
+        1,
+    )
+    with api.service_task_registry_scope(registry):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="service-task-manual-retry-concurrent",
+                user_id=user.id,
+                source_bpmn_xml=bpmn_xml,
+                properties_json={"lane_owners": {"Operations": [user.username]}},
+            ),
+        )
+        with pytest.raises(api.ServiceTaskExecutionError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant_id=tenant.id,
+                    bpmn_process_definition_id=definition.id,
+                    process_initiator_id=user.id,
+                    submission_metadata={"submission_message": "concurrent"},
+                ),
+            )
+    process_instance = api.execute_query(
+        session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+    )[0]
+    failed_workflow = _restore_workflow(process_instance.workflow_state_json)
+    failed_task = failed_workflow.get_tasks(state=TaskState.ERROR)[0]
+    session.commit()
+
+    first_entered = Event()
+    second_started = Event()
+    release_first = Event()
+    active_calls = 0
+    maximum_active_calls = 0
+    active_lock = Lock()
+    original_execute = connector.execute
+
+    def blocking_execute(request: api.ServiceTaskRequest) -> api.ServiceTaskResult:
+        nonlocal active_calls, maximum_active_calls
+        if request.operation_id == "demo/PrepareReview":
+            with active_lock:
+                active_calls += 1
+                maximum_active_calls = max(maximum_active_calls, active_calls)
+            first_entered.set()
+            if not release_first.wait(timeout=10):
+                raise TimeoutError("concurrent retry test did not release first call")
+            with active_lock:
+                active_calls -= 1
+        return original_execute(request)
+
+    connector.execute = blocking_execute  # type: ignore[method-assign]
+
+    def invoke_retry() -> str:
+        from m8flow_core.db import build_session_factory
+
+        worker_session = build_session_factory(session.get_bind())()
+        try:
+            with api.service_task_registry_scope(registry):
+                try:
+                    result = api.execute_command(
+                        worker_session,
+                        api.RetryFailedTaskCommand(
+                            tenant_id=tenant.id,
+                            process_instance_id=process_instance.id,
+                            task_run_id=str(failed_task.id),
+                            user_id=user.id,
+                        ),
+                    )
+                    worker_session.commit()
+                    return str(result.status)
+                except Exception as exc:
+                    worker_session.rollback()
+                    return type(exc).__name__
+        finally:
+            worker_session.close()
+
+    def invoke_second_retry() -> str:
+        second_started.set()
+        return invoke_retry()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(invoke_retry)
+        assert first_entered.wait(timeout=10)
+        second = pool.submit(invoke_second_retry)
+        assert second_started.wait(timeout=10)
+        release_first.set()
+        first_result = first.result(timeout=15)
+        second_result = second.result(timeout=15)
+
+    attempts = session.scalars(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+        )
+    ).all()
+    assert first_result == api.ProcessInstanceStatus.error
+    assert second_result == api.TaskRetryLimitExceededError.__name__
+    assert maximum_active_calls == 1
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize(("retry_limit", "allowed_attempts"), [("0", 0), (None, 3)])
+def test_manual_retry_zero_and_default_limits_are_enforced(
+    session: Session, retry_limit: str | None, allowed_attempts: int
+) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    connector = DemoServiceTaskConnector(fail_operation_id="demo/PrepareReview")
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    bpmn_xml = SERVICE_TASK_RUNTIME_BPMN_PATH.read_text(encoding="utf-8")
+    if retry_limit is not None:
+        bpmn_xml = bpmn_xml.replace(
+            'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"',
+            'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" '
+            'xmlns:m8flow="urn:m8flow:bpmn:extensions"',
+        ).replace(
+            "<bpmn:extensionElements>",
+            "<bpmn:extensionElements>"
+            f"<m8flow:manualRetries>{retry_limit}</m8flow:manualRetries>",
+            1,
+        )
+    with api.service_task_registry_scope(registry):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier=f"service-task-manual-retry-limit-{retry_limit}",
+                user_id=user.id,
+                source_bpmn_xml=bpmn_xml,
+            ),
+        )
+        with pytest.raises(api.ServiceTaskExecutionError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant_id=tenant.id,
+                    bpmn_process_definition_id=definition.id,
+                    process_initiator_id=user.id,
+                    submission_metadata={"submission_message": "retry limit"},
+                ),
+            )
+        process_instance = api.execute_query(
+            session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+        )[0]
+        failed_task = _restore_workflow(process_instance.workflow_state_json).get_tasks(
+            state=TaskState.ERROR
+        )[0]
+        for _ in range(allowed_attempts):
+            retried = api.execute_command(
+                session,
+                api.RetryFailedTaskCommand(
+                    tenant_id=tenant.id,
+                    process_instance_id=process_instance.id,
+                    task_run_id=str(failed_task.id),
+                    user_id=user.id,
+                ),
+            )
+            assert retried.status == api.ProcessInstanceStatus.error
+        with pytest.raises(api.TaskRetryLimitExceededError):
+            api.execute_command(
+                session,
+                api.RetryFailedTaskCommand(
+                    tenant_id=tenant.id,
+                    process_instance_id=process_instance.id,
+                    task_run_id=str(failed_task.id),
+                    user_id=user.id,
+                ),
+            )
+
+    attempts = session.scalars(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+        )
+    ).all()
+    assert len(attempts) == allowed_attempts
+
+
+def test_manual_retry_allowance_is_per_multi_instance_task_run(
+    session: Session,
+) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    connector = DemoServiceTaskConnector()
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    bpmn_xml = SERVICE_TASK_RUNTIME_BPMN_PATH.read_text(encoding="utf-8")
+    bpmn_xml = (
+        bpmn_xml.replace(
+            'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"',
+            'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" '
+            'xmlns:m8flow="urn:m8flow:bpmn:extensions"',
+        )
+        .replace(
+            "<bpmn:extensionElements>",
+            "<bpmn:extensionElements><m8flow:manualRetries>1</m8flow:manualRetries>",
+            1,
+        )
+        .replace(
+            "</bpmn:serviceTask>",
+            '<bpmn:multiInstanceLoopCharacteristics isSequential="true">'
+            "<bpmn:loopCardinality>2</bpmn:loopCardinality>"
+            "</bpmn:multiInstanceLoopCharacteristics></bpmn:serviceTask>",
+            1,
+        )
+    )
+    execute_count = 0
+    original_execute = connector.execute
+
+    def fail_first_execution_of_each_loop_run(
+        request: api.ServiceTaskRequest,
+    ) -> api.ServiceTaskResult:
+        nonlocal execute_count
+        if request.operation_id == "demo/PrepareReview":
+            execute_count += 1
+            if execute_count in {1, 3}:
+                raise RuntimeError("failed this multi-instance run")
+        return original_execute(request)
+
+    connector.execute = fail_first_execution_of_each_loop_run  # type: ignore[method-assign]
+    with api.service_task_registry_scope(registry):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="service-task-manual-retry-multi-instance",
+                user_id=user.id,
+                source_bpmn_xml=bpmn_xml,
+            ),
+        )
+        with pytest.raises(api.ServiceTaskExecutionError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant_id=tenant.id,
+                    bpmn_process_definition_id=definition.id,
+                    process_initiator_id=user.id,
+                    submission_metadata={"submission_message": "multi-instance"},
+                ),
+            )
+        process_instance = api.execute_query(
+            session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+        )[0]
+        restored = _restore_workflow(process_instance.workflow_state_json)
+        first_failed_task = _all_failed_task_runs(restored)[0]
+        first_retry = api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(first_failed_task.id),
+                user_id=user.id,
+            ),
+        )
+        assert first_retry.status == api.ProcessInstanceStatus.error
+        restored = _restore_workflow(process_instance.workflow_state_json)
+        second_failed_task = _all_failed_task_runs(restored)[0]
+        assert second_failed_task.id != first_failed_task.id
+        second_retry = api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(second_failed_task.id),
+                user_id=user.id,
+            ),
+        )
+
+    attempts = session.scalars(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+        )
+    ).all()
+    assert second_retry.status == api.ProcessInstanceStatus.user_input_required
+    assert {attempt.task_run_id for attempt in attempts} == {
+        str(first_failed_task.id),
+        str(second_failed_task.id),
+    }
+    assert [attempt.attempt_number for attempt in attempts] == [1, 1]
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "abc", ""])
+def test_manual_retry_extension_rejects_invalid_values(value: str) -> None:
+    source = (
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+        'xmlns:m8flow="urn:m8flow:bpmn:extensions"><bpmn:process id="p">'
+        '<bpmn:serviceTask id="s"><bpmn:extensionElements>'
+        f"<m8flow:manualRetries>{value}</m8flow:manualRetries>"
+        "</bpmn:extensionElements></bpmn:serviceTask></bpmn:process></bpmn:definitions>"
+    )
+    with pytest.raises(api.ValidationError, match="non-negative integer"):
+        api.validate_manual_retry_bpmn(source)
+
+
+def test_manual_retry_extension_absence_uses_default() -> None:
+    source = (
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">'
+        '<bpmn:process id="p"><bpmn:serviceTask id="s"/></bpmn:process>'
+        "</bpmn:definitions>"
+    )
+    api.validate_manual_retry_bpmn(source)
+    assert api.DEFAULT_MANUAL_RETRIES == 3
+    from m8flow_core.services.manual_task_retries import manual_retry_limit_for_task
+
+    assert manual_retry_limit_for_task(source, "s") == 3
+    zero_override = source.replace(
+        '<bpmn:serviceTask id="s"/>',
+        '<bpmn:serviceTask id="s"><bpmn:extensionElements>'
+        "<m8flow:manualRetries>0</m8flow:manualRetries>"
+        "</bpmn:extensionElements></bpmn:serviceTask>",
+    ).replace(
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">',
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+        'xmlns:m8flow="urn:m8flow:bpmn:extensions">',
+    )
+    assert manual_retry_limit_for_task(zero_override, "s") == 0
+
+
+def test_failed_script_task_can_be_manually_retried(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    source = """<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:m8flow="urn:m8flow:bpmn:extensions">
+      <bpmn:process id="script_retry" isExecutable="true">
+        <bpmn:startEvent id="start"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="script"/>
+        <bpmn:scriptTask id="script"><bpmn:extensionElements>
+          <m8flow:manualRetries>2</m8flow:manualRetries>
+        </bpmn:extensionElements>
+          <bpmn:script>raise RuntimeError('script failed')</bpmn:script>
+        </bpmn:scriptTask>
+        <bpmn:sequenceFlow id="f2" sourceRef="script" targetRef="end"/>
+        <bpmn:endEvent id="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="script-task-manual-retry",
+            user_id=user.id,
+            source_bpmn_xml=source,
+        ),
+    )
+    with pytest.raises(Exception, match="script failed"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+            ),
+        )
+    process_instance = api.execute_query(
+        session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+    )[0]
+    failed_workflow = _restore_workflow(process_instance.workflow_state_json)
+    failed_task = failed_workflow.get_tasks(state=TaskState.ERROR)[0]
+    failure_events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    assert [
+        event.task_guid for event in failure_events if event.event_type == "task_failed"
+    ] == [str(failed_task.id)]
+    with pytest.raises(api.RetryInstanceStateError):
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(failed_task.id),
+                user_id=user.id,
+            ),
+        )
+    assert session.scalar(select(TaskRetryAttemptModel.id)) is None
+    api.error_process_instance(
+        session,
+        tenant_id=tenant.id,
+        process_instance_id=process_instance.id,
+        user_id=user.id,
+    )
+    import m8flow_core.services.task_retries as task_retry_service
+
+    restore_workflow = task_retry_service._restore_workflow
+    restore_calls = 0
+
+    def fail_after_reservation(serialized_state: str, **kwargs):
+        nonlocal restore_calls
+        restore_calls += 1
+        if restore_calls == 2:
+            raise RuntimeError("forced checkpoint restore failure")
+        return restore_workflow(serialized_state, **kwargs)
+
+    monkeypatch.setattr(task_retry_service, "_restore_workflow", fail_after_reservation)
+    first_attempt = api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id=tenant.id,
+            process_instance_id=process_instance.id,
+            task_run_id=str(failed_task.id),
+            user_id=user.id,
+        ),
+    )
+    assert first_attempt.status == api.ProcessInstanceStatus.error
+    attempt_rows = session.scalars(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+        )
+    ).all()
+    assert len(attempt_rows) == 1
+    assert attempt_rows[0].outcome == "failed"
+    assert attempt_rows[0].failure_message == "forced checkpoint restore failure"
+    monkeypatch.undo()
+
+    retried = api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id=tenant.id,
+            process_instance_id=process_instance.id,
+            task_run_id=str(failed_task.id),
+            user_id=user.id,
+        ),
+    )
+    attempt = session.scalar(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+        )
+    )
+    assert retried.id == process_instance.id
+    assert retried.status == api.ProcessInstanceStatus.error
+    assert attempt is not None
+    assert attempt.outcome == "failed"
+    assert attempt.failure_type == "RuntimeError"
+    with pytest.raises(api.TaskRetryLimitExceededError):
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(failed_task.id),
+                user_id=user.id,
+            ),
+        )
+    assert (
+        len(
+            session.scalars(
+                select(TaskRetryAttemptModel).where(
+                    TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+                    TaskRetryAttemptModel.process_instance_id == process_instance.id,
+                )
+            ).all()
+        )
+        == 2
+    )
+
+
 def test_scheduled_retry_reruns_failed_service_task(
     session: Session,
 ) -> None:
@@ -1250,3 +1978,14 @@ def _seed_tenant_and_admin(
         user_ids=[user.id],
     )
     return tenant, user
+
+
+def _all_failed_task_runs(workflow) -> list:
+    tasks = []
+    pending = [workflow.task_tree]
+    while pending:
+        task = pending.pop()
+        if task.state == TaskState.ERROR:
+            tasks.append(task)
+        pending.extend(task.children)
+    return tasks

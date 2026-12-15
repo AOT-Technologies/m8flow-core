@@ -23,6 +23,7 @@ from m8flow_core.application.commands import (
     PublishSignalCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
+    RetryFailedTaskCommand,
     RetryProcessInstanceCommand,
     RunSignalDeliveriesCommand,
     ScheduleProcessInstanceRetryCommand,
@@ -74,6 +75,7 @@ from m8flow_core.services.signals import (
     publish_signal,
     run_signal_deliveries,
 )
+from m8flow_core.services.task_retries import retry_failed_task
 from m8flow_core.services.tasks import (
     claim_task,
     complete_task,
@@ -252,6 +254,16 @@ def execute_command(
                 process_instance_id=command.process_instance_id,
                 user_id=command.user_id,
                 retried_at=command.retried_at,
+            )
+        if isinstance(command, RetryFailedTaskCommand):
+            return retry_failed_task(
+                session,
+                tenant_id=command.tenant_id,
+                process_instance_id=command.process_instance_id,
+                task_run_id=command.task_run_id,
+                user_id=command.user_id,
+                retried_at=command.retried_at,
+                request_metadata=command.request_metadata,
             )
         if isinstance(command, ScheduleProcessInstanceRetryCommand):
             return schedule_process_instance_retry(
