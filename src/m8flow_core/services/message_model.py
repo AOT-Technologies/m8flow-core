@@ -89,9 +89,6 @@ def _subscriptions(
             for participant in collaboration.findall(BPMN + "participant")
         ):
             keys.extend(collaboration.findall(BPMN + "correlationKey"))
-            keys.extend(
-                collaboration.findall(f".//{BPMN}conversation/{BPMN}correlationKey")
-            )
     indexed_keys = _index(keys)
     subscriptions = []
     used_keys = set()
@@ -170,6 +167,11 @@ def compile_message_catches(
         if sum(p.get("isExecutable") in {"true", "1"} for p in executable) > 1
         else None
     )
+    modeled_catches = {
+        flow["target_ref"]
+        for flow in (collaboration["message_flows"] if collaboration else ())
+        if flow["target_kind"] == "catch"
+    }
 
     message_nodes = root.findall(BPMN + "message")
     messages = _index(message_nodes)
@@ -270,10 +272,15 @@ def compile_message_catches(
                 or child.tag == BPMN + "eventDefinitionRef"
             )
         ]
-        if catch.get("id") in gateway_targets:
+        if is_receive and catch.get("id") in gateway_targets:
+            raise ValidationError("Event-based gateways cannot target a Receive Task")
+        if (
+            catch.get("id") in gateway_targets
+            and catch.get("id") not in modeled_catches
+        ):
             raise ValidationError(
                 "Event-based gateways cannot target a Message Catch Event "
-                "or Receive Task"
+                "without a modeled collaboration Message Flow"
             )
         if (is_receive and event_elements) or (
             not is_receive and len(event_elements) != 1

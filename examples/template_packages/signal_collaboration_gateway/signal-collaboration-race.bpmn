@@ -1,0 +1,344 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<!-- SPDX-FileCopyrightText: 2026 AOT Technologies
+SPDX-License-Identifier: Apache-2.0 -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" id="GatewayDemoDefinitions" targetNamespace="urn:m8flow:signal-collaboration-gateway-demo">
+  <bpmn:message id="notice_a" name="Gateway notice"/>
+  <bpmn:message id="notice_b" name="Gateway notice"/>
+  <bpmn:signal id="notice_signal" name="CollaborationGatewayDemoSignal"/>
+  <bpmn:collaboration id="GatewayDemo">
+    <bpmn:participant id="sender_pool" name="Sender" processRef="sender"/>
+    <bpmn:participant id="receiver_pool" name="Receiver" processRef="receiver"/>
+    <bpmn:messageFlow id="route_a" sourceRef="throw_a" targetRef="catch_a" messageRef="notice_a"/>
+    <bpmn:messageFlow id="route_b" sourceRef="throw_b" targetRef="catch_b" messageRef="notice_b"/>
+  </bpmn:collaboration>
+  <bpmn:process id="sender" name="Sender" isExecutable="true">
+    <bpmn:startEvent id="sender_start" name="Start sender"/>
+    <bpmn:parallelGateway id="send_split" name="Send messages"/>
+    <bpmn:sequenceFlow id="sender_begin" sourceRef="sender_start" targetRef="send_split"/>
+    <bpmn:userTask id="send_a" name="Send message A">
+      <bpmn:extensionElements>
+        <spiffworkflow:properties>
+          <spiffworkflow:property name="formJsonSchemaFilename" value="test-task-schema.json"/>
+          <spiffworkflow:property name="formUiSchemaFilename" value="test-task-uischema.json"/>
+        </spiffworkflow:properties>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:intermediateThrowEvent id="throw_a" name="Throw message A">
+      <bpmn:messageEventDefinition messageRef="notice_a"/>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="send_a_end" name="Sent"/>
+    <bpmn:sequenceFlow id="sender_to_a" sourceRef="send_split" targetRef="send_a"/>
+    <bpmn:sequenceFlow id="sender_throw_a" sourceRef="send_a" targetRef="throw_a"/>
+    <bpmn:sequenceFlow id="sender_end_a" sourceRef="throw_a" targetRef="send_a_end"/>
+    <bpmn:userTask id="send_b" name="Send message B">
+      <bpmn:extensionElements>
+        <spiffworkflow:properties>
+          <spiffworkflow:property name="formJsonSchemaFilename" value="test-task-schema.json"/>
+          <spiffworkflow:property name="formUiSchemaFilename" value="test-task-uischema.json"/>
+        </spiffworkflow:properties>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:intermediateThrowEvent id="throw_b" name="Throw message B">
+      <bpmn:messageEventDefinition messageRef="notice_b"/>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="send_b_end" name="Sent"/>
+    <bpmn:sequenceFlow id="sender_to_b" sourceRef="send_split" targetRef="send_b"/>
+    <bpmn:sequenceFlow id="sender_throw_b" sourceRef="send_b" targetRef="throw_b"/>
+    <bpmn:sequenceFlow id="sender_end_b" sourceRef="throw_b" targetRef="send_b_end"/>
+  </bpmn:process>
+  <bpmn:process id="receiver" name="Receiver" isExecutable="true">
+    <bpmn:startEvent id="receiver_start" name="Start receiver"/>
+    <bpmn:eventBasedGateway id="wait" name="Wait for signal or message" eventGatewayType="Exclusive"/>
+    <bpmn:sequenceFlow id="receiver_begin" sourceRef="receiver_start" targetRef="receiver_split"/>
+    <bpmn:intermediateCatchEvent id="catch_a" name="Catch message A">
+      <bpmn:messageEventDefinition messageRef="notice_a"/>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:userTask id="won_a" name="Confirm message A won">
+      <bpmn:extensionElements>
+        <spiffworkflow:properties>
+          <spiffworkflow:property name="formJsonSchemaFilename" value="test-task-schema.json"/>
+          <spiffworkflow:property name="formUiSchemaFilename" value="test-task-uischema.json"/>
+        </spiffworkflow:properties>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:endEvent id="end_a" name="Done"/>
+    <bpmn:sequenceFlow id="receiver_wait_a" sourceRef="wait" targetRef="catch_a"/>
+    <bpmn:sequenceFlow id="receiver_win_a" sourceRef="catch_a" targetRef="won_a"/>
+    <bpmn:sequenceFlow id="receiver_end_a" sourceRef="won_a" targetRef="end_a"/>
+    <bpmn:intermediateCatchEvent id="catch_b" name="Catch message B">
+      <bpmn:messageEventDefinition messageRef="notice_b"/>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:userTask id="won_b" name="Confirm message B won">
+      <bpmn:extensionElements>
+        <spiffworkflow:properties>
+          <spiffworkflow:property name="formJsonSchemaFilename" value="test-task-schema.json"/>
+          <spiffworkflow:property name="formUiSchemaFilename" value="test-task-uischema.json"/>
+        </spiffworkflow:properties>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:endEvent id="end_b" name="Done"/>
+    <bpmn:sequenceFlow id="receiver_wait_b" sourceRef="wait" targetRef="catch_b"/>
+    <bpmn:sequenceFlow id="receiver_win_b" sourceRef="catch_b" targetRef="won_b"/>
+    <bpmn:sequenceFlow id="receiver_end_b" sourceRef="won_b" targetRef="end_b"/>
+    <bpmn:intermediateCatchEvent id="catch_signal" name="Catch signal">
+      <bpmn:signalEventDefinition signalRef="notice_signal"/>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:userTask id="won_signal" name="Confirm signal won">
+      <bpmn:extensionElements>
+        <spiffworkflow:properties>
+          <spiffworkflow:property name="formJsonSchemaFilename" value="test-task-schema.json"/>
+          <spiffworkflow:property name="formUiSchemaFilename" value="test-task-uischema.json"/>
+        </spiffworkflow:properties>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:endEvent id="end_signal" name="Done"/>
+    <bpmn:sequenceFlow id="receiver_wait_signal" sourceRef="wait" targetRef="catch_signal"/>
+    <bpmn:sequenceFlow id="receiver_win_signal" sourceRef="catch_signal" targetRef="won_signal"/>
+    <bpmn:sequenceFlow id="receiver_end_signal" sourceRef="won_signal" targetRef="end_signal"/>
+    <bpmn:userTask id="send_signal" name="Publish signal">
+      <bpmn:extensionElements>
+        <spiffworkflow:properties>
+          <spiffworkflow:property name="formJsonSchemaFilename" value="test-task-schema.json"/>
+          <spiffworkflow:property name="formUiSchemaFilename" value="test-task-uischema.json"/>
+        </spiffworkflow:properties>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:intermediateThrowEvent id="throw_signal" name="Throw signal">
+      <bpmn:signalEventDefinition signalRef="notice_signal"/>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="send_signal_end" name="Publisher finished"/>
+    <bpmn:sequenceFlow id="receiver_to_publisher" sourceRef="receiver_split" targetRef="send_signal"/>
+    <bpmn:sequenceFlow id="receiver_throw_signal" sourceRef="send_signal" targetRef="throw_signal"/>
+    <bpmn:sequenceFlow id="receiver_end_publisher" sourceRef="throw_signal" targetRef="send_signal_end"/>
+    <bpmn:parallelGateway id="receiver_split" name="Start both paths"/>
+    <bpmn:sequenceFlow id="receiver_to_wait" sourceRef="receiver_split" targetRef="wait"/>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="GatewayDemoDiagram">
+    <bpmndi:BPMNPlane id="GatewayDemoPlane" bpmnElement="GatewayDemo">
+      <bpmndi:BPMNShape id="sender_pool_di" bpmnElement="sender_pool" isHorizontal="true">
+        <dc:Bounds x="30" y="50" width="920" height="325"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="receiver_pool_di" bpmnElement="receiver_pool" isHorizontal="true">
+        <dc:Bounds x="30" y="425" width="920" height="425"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sender_start_di" bpmnElement="sender_start">
+        <dc:Bounds x="100" y="194" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="71" y="235" width="94" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="send_split_di" bpmnElement="send_split">
+        <dc:Bounds x="188" y="187" width="50" height="50"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="147" y="242" width="132" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="receiver_start_di" bpmnElement="receiver_start">
+        <dc:Bounds x="100" y="569" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="68" y="610" width="100" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="wait_di" bpmnElement="wait">
+        <dc:Bounds x="280" y="562" width="50" height="50"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="237" y="617" width="135" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="sender_begin_di" bpmnElement="sender_begin">
+        <di:waypoint x="136" y="212"/>
+        <di:waypoint x="188" y="212"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_begin_di" bpmnElement="receiver_begin">
+        <di:waypoint x="136" y="587"/>
+        <di:waypoint x="168" y="587"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="send_a_di" bpmnElement="send_a">
+        <dc:Bounds x="315" y="86" width="150" height="62"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="throw_a_di" bpmnElement="throw_a">
+        <dc:Bounds x="545" y="99" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="514" y="140" width="98" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="send_a_end_di" bpmnElement="send_a_end">
+        <dc:Bounds x="840" y="99" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="837" y="140" width="42" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="catch_a_di" bpmnElement="catch_a">
+        <dc:Bounds x="490" y="474" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="459" y="515" width="98" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="won_a_di" bpmnElement="won_a">
+        <dc:Bounds x="685" y="461" width="135" height="62"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_a_di" bpmnElement="end_a">
+        <dc:Bounds x="868" y="474" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="865" y="515" width="42" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="sender_to_a_di" bpmnElement="sender_to_a">
+        <di:waypoint x="238" y="212"/>
+        <di:waypoint x="275" y="212"/>
+        <di:waypoint x="275" y="117"/>
+        <di:waypoint x="315" y="117"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="sender_throw_a_di" bpmnElement="sender_throw_a">
+        <di:waypoint x="465" y="117"/>
+        <di:waypoint x="545" y="117"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="sender_end_a_di" bpmnElement="sender_end_a">
+        <di:waypoint x="581" y="117"/>
+        <di:waypoint x="840" y="117"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_wait_a_di" bpmnElement="receiver_wait_a">
+        <di:waypoint x="330" y="587"/>
+        <di:waypoint x="390" y="587"/>
+        <di:waypoint x="390" y="492"/>
+        <di:waypoint x="490" y="492"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_win_a_di" bpmnElement="receiver_win_a">
+        <di:waypoint x="526" y="492"/>
+        <di:waypoint x="685" y="492"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_end_a_di" bpmnElement="receiver_end_a">
+        <di:waypoint x="820" y="492"/>
+        <di:waypoint x="868" y="492"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="send_b_di" bpmnElement="send_b">
+        <dc:Bounds x="315" y="181" width="150" height="62"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="throw_b_di" bpmnElement="throw_b">
+        <dc:Bounds x="615" y="194" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="584" y="235" width="98" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="send_b_end_di" bpmnElement="send_b_end">
+        <dc:Bounds x="840" y="194" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="837" y="235" width="42" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="catch_b_di" bpmnElement="catch_b">
+        <dc:Bounds x="615" y="569" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="584" y="610" width="98" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="won_b_di" bpmnElement="won_b">
+        <dc:Bounds x="685" y="556" width="135" height="62"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_b_di" bpmnElement="end_b">
+        <dc:Bounds x="868" y="569" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="865" y="610" width="42" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="sender_to_b_di" bpmnElement="sender_to_b">
+        <di:waypoint x="238" y="212"/>
+        <di:waypoint x="315" y="212"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="sender_throw_b_di" bpmnElement="sender_throw_b">
+        <di:waypoint x="465" y="212"/>
+        <di:waypoint x="615" y="212"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="sender_end_b_di" bpmnElement="sender_end_b">
+        <di:waypoint x="651" y="212"/>
+        <di:waypoint x="840" y="212"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_wait_b_di" bpmnElement="receiver_wait_b">
+        <di:waypoint x="330" y="587"/>
+        <di:waypoint x="615" y="587"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_win_b_di" bpmnElement="receiver_win_b">
+        <di:waypoint x="651" y="587"/>
+        <di:waypoint x="685" y="587"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_end_b_di" bpmnElement="receiver_end_b">
+        <di:waypoint x="820" y="587"/>
+        <di:waypoint x="868" y="587"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="send_signal_di" bpmnElement="send_signal">
+        <dc:Bounds x="315" y="755" width="150" height="62"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="throw_signal_di" bpmnElement="throw_signal">
+        <dc:Bounds x="565" y="768" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="534" y="809" width="98" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="send_signal_end_di" bpmnElement="send_signal_end">
+        <dc:Bounds x="840" y="768" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="837" y="809" width="42" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="catch_signal_di" bpmnElement="catch_signal">
+        <dc:Bounds x="490" y="664" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="459" y="705" width="98" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="won_signal_di" bpmnElement="won_signal">
+        <dc:Bounds x="685" y="651" width="135" height="62"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_signal_di" bpmnElement="end_signal">
+        <dc:Bounds x="868" y="664" width="36" height="36"/>
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="865" y="705" width="42" height="24"/>
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="receiver_to_publisher_di" bpmnElement="receiver_to_publisher">
+        <di:waypoint x="193" y="612"/>
+        <di:waypoint x="193" y="786"/>
+        <di:waypoint x="315" y="786"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_throw_signal_di" bpmnElement="receiver_throw_signal">
+        <di:waypoint x="465" y="786"/>
+        <di:waypoint x="565" y="786"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_end_publisher_di" bpmnElement="receiver_end_publisher">
+        <di:waypoint x="601" y="786"/>
+        <di:waypoint x="840" y="786"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_wait_signal_di" bpmnElement="receiver_wait_signal">
+        <di:waypoint x="330" y="587"/>
+        <di:waypoint x="390" y="587"/>
+        <di:waypoint x="390" y="682"/>
+        <di:waypoint x="490" y="682"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_win_signal_di" bpmnElement="receiver_win_signal">
+        <di:waypoint x="526" y="682"/>
+        <di:waypoint x="685" y="682"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="receiver_end_signal_di" bpmnElement="receiver_end_signal">
+        <di:waypoint x="820" y="682"/>
+        <di:waypoint x="868" y="682"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="route_a_di" bpmnElement="route_a">
+        <di:waypoint x="563" y="135"/>
+        <di:waypoint x="563" y="404"/>
+        <di:waypoint x="508" y="404"/>
+        <di:waypoint x="508" y="474"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="route_b_di" bpmnElement="route_b">
+        <di:waypoint x="633" y="230"/>
+        <di:waypoint x="633" y="569"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="receiver_split_di" bpmnElement="receiver_split">
+        <dc:Bounds x="168" y="562" width="50" height="50"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="receiver_to_wait_di" bpmnElement="receiver_to_wait">
+        <di:waypoint x="218" y="587"/>
+        <di:waypoint x="280" y="587"/>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

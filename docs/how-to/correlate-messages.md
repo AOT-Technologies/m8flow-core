@@ -133,6 +133,9 @@ internal messages first select the same tenant, deployment, BPMN version,
 process, destination and group, then compare the incoming property values with
 the receiving task's bindings. A missing or ambiguous recipient keeps the job
 pending. An unkeyed receiver retains the existing group-and-route behavior.
+An exclusive event-based gateway can receive these messages through a modeled
+Message Flow. The scheduler applies the bindings to the gateway's waiting
+activation, and that activation is eligible only while its race is unresolved.
 
 Internal throws evaluate `spiffworkflow:messagePayload` once (default `{}`).
 The queued job persists that JSON object and the evaluated correlation digest;

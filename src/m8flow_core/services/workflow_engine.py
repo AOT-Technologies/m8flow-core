@@ -17,9 +17,17 @@ from SpiffWorkflow.bpmn.parser.ValidationException import (
 )
 from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
 from SpiffWorkflow.bpmn.script_engine.python_environment import TaskDataEnvironment
+from SpiffWorkflow.bpmn.serializer.default.event_definition import (
+    TimerConditionalEventDefinitionConverter,
+)
 from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
 from SpiffWorkflow.bpmn.serializer.helpers import BpmnDataSpecificationConverter
 from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
+from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
+from SpiffWorkflow.bpmn.specs.event_definitions.multiple import (
+    MultipleEventDefinition,
+)
+from SpiffWorkflow.bpmn.specs.event_definitions.timer import CycleTimerEventDefinition
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.dmn.specs.model import DecisionTable
 from SpiffWorkflow.spiff.serializer.config import SPIFF_CONFIG
@@ -59,12 +67,22 @@ from m8flow_core.services.compensation_runtime import (
     CompensationCoordinator,
     connector_compensation_metadata,
 )
+from m8flow_core.services.cron_timers import (
+    CronCycleTimerEventDefinition,
+    is_cron_expression,
+    normalize_cron_expression,
+)
 from m8flow_core.services.data_stores import (
     PersistentDataStore,
     bind_data_store_specs,
 )
 from m8flow_core.services.error_escalation_runtime import (
     install_scoped_error_escalation_throw,
+)
+from m8flow_core.services.event_gateway_runtime import (
+    adapt_event_gateway_specs,
+    configure_event_gateway_serializer,
+    validate_event_gateway_source,
 )
 from m8flow_core.services.event_subprocess_runtime import (
     arm_event_subprocesses,
@@ -107,12 +125,14 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
             TransactionCancelEnd: EventConverter,
             RuntimeMessageDefinition: RuntimeMessageConverter,
             MappedCallActivity: MappedCallActivityConverter,
+            CronCycleTimerEventDefinition: TimerConditionalEventDefinitionConverter,
         }
     ),
     version=_WORKFLOW_STATE_SERIALIZER_VERSION,
 )
 configure_signal_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_multi_instance_serializer(_WORKFLOW_SERIALIZER.registry)
+configure_event_gateway_serializer(_WORKFLOW_SERIALIZER.registry)
 
 
 class _NoopDMNEngine:
@@ -169,6 +189,7 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         self.message_catches: dict[tuple[str, str], MessageCatch] = {}
 
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
+        validate_event_gateway_source(bpmn_str)
         if self._manage_external_messages and (
             b"messageEventDefinition" in bpmn_str or b"receiveTask" in bpmn_str
         ):
@@ -180,10 +201,44 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
                 pass
         super().add_bpmn_str(bpmn_str, filename=filename)
 
+    def get_spec(self, process_id: str, required: bool = True) -> Any:
+        spec = super().get_spec(process_id, required=required)
+        if spec is not None:
+            _adapt_cron_timer_definitions(spec)
+        return spec
+
     def get_engine(self, decision_ref: str, node: object) -> Any:
         if not self._use_noop_dmn_engine:
             return super().get_engine(decision_ref, node)
         return _NoopDMNEngine(decision_ref)
+
+
+def _adapt_cron_timer_definitions(spec: Any) -> None:
+    """Replace whitespace cron cycles after Spiff has parsed the BPMN structure."""
+
+    def adapt(event_definition: Any) -> Any:
+        if isinstance(event_definition, MultipleEventDefinition):
+            event_definition.event_definitions = [
+                adapt(child) for child in event_definition.event_definitions
+            ]
+            return event_definition
+        if (
+            isinstance(event_definition, CycleTimerEventDefinition)
+            and not isinstance(event_definition, CronCycleTimerEventDefinition)
+            and is_cron_expression(event_definition.expression)
+        ):
+            normalized = normalize_cron_expression(event_definition.expression)
+            return CronCycleTimerEventDefinition(
+                name=event_definition.name,
+                expression=normalized,
+                description=event_definition.description,
+            )
+        return event_definition
+
+    for task_spec in spec.task_specs.values():
+        event_definition = getattr(task_spec, "event_definition", None)
+        if event_definition is not None:
+            task_spec.event_definition = adapt(event_definition)
 
 
 class BpmnError(Exception):
@@ -361,6 +416,7 @@ def _build_workflow(
         script_engine=_service_task_script_engine(service_task_context),
     )
     adapt_signal_definitions(spec, subprocess_specs)
+    adapt_event_gateway_specs(spec, subprocess_specs)
     adapt_multi_instance_specs(spec, subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     workflow._m8f_data_store_binding = (data_store_session, service_task_context)
@@ -372,6 +428,7 @@ def _build_workflow(
             handler_spec = parser.get_spec(process_id)
             handler_subs = parser.get_subprocess_specs(process_id)
             adapt_signal_definitions(handler_spec, handler_subs)
+            adapt_event_gateway_specs(handler_spec, handler_subs)
             comp.state["templates"][handler_id] = {
                 "spec": _WORKFLOW_SERIALIZER.to_dict(handler_spec),
                 "subprocess_specs": {
@@ -415,6 +472,22 @@ def _bind_collaboration_events(
             )
             if catch is not None:
                 declaration = catches.get((process_id, flow["target_ref"]))
+                gateways = [
+                    gateway
+                    for gateway in spec.task_specs.values()
+                    if isinstance(gateway, EventBasedGateway)
+                    and catch in gateway.outputs
+                ]
+                if gateways:
+                    for gateway in gateways:
+                        index = gateway.outputs.index(catch)
+                        events = gateway.event_definition.event_definitions
+                        events[index] = (
+                            CollaborationCatchDefinition.from_catch(declaration)
+                            if declaration is not None
+                            else CollaborationCatchDefinition(events[index].name)
+                        )
+                    continue
                 catch.event_definition = CollaborationCatchDefinition(
                     catch.event_definition.name,
                     property_paths=declaration.property_paths if declaration else {},
@@ -560,6 +633,7 @@ def _restore_workflow(
     )
     workflow.script_engine = _service_task_script_engine(service_task_context)
     adapt_signal_definitions(workflow.spec, workflow.subprocess_specs)
+    adapt_event_gateway_specs(workflow.spec, workflow.subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     workflow._m8f_data_store_binding = (data_store_session, service_task_context)
     install_event_subprocess_handlers(workflow)
