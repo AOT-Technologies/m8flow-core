@@ -14,7 +14,7 @@ from threading import Event, Lock
 import pytest
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import event, select, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
@@ -1794,12 +1794,15 @@ def test_failed_script_task_can_be_manually_retried(
                 retry_at=datetime.now(UTC),
             ),
         )
-    assert session.scalar(
-        select(SchedulerJobModel.id).where(
-            SchedulerJobModel.process_instance_id == process_instance.id,
-            SchedulerJobModel.job_type == "process_retry",
+    assert (
+        session.scalar(
+            select(SchedulerJobModel.id).where(
+                SchedulerJobModel.process_instance_id == process_instance.id,
+                SchedulerJobModel.job_type == "process_retry",
+            )
         )
-    ) is None
+        is None
+    )
     legacy_due_at = datetime.now(UTC)
     session.add(
         SchedulerJobModel(
@@ -1815,12 +1818,15 @@ def test_failed_script_task_can_be_manually_retried(
     )
     session.flush()
     assert api.run_due_scheduler_jobs(session, now=legacy_due_at) == 1
-    assert session.scalar(
-        select(SchedulerJobModel.id).where(
-            SchedulerJobModel.process_instance_id == process_instance.id,
-            SchedulerJobModel.job_type == "process_retry",
+    assert (
+        session.scalar(
+            select(SchedulerJobModel.id).where(
+                SchedulerJobModel.process_instance_id == process_instance.id,
+                SchedulerJobModel.job_type == "process_retry",
+            )
         )
-    ) is None
+        is None
+    )
     assert process_instance.status == api.ProcessInstanceStatus.error
     retry_events = api.execute_query(
         session,
@@ -2255,7 +2261,12 @@ def test_script_task_retry_failure_is_persisted_for_another_attempt(
 @pytest.mark.parametrize(
     ("database_error", "expected_exception", "message"),
     [
-        pytest.param(True, OperationalError, "no such table", id="database-error"),
+        pytest.param(
+            True,
+            SQLAlchemyError,
+            "table_that_does_not_exist",
+            id="database-error",
+        ),
         pytest.param(False, RuntimeError, "unexpected runtime bug", id="runtime-bug"),
     ],
 )
