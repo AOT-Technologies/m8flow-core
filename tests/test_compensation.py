@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -630,7 +631,11 @@ def test_failed_compensation_script_task_can_retry_from_its_checkpoint(
     assert len(failed_tasks) == 1
     failed_task = failed_tasks[0]
     assert failed_task.task_spec.bpmn_id == "undo_payment"
-    assert isinstance(failed_task.internal_data.get("m8f_manual_retry_checkpoint"), str)
+    checkpoint = failed_task.internal_data.get("m8f_manual_retry_checkpoint")
+    assert isinstance(checkpoint, str)
+    checkpoint_payload = json.loads(checkpoint)
+    assert checkpoint_payload["m8f_task_retry_checkpoint_version"] == 1
+    assert "task_tree" not in checkpoint_payload
     events = api.execute_query(
         session,
         api.GetProcessInstanceEventsQuery(

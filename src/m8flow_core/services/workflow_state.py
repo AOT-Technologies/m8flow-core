@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Any
 
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
@@ -27,6 +28,45 @@ from m8flow_core.services.workflow_engine import (
     _WORKFLOW_SERIALIZER,
     _WORKFLOW_STATE_SERIALIZER_VERSION,
 )
+
+_TASK_RETRY_CHECKPOINT_VERSION_KEY = "m8f_task_retry_checkpoint_version"
+_TASK_RETRY_CHECKPOINT_VERSION = 1
+
+
+def _serialize_task_retry_checkpoint(task: Any) -> str:
+    """Save only a task run's pre-execution data instead of its whole workflow."""
+    serialized: str = _WORKFLOW_SERIALIZER.serialize_json(
+        {
+            _TASK_RETRY_CHECKPOINT_VERSION_KEY: _TASK_RETRY_CHECKPOINT_VERSION,
+            "data": deepcopy(task.data),
+            "internal_data": deepcopy(task.internal_data),
+        }
+    )
+    return serialized
+
+
+def _restore_task_retry_checkpoint(task: Any, checkpoint: str) -> bool:
+    """Restore task-local retry data; return False for legacy workflow snapshots."""
+    payload = json.loads(
+        checkpoint,
+        cls=_WORKFLOW_SERIALIZER.json_decoder_cls,
+    )
+    if (
+        not isinstance(payload, dict)
+        or payload.get(_TASK_RETRY_CHECKPOINT_VERSION_KEY)
+        != _TASK_RETRY_CHECKPOINT_VERSION
+    ):
+        return False
+    restored = _WORKFLOW_SERIALIZER.from_dict(payload)
+    if (
+        not isinstance(restored, dict)
+        or not isinstance(restored.get("data"), dict)
+        or not isinstance(restored.get("internal_data"), dict)
+    ):
+        raise ValueError("Task retry checkpoint has invalid task state")
+    task.data = restored["data"]
+    task.internal_data = restored["internal_data"]
+    return True
 
 
 def _persist_workflow_recovery_state(

@@ -381,7 +381,7 @@ class CompensationCoordinator:
         self,
         *,
         retry_limits: Mapping[str, int] | None = None,
-        checkpoint_factory: Callable[[], str] | None = None,
+        checkpoint_factory: Callable[[Any], str] | None = None,
     ) -> None:
         """Advance all execution trees cooperatively, stopping at external waits."""
         if any(run["status"] == "failed" for run in self.state["runs"].values()):
@@ -477,7 +477,7 @@ class CompensationCoordinator:
         workflow: Any,
         *,
         retry_limits: Mapping[str, int] | None = None,
-        checkpoint_factory: Callable[[], str] | None = None,
+        checkpoint_factory: Callable[[Any], str] | None = None,
     ) -> bool:
         workflow.refresh_timers()
         tasks = workflow.get_tasks(state=TaskState.READY, manual=False)
@@ -487,7 +487,7 @@ class CompensationCoordinator:
         task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
         bpmn_id = getattr(task.task_spec, "bpmn_id", None)
         checkpoint = (
-            checkpoint_factory()
+            checkpoint_factory(task)
             if checkpoint_factory is not None
             and retry_limits is not None
             and isinstance(bpmn_id, str)

@@ -179,6 +179,9 @@ from m8flow_core.services.workflow_state import (
     _serialize_runtime_workflow as _serialize_runtime_workflow,
 )
 from m8flow_core.services.workflow_state import (
+    _serialize_task_retry_checkpoint as _serialize_task_retry_checkpoint,
+)
+from m8flow_core.services.workflow_state import (
     _serialize_workflow_dict as _serialize_workflow_dict,
 )
 from m8flow_core.services.workflow_state import (
@@ -1733,7 +1736,7 @@ def _run_workflow_with_service_task_failure_handling(
         if comp := coordinator(workflow):
             comp.run(
                 retry_limits=retry_limits,
-                checkpoint_factory=lambda: _serialize_runtime_workflow(workflow),
+                checkpoint_factory=_serialize_task_retry_checkpoint,
             )
         else:
             _run_all_catching_bpmn_errors(workflow, retry_limits)
@@ -1814,7 +1817,7 @@ def _run_all_catching_bpmn_errors(
             # the next pre-run image to prevent recursive snapshot growth.
             task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
         checkpoint = (
-            _serialize_runtime_workflow(workflow)
+            _serialize_task_retry_checkpoint(task)
             if task is not None
             and retry_limits is not None
             and isinstance(task_bpmn_id, str)

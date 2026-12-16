@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from defusedxml import ElementTree
 
-from m8flow_core.services import manual_task_retries, workflow_runtime
+from m8flow_core.services import manual_task_retries, workflow_runtime, workflow_state
 
 
 def test_retry_policy_is_parsed_once_for_a_pinned_bpmn_source(monkeypatch) -> None:
@@ -52,6 +52,23 @@ def test_retry_policy_is_parsed_once_for_a_pinned_bpmn_source(monkeypatch) -> No
         manual_task_retries._manual_retry_policy.cache_clear()
 
 
+def test_task_retry_checkpoint_round_trips_only_task_state() -> None:
+    task = SimpleNamespace(
+        data={"attempt_values": [1, 2]},
+        internal_data={"execution": {"offset": 3}},
+    )
+
+    checkpoint = workflow_state._serialize_task_retry_checkpoint(task)
+    assert len(checkpoint) < 500
+    task.data["attempt_values"].append(4)
+    task.internal_data["execution"]["offset"] = 5
+
+    assert workflow_state._restore_task_retry_checkpoint(task, checkpoint)
+    assert task.data == {"attempt_values": [1, 2]}
+    assert task.internal_data == {"execution": {"offset": 3}}
+    assert not workflow_state._restore_task_retry_checkpoint(task, '{"old": true}')
+
+
 def test_checkpoint_is_attached_to_the_task_selected_for_execution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -90,7 +107,12 @@ def test_checkpoint_is_attached_to_the_task_selected_for_execution(
 
     workflow = FakeWorkflow()
     monkeypatch.setattr(
-        workflow_runtime, "_serialize_runtime_workflow", lambda _: "snapshot"
+        workflow_runtime, "_serialize_task_retry_checkpoint", lambda _: "snapshot"
+    )
+    monkeypatch.setattr(
+        workflow_runtime,
+        "_serialize_runtime_workflow",
+        lambda _: pytest.fail("task execution should not serialize the whole workflow"),
     )
     monkeypatch.setattr(
         workflow_runtime, "_throw_bpmn_error_from_task_code", lambda *_: False

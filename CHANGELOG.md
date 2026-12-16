@@ -63,6 +63,9 @@ and what each version part means.
 - Capture manual retry checkpoints for failed Service Tasks and Script Tasks
   running inside compensation handlers.
 
+- Store manual retry checkpoints as task-local data and internal state instead
+  of serializing the full workflow before each retry-enabled task run.
+
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.
 

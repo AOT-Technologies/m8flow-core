@@ -1508,18 +1508,18 @@ def test_manual_retry_zero_and_default_limits_are_enforced(
         )
         from m8flow_core.services import workflow_runtime
 
-        serialize_workflow = workflow_runtime._serialize_runtime_workflow
-        serialized_snapshots = 0
+        serialize_checkpoint = workflow_runtime._serialize_task_retry_checkpoint
+        serialized_checkpoints = 0
 
-        def count_serialized_snapshots(workflow):
-            nonlocal serialized_snapshots
-            serialized_snapshots += 1
-            return serialize_workflow(workflow)
+        def count_serialized_checkpoints(task):
+            nonlocal serialized_checkpoints
+            serialized_checkpoints += 1
+            return serialize_checkpoint(task)
 
         monkeypatch.setattr(
             workflow_runtime,
-            "_serialize_runtime_workflow",
-            count_serialized_snapshots,
+            "_serialize_task_retry_checkpoint",
+            count_serialized_checkpoints,
         )
         with pytest.raises(api.ServiceTaskExecutionError):
             api.execute_command(
@@ -1531,7 +1531,7 @@ def test_manual_retry_zero_and_default_limits_are_enforced(
                     submission_metadata={"submission_message": "retry limit"},
                 ),
             )
-        assert serialized_snapshots == (1 if retry_limit == "0" else 2)
+        assert serialized_checkpoints == (0 if retry_limit == "0" else 1)
         process_instance = api.execute_query(
             session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
         )[0]
