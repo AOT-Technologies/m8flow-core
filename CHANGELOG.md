@@ -124,17 +124,19 @@ and what each version part means.
   Internal jobs persist payloads and evaluated correlation digests across retries.
   External delivery accepts `collaboration_correlation_key` or an explicit instance.
   A process can mix keyed and unkeyed catches for different messages.
-- Conditional start events. A process whose only start events are
-  conditional is started from its start data (`submission_metadata`): the
-  conditions are checked before the instance is created, an unset variable
-  counts as false, and data that meets no condition raises the new
+- Starting a conditional-only process by hand. A process whose only start
+  events are conditional can now be started from its start data
+  (`submission_metadata`) as well as by the condition watcher. The conditions
+  are checked before the instance is created, an unset variable counts as
+  false, and data that meets no condition raises the new
   `StartConditionNotMetError` without creating an instance. With several
   conditional starts the process starts when any condition holds, and only
   once when several hold; the others are cancelled, and a condition that fails
-  to evaluate raises `ValidationError`. Surrounding whitespace in a condition is ignored.
-  `InitializeProcessInstanceWorkflowCommand` applies the same check to the
-  instance's metadata. Previously the start raised a raw SpiffWorkflow error and left an orphan instance, or left
-  the instance waiting forever on a false condition.
+  to evaluate raises `ValidationError`. Surrounding whitespace in a condition
+  is ignored. `InitializeProcessInstanceWorkflowCommand` applies the same check
+  to the instance's metadata. Collaboration participants whose only start
+  events are conditional are still refused with
+  `CONDITIONAL_START_ONLY_MESSAGE`.
 - Standard BPMN call-activity input and output data associations with isolated
   directional mappings, persisted across child waits. Directions without
   associations retain the transitional implicit variable behavior; migration

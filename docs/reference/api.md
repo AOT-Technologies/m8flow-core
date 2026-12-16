@@ -771,8 +771,12 @@ the metadata `conditional_start_event`, `conditional_start_key`, and
 `set_fact(model, name, value, key=None)`; a chain of `MAX_START_DEPTH` (10)
 starts that feed each other is refused as a loop.
 
-Starting a definition by hand whose only start events are conditional raises
-`ValidationError` with `CONDITIONAL_START_ONLY_MESSAGE`. An invalid condition or
+Starting a definition by hand whose only start events are conditional needs
+start data (`submission_metadata`) that meets one of the conditions. Without it,
+`StartConditionNotMetError` is raised and no instance is created. A
+collaboration participant whose only start events are conditional can't be
+started by hand: that raises `ValidationError` with
+`CONDITIONAL_START_ONLY_MESSAGE`. An invalid condition or
 option fails `ImportBpmnProcessDefinitionCommand` with `ValidationError`.
 
 ## Service task hooks
