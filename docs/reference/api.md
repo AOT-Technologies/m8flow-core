@@ -521,7 +521,8 @@ and returns the updated `WorkItemModel`.
   outside the original lane group requires tenant-scoped `task.override`.
   Reassigning outside the original lane group also requires tenant-scoped
   `task.reassign_cross_group`. The basic `admin` role includes both
-  `task.reassign` and `task.override`.
+  `task.reassign` and `task.override`, but not `task.reassign_cross_group`.
+  Grant that permission separately for each tenant.
 - `TakeOverTaskCommand` assigns another user's claim to the caller with
   `task.override`. Taking over from outside the lane group also requires
   `task.reassign_cross_group`.
@@ -529,7 +530,10 @@ and returns the updated `WorkItemModel`.
 The actor and recipient must resolve to the task's tenant. Embedders with a
 directory can scope authoritative membership using
 `verified_tenant_members_scope(tenant_id, user_ids)` around the command. The
-scope is for verified identities and does not grant task permissions.
+scope is for trusted callers only. Pass only users whose membership your
+identity provider has verified. Only the listed `(tenant_id, user_id)` pairs
+skip the stored-identity check. Other users and other tenants are still
+checked, users must still exist, and the scope grants no task permissions.
 
 Reassignment and takeover reset `claimed_at`. The original candidates and
 group remain the queue after unclaim. Each transition records an event with

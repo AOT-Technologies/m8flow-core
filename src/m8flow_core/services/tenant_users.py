@@ -25,7 +25,13 @@ _verified_members: ContextVar[frozenset[tuple[str, int]]] = ContextVar(
 def verified_tenant_members_scope(
     tenant_id: str, user_ids: tuple[int, ...]
 ) -> Iterator[None]:
-    """Supply memberships already verified by the embedding identity provider."""
+    """Treat exactly these users as members of ``tenant_id`` for this scope.
+
+    Trusted callers only: the embedder must have verified each membership with
+    its own identity provider. Only the listed ``(tenant_id, user_id)`` pairs
+    skip the stored-identity check. Every other user, and every other tenant,
+    is still checked, users must still exist, and no permission is granted.
+    """
     token = _verified_members.set(
         frozenset((tenant_id, user_id) for user_id in user_ids)
     )

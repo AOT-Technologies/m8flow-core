@@ -21,6 +21,10 @@ and what each version part means.
 - Documented cron timer-start catch-up behavior: every missed scheduled fire
   creates its own occurrence and process instance, so a long scheduler outage
   can leave a backlog.
+- Runtime re-materialization now keeps an active claim on a task that is
+  still ready, in every process instance and not only collaborations. Before,
+  advancing one parallel branch dropped the claim on a sibling task. A closed
+  task that becomes ready again still returns to `READY` without an owner.
 
 ### Added
 

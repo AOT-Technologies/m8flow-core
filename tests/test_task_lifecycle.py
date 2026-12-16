@@ -36,6 +36,7 @@ from m8flow_core.services.authorization import (
     grant_permission_to_user,
 )
 from m8flow_core.services.tasks import claim_task, complete_task, get_pending_tasks
+from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_runtime import _upsert_work_item
 
 
@@ -305,10 +306,46 @@ def test_basic_admin_role_can_override_task_assignments(session) -> None:
     ensure_v1_role(
         session, tenant_id=tenant.id, role_name=ROLE_ADMIN, user_ids=[admin.id]
     )
+    # Outside the lane group, the basic admin needs task.reassign_cross_group.
+    with pytest.raises(api.AuthorizationError, match="task.reassign_cross_group"):
+        api.execute_command(
+            session,
+            api.ReassignTaskCommand(tenant.id, item.id, admin.id, ids["auditor"]),
+        )
     api.execute_command(
         session, api.ReassignTaskCommand(tenant.id, item.id, admin.id, ids["asha"])
     )
     assert item.actual_owner_id == ids["asha"]
+    with pytest.raises(api.AuthorizationError, match="task.reassign_cross_group"):
+        api.execute_command(
+            session, api.TakeOverTaskCommand(tenant.id, item.id, admin.id)
+        )
+    assert item.actual_owner_id == ids["asha"]
+
+
+def test_verified_members_scope_covers_only_the_listed_tenant_users(session) -> None:
+    tenant, _, _, item, ids = _seed_assignment_queue(session)
+    handoff = api.ReassignTaskCommand(
+        tenant.id, item.id, ids["administrator"], ids["foreign"]
+    )
+
+    # A verified actor does not vouch for an unlisted recipient.
+    with api.verified_tenant_members_scope(tenant.id, (ids["administrator"],)):
+        with pytest.raises(api.AuthorizationError, match="does not belong"):
+            api.execute_command(session, handoff)
+    # Pairs verified for another tenant do not apply here.
+    with api.verified_tenant_members_scope("tenant-b", (ids["foreign"],)):
+        with pytest.raises(api.AuthorizationError, match="does not belong"):
+            api.execute_command(session, handoff)
+    with api.verified_tenant_members_scope(tenant.id, (ids["foreign"],)):
+        api.execute_command(session, handoff)
+    assert item.actual_owner_id == ids["foreign"]
+
+    # The scope ends with its block.
+    with pytest.raises(api.AuthorizationError, match="does not belong"):
+        ensure_user_belongs_to_tenant(
+            session, tenant_id=tenant.id, user_id=ids["foreign"]
+        )
 
 
 @pytest.mark.parametrize(
@@ -545,3 +582,17 @@ def test_task_claim_and_complete_marks_future_task_completed(session) -> None:
     assert future_task is not None
     assert future_task.completed is True
     assert get_pending_tasks(session, tenant_id=tenant.id, user_id=user.id) == []
+
+    # A closed task that becomes ready again (retry or re-entry) drops the old claim.
+    _upsert_work_item(
+        session,
+        process_instance=process_instance,
+        task_model=task,
+        task=Mock(),
+        task_definition=task_definition,
+        occurred_at=datetime.now(UTC),
+    )
+    assert completed_task.task_status == "READY"
+    assert completed_task.completed is False
+    assert completed_task.actual_owner_id is None
+    assert completed_task.claimed_at is None
