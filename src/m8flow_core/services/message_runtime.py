@@ -57,7 +57,11 @@ class RuntimeMessageDefinition(MessageEventDefinition):
 
     def update_task_data(self, my_task: Any) -> None:
         if self.message_var is not None:
-            my_task.data[self.message_var] = my_task.internal_data.pop(_PAYLOAD_KEY)
+            from m8flow_core.services.task_variable_search import record_process_changes
+
+            value = my_task.internal_data.pop(_PAYLOAD_KEY)
+            my_task.data[self.message_var] = value
+            record_process_changes(my_task, {}, {self.message_var: value})
 
     def reset(self, my_task: Any) -> None:
         my_task.internal_data.pop(_PAYLOAD_KEY, None)

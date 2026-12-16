@@ -24,6 +24,8 @@ and what each version part means.
 
 ### Added
 
+- Typed process and task-local variable indexing for open and completed tasks, with
+  tenant/model allowlists and resumable backfill.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Top-level Multiple and Parallel Multiple Signal Starts, durable partial

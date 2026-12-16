@@ -429,6 +429,9 @@ def _close_process_instance_runtime_state(
     occurred_at: datetime,
     user_id: int | None,
 ) -> None:
+    from m8flow_core.services.task_variable_search import clear_projection
+
+    clear_projection(session, process_instance)
     process_instance.task_updated_at = occurred_at
     for task in process_instance.tasks:
         if task.state != TaskState.get_name(TaskState.COMPLETED):

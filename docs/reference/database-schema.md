@@ -166,6 +166,19 @@ name.
 
 ## Tenant-scoped JSON payloads
 
+The `task_search_configuration` table stores the tenant/model allowlist.
+The `task_search_variable` table projects its scalar values for work items. Its
+key includes the tenant, process instance, scope, runtime task GUID, and
+variable name. A live process-scoped row uses an empty task GUID. Completion
+snapshots use the completed task GUID for both scopes. The instance foreign
+key cascades deletion of live and historical values. Configuration versions
+keep retired projections out of query results.
+
+The projection uses typed string, numeric, boolean, and UTC date columns.
+String equality checks an indexed digest and the full value. Pattern matching
+uses case-folded text. This projection is independent of the runtime data
+used to resume or retry a workflow.
+
 `json_data` has the composite primary key `(m8f_tenant_id, hash)`, so equal
 payloads in two tenants are two rows. Three columns refer to it by hash:
 

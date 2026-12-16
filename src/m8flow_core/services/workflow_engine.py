@@ -295,7 +295,19 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
         script: str,
         external_context: Mapping[str, object] | None = None,
     ) -> object:
-        return super().execute(
+        from m8flow_core.services.task_variable_search import (
+            FIELDS,
+            record_process_changes,
+        )
+
+        workflow = getattr(task, "workflow", None)
+        task_data = getattr(task, "data", {})
+        previous = (
+            dict(task_data)
+            if workflow is not None and workflow.data.get(FIELDS)
+            else None
+        )
+        result = super().execute(
             task,
             script,
             external_context={
@@ -303,6 +315,9 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
                 "set_fact": _fact_setter(task),
             },
         )
+        if previous is not None:
+            record_process_changes(task, previous, getattr(task, "data", {}))
+        return result
 
     def evaluate(
         self,
@@ -364,7 +379,17 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
 
         try:
             result = resolve_service_task_registry().execute(request)
-            return json.dumps(result.payload)
+            serialized = json.dumps(result.payload)
+            variable = getattr(
+                getattr(task, "task_spec", None), "result_variable", None
+            )
+            if variable:
+                from m8flow_core.services.task_variable_search import (
+                    record_process_changes,
+                )
+
+                record_process_changes(task, {}, {variable: result.payload})
+            return serialized
         except ServiceTaskExecutionError:
             raise
         except Exception as exc:
@@ -446,6 +471,21 @@ def _build_workflow(
         subprocess_specs,
         script_engine=_service_task_script_engine(service_task_context),
     )
+    from m8flow_core.services.task_variable_search import (
+        FIELDS,
+        bind_configuration,
+        read_declarations,
+    )
+
+    if searchable := read_declarations(source.decode("utf-8")):
+        workflow.data[FIELDS] = searchable
+    if service_task_context is not None:
+        bind_configuration(
+            workflow,
+            data_store_session,
+            service_task_context.tenant_id,
+            service_task_context.process_definition_id,
+        )
     adapt_signal_definitions(spec, subprocess_specs)
     adapt_event_gateway_specs(spec, subprocess_specs)
     adapt_multi_instance_specs(spec, subprocess_specs)
@@ -683,6 +723,15 @@ def _restore_workflow(
         service_task_context,
     )
     workflow.script_engine = _service_task_script_engine(service_task_context)
+    if service_task_context is not None:
+        from m8flow_core.services.task_variable_search import bind_configuration
+
+        bind_configuration(
+            workflow,
+            data_store_session,
+            service_task_context.tenant_id,
+            service_task_context.process_definition_id,
+        )
     adapt_signal_definitions(workflow.spec, workflow.subprocess_specs)
     adapt_event_gateway_specs(workflow.spec, workflow.subprocess_specs)
     install_scoped_error_escalation_throw(workflow)

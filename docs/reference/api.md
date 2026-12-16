@@ -1053,3 +1053,42 @@ Stale writes raise `DataStoreConflictError` (`InvalidStateError`). No values are
 included in these errors. Callers may commit the failed workflow state, then
 explicitly retry with `RetryProcessInstanceCommand`; retry reloads store inputs
 and revisions. Rollback undoes workflow and store changes together.
+
+## Task variable search
+
+Declare approved scalar values with `m8flow:searchVariable` inside BPMN
+`extensionElements`. The namespace is `https://m8flow.io/schema/bpmn/1.0`.
+Place a declaration on a process to make a process value searchable. Place it
+on a user task to bind a value in that specific runtime task's scope. Use
+`source` on a task declaration to give the local field a different name from
+its task-data key, such as a parallel iteration's input item.
+
+```xml
+<bpmn:extensionElements xmlns:m8flow="https://m8flow.io/schema/bpmn/1.0">
+  <m8flow:searchVariable name="amount" type="number" />
+</bpmn:extensionElements>
+```
+
+Supported types are `string`, `number`, `boolean`, and `date`. Dates accept
+ISO dates or offset timestamps and normalize to UTC. The query uses
+`api.task_variable_search.list_fields`, `validate_search_field`, `conditions`,
+`sort_value`, and `load_columns`. The host supplies tenant and candidate
+predicates. Pass the caller's authorized task identities to `list_fields` for
+discovery and pass authorized work items to `load_columns` for projection.
+Operators are `eq`, `neq`, and `in` for all types, `gt`, `gteq`, `lt`, and
+`lteq` for numbers and dates, and case-insensitive `like` and `not_like` for
+strings. An absent value satisfies no comparison.
+
+`configure_model` replaces the allowlist for a tenant/model across its versions.
+Pass BPMN XML with declarations linked to existing process and user-task IDs.
+An empty model configuration disables model declarations. Configuration changes
+withdraw removed variables immediately. The writer indexes only task-local
+mapped values, including iteration items and values submitted to the declared
+task. Completion captures both scopes in the caller's workflow transaction.
+
+Call `backfill_page` inside a tenant-scoped transaction and persist its returned
+cursor after committing. An optional model and upper instance ID bound a run.
+An open item uses its saved workflow state. Historical backfill can use a
+persisted completed task's explicit local mappings. Completed process-scope
+values predating the projection can be missing because they lack a trustworthy
+completion-time snapshot.

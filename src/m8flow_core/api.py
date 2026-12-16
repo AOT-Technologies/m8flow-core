@@ -91,6 +91,7 @@ from m8flow_core.models.process_instance_event import (
 )
 from m8flow_core.models.signals import SignalDeliveryModel, SignalPublicationModel
 from m8flow_core.services import conditional_starts as _conditional_starts
+from m8flow_core.services import task_variable_search as task_variable_search
 from m8flow_core.services.authorization import (
     MESSAGE_CORRELATE_COMMAND,
     PROCESS_DEFINITION_IMPORT_COMMAND,
@@ -334,6 +335,7 @@ prune_process_model_fact_log = _in_session(
 
 
 __all__ = [
+    "task_variable_search",
     "DataStoreConflictError",
     "DataStoreExecutionError",
     "DataStoreContext",
