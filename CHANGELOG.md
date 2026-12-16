@@ -69,6 +69,9 @@ and what each version part means.
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.
 
+- Route manual retry snapshot failures through the process error lifecycle, and
+  let unrelated setup and persistence errors propagate to the transaction owner.
+
 - Reject parallel and instantiating event-based gateways during BPMN import
   and initialization with a `ValidationError` naming the gateway.
 

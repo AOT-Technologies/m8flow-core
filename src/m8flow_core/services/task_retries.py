@@ -49,6 +49,7 @@ from m8flow_core.services.process_instances import (
     _delete_scheduled_process_retry_job,
     _load_process_instance,
     _resolve_timestamp,
+    error_process_instance,
     record_process_instance_event,
 )
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
@@ -241,51 +242,82 @@ def retry_failed_task(
                 process_definition_id=process_instance.bpmn_process_definition_id,
             ),
         )
+    except SQLAlchemyError:
+        raise
+    except Exception as exc:
+        # A malformed or incompatible workflow snapshot consumes the reserved
+        # attempt. Keep this catch scoped to deserialization; application and
+        # database errors below must propagate to the transaction owner.
+        failure = exc
+    else:
         metadata = _load_process_instance_metadata_payload(
             session, tenant_id=tenant_id, process_instance_id=process_instance_id
         )
         retried_task = runtime_task(candidate_workflow, task_run_uuid)
-        if _restore_task_retry_checkpoint(retried_task, checkpoint):
-            _apply_metadata_to_workflow(candidate_workflow, metadata)
-            from m8flow_core.services.compensation_runtime import coordinator
-
-            comp = coordinator(candidate_workflow)
-            is_compensation_task = comp is not None and any(
-                task_run_uuid in scope.tasks
-                for handler in comp.handlers.values()
-                for scope in [handler, *handler.subprocesses.values()]
+        try:
+            has_task_checkpoint = _restore_task_retry_checkpoint(
+                retried_task, checkpoint
             )
-            if is_compensation_task:
-                retried_task.data.update(metadata)
-                assert comp is not None
-                comp.retry(metadata)
-                if retried_task.state == TaskState.ERROR:
-                    from m8flow_core.services.data_stores import refresh_data_store_task
-
-                    retried_task._set_state(TaskState.READY)
-                    refresh_data_store_task(retried_task)
-            else:
-                retried_task._set_state(TaskState.READY)
-            workflow = candidate_workflow
+        except SQLAlchemyError:
+            raise
+        except Exception as exc:
+            # Task checkpoint decoding is isolated for the same reason as
+            # workflow snapshot decoding.
+            failure = exc
         else:
-            # Existing failed instances may still contain the former full-
-            # workflow checkpoint format. Keep those retries working.
-            workflow = _restore_workflow(
-                checkpoint,
-                data_store_session=session,
-                service_task_context=_service_task_execution_context(
-                    tenant_id=tenant_id,
-                    process_instance_id=process_instance_id,
-                    process_definition_id=process_instance.bpmn_process_definition_id,
-                ),
-            )
-            _apply_metadata_to_workflow(workflow, metadata)
-    except SQLAlchemyError:
-        raise
-    except Exception as exc:
-        # A malformed or incompatible checkpoint consumes an attempt, but
-        # failures during later database or workflow persistence must escape.
-        failure = exc
+            if has_task_checkpoint:
+                _apply_metadata_to_workflow(candidate_workflow, metadata)
+                from m8flow_core.services.compensation_runtime import coordinator
+
+                comp = coordinator(candidate_workflow)
+                is_compensation_task = comp is not None and any(
+                    task_run_uuid in scope.tasks
+                    for handler in comp.handlers.values()
+                    for scope in [handler, *handler.subprocesses.values()]
+                )
+                try:
+                    if is_compensation_task:
+                        retried_task.data.update(metadata)
+                        assert comp is not None
+                        comp.retry(metadata)
+                        if retried_task.state == TaskState.ERROR:
+                            from m8flow_core.services.data_stores import (
+                                refresh_data_store_task,
+                            )
+
+                            retried_task._set_state(TaskState.READY)
+                            refresh_data_store_task(retried_task)
+                    else:
+                        retried_task._set_state(TaskState.READY)
+                    workflow = candidate_workflow
+                except (
+                    ServiceTaskExecutionError,
+                    CompensationExecutionError,
+                    DataStoreConflictError,
+                    DataStoreExecutionError,
+                ) as exc:
+                    failure = exc
+            else:
+                # Existing failed instances may still contain the former full-
+                # workflow checkpoint format. Keep those retries working.
+                try:
+                    workflow = _restore_workflow(
+                        checkpoint,
+                        data_store_session=session,
+                        service_task_context=_service_task_execution_context(
+                            tenant_id=tenant_id,
+                            process_instance_id=process_instance_id,
+                            process_definition_id=(
+                                process_instance.bpmn_process_definition_id
+                            ),
+                        ),
+                    )
+                except SQLAlchemyError:
+                    raise
+                except Exception as exc:
+                    failure = exc
+                else:
+                    _apply_metadata_to_workflow(workflow, metadata)
 
     if workflow is not None:
         try:
@@ -349,9 +381,13 @@ def retry_failed_task(
                     failure = None
 
     if failure is not None:
-        process_instance.status = ProcessInstanceStatus.error.value
-        process_instance.ended_at = timestamp
-        process_instance.updated_at = timestamp
+        error_process_instance(
+            session,
+            tenant_id=tenant_id,
+            process_instance_id=process_instance_id,
+            user_id=user_id,
+            errored_at=timestamp,
+        )
 
     attempt.finished_at = timestamp
     if failure is None:
