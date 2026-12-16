@@ -142,6 +142,9 @@ its terminated tasks as `READY`, records a `process_instance_retried` event,
 and deletes the job. If the error came from a service task, the library
 reruns that service task straight away. If the instance has left `error` by
 the time the job is due, the library deletes the job without retrying.
+For an isolated failed Script Task, use `RetryFailedTaskCommand` with its
+task-run ID; direct and scheduled process retries reject that path before
+reopening the instance or creating a retry job.
 
 ## Run the scheduler from Celery
 

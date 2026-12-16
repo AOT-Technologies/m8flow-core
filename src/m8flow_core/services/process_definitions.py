@@ -81,7 +81,7 @@ def import_bpmn_process_definition(
         _coerce_xml_text(source_dmn_xml) if source_dmn_xml is not None else None
     )
     source_bytes = source_bpmn_xml_text.encode("utf-8")
-    manual_retry_limits(source_bytes)
+    manual_retry_limits(source_bpmn_xml_text)
     collaboration = read_collaboration(source_bytes)
     parser_source = (
         collaboration_parser_source(source_bytes) if collaboration else source_bytes

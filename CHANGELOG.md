@@ -26,8 +26,9 @@ and what each version part means.
 
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
-  instance. Added the `m8flow:manualRetries` BPMN extension and
-  `task_retry_attempt` migration for durable attempt history.
+  instance. Accepted retries record `process_instance_retried`. Added the
+  `m8flow:manualRetries` BPMN extension and `task_retry_attempt` migration for
+  durable attempt history.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Top-level Multiple and Parallel Multiple Signal Starts, durable partial
@@ -48,6 +49,22 @@ and what each version part means.
   [Start processes when a condition becomes true](docs/how-to/start-processes-on-conditions.md).
 
 ### Fixed
+
+- Keep isolated failed Script Task instances in `error` when
+  `RetryProcessInstanceCommand` cannot restart them; callers can use
+  `RetryFailedTaskCommand` with the failed task-run ID.
+
+- Reject scheduled process retries for isolated failed Script Tasks before
+  creating a job, avoiding a scheduler failure when the unsupported retry is due.
+
+- Clear obsolete manual retry checkpoints when BPMN errors are caught or a
+  failed task is run again, preventing stale snapshots from accumulating.
+
+- Capture manual retry checkpoints for failed Service Tasks and Script Tasks
+  running inside compensation handlers.
+
+- Persist retryable Script Task failures that happen while advancing after a
+  human task is completed, including the failed workflow state and event.
 
 - Reject parallel and instantiating event-based gateways during BPMN import
   and initialization with a `ValidationError` naming the gateway.

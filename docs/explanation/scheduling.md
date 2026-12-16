@@ -189,6 +189,13 @@ separate retry engine. `ScheduleProcessInstanceRetryCommand` writes one
 `payload_json = {"requested_by_user_id": ..., "scheduled_at": ...}`,
 where `scheduled_at` is an ISO 8601 string.
 
+Scheduling uses the same restart capability check as an immediate process
+retry. An isolated failed Script Task in a workflow without Data Stores or
+managed messages is rejected before a job is written; retry that task with
+`RetryFailedTaskCommand`. A legacy job for this unsupported path is removed
+when due, leaving the instance in `error` instead of repeatedly failing the
+scheduler.
+
 When the job is due, the runner does the following:
 
 1. Reloads the process instance by tenant and ID.

@@ -12,14 +12,20 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import (
+    CompensationExecutionError,
+    DataStoreConflictError,
+    DataStoreExecutionError,
     NonRetryableTaskError,
     NotFoundError,
     RetryInstanceStateError,
+    ServiceTaskExecutionError,
     TaskRetryLimitExceededError,
     UnknownTaskRunError,
     ValidationError,
@@ -28,6 +34,7 @@ from m8flow_core.models.process_instance import (
     ProcessInstanceModel,
     ProcessInstanceStatus,
 )
+from m8flow_core.models.process_instance_event import ProcessLifecycleEventType
 from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
 from m8flow_core.services.authorization import (
     TASK_RETRY_COMMAND,
@@ -35,12 +42,14 @@ from m8flow_core.services.authorization import (
 )
 from m8flow_core.services.manual_task_retries import (
     DEFAULT_MANUAL_RETRIES,
+    MANUAL_RETRY_CHECKPOINT_KEY,
     manual_retry_limit_for_task,
 )
 from m8flow_core.services.process_instances import (
     _delete_scheduled_process_retry_job,
     _load_process_instance,
     _resolve_timestamp,
+    record_process_instance_event,
 )
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_engine import _restore_workflow
@@ -73,8 +82,30 @@ def retry_failed_task(
             json.dumps(request_metadata, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ValidationError("request_metadata must be JSON serializable") from exc
+
+    instance_exists = session.scalar(
+        select(ProcessInstanceModel.id).where(
+            ProcessInstanceModel.m8f_tenant_id == tenant_id,
+            ProcessInstanceModel.id == process_instance_id,
+        )
+    )
+    if instance_exists is None:
+        raise NotFoundError(
+            "Process instance "
+            f"{process_instance_id} was not found for tenant {tenant_id}"
+        )
+    require_command_authorization(
+        session,
+        tenant_id=tenant_id,
+        actor_user_id=user_id,
+        command_key=TASK_RETRY_COMMAND,
+        resource_type="process_instance",
+        resource_id=process_instance_id,
+    )
+
     # The instance row is the serialization point for all retry requests. This
     # write also obtains SQLite's writer lock, where SELECT FOR UPDATE is absent.
+    # Authorization runs first so denied requests do not hold this lock.
     session.execute(
         update(ProcessInstanceModel)
         .where(
@@ -88,14 +119,6 @@ def retry_failed_task(
         tenant_id=tenant_id,
         process_instance_id=process_instance_id,
         lock=True,
-    )
-    require_command_authorization(
-        session,
-        tenant_id=tenant_id,
-        actor_user_id=user_id,
-        command_key=TASK_RETRY_COMMAND,
-        resource_type="process_instance",
-        resource_id=process_instance.id,
     )
     if process_instance.status != ProcessInstanceStatus.error.value:
         raise RetryInstanceStateError("Only errored process instances can retry a task")
@@ -113,7 +136,7 @@ def retry_failed_task(
     # its canonical form so those representations cannot split the retry budget.
     canonical_task_run_id = str(task_run_uuid)
 
-    from m8flow_core.services.workflow_runtime import runtime_task
+    from m8flow_core.services.workflow_runtime import runtime_task, runtime_tasks
 
     current_workflow = _restore_workflow(process_instance.workflow_state_json)
     try:
@@ -124,11 +147,7 @@ def retry_failed_task(
         ) from exc
     if failed_task.state != TaskState.ERROR:
         raise NonRetryableTaskError("The selected task run is not currently failed")
-    failed_runs = [
-        task
-        for task in _workflow_tasks(current_workflow)
-        if task.state == TaskState.ERROR
-    ]
+    failed_runs = runtime_tasks(current_workflow, state=TaskState.ERROR)
     if len(failed_runs) != 1:
         raise NonRetryableTaskError(
             "Manual retry requires exactly one current failed task run"
@@ -138,10 +157,6 @@ def retry_failed_task(
         raise NonRetryableTaskError(
             "Only failed Service Tasks and Script Tasks can retry"
         )
-    checkpoint = failed_task.internal_data.get("m8f_manual_retry_checkpoint")
-    if not isinstance(checkpoint, str):
-        raise UnknownTaskRunError("The task run has no pre-execution retry checkpoint")
-
     definition = process_instance.bpmn_process_definition
     if definition is None or definition.source_bpmn_xml is None:
         raise UnknownTaskRunError("The pinned BPMN definition is unavailable")
@@ -166,6 +181,9 @@ def retry_failed_task(
             f"Task run {canonical_task_run_id!r} has reached its manual retry limit "
             f"of {maximum}"
         )
+    checkpoint = failed_task.internal_data.get(MANUAL_RETRY_CHECKPOINT_KEY)
+    if not isinstance(checkpoint, str):
+        raise UnknownTaskRunError("The task run has no pre-execution retry checkpoint")
 
     timestamp = _resolve_timestamp(retried_at).astimezone(UTC)
     attempt = TaskRetryAttemptModel(
@@ -189,20 +207,30 @@ def retry_failed_task(
         tenant_id=tenant_id,
         process_instance_id=process_instance_id,
     )
+    record_process_instance_event(
+        session,
+        tenant_id=tenant_id,
+        process_instance_id=process_instance_id,
+        event_type=ProcessLifecycleEventType.process_instance_retried,
+        occurred_at=timestamp,
+        user_id=user_id,
+    )
     failure: Exception | None = None
     workflow: Any | None = None
-    try:
-        from m8flow_core.services.workflow_runtime import (
-            _apply_metadata_to_workflow,
-            _load_process_instance_metadata_payload,
-            _materialize_ready_manual_tasks,
-            _persist_workflow_state,
-            _run_workflow_with_service_task_failure_handling,
-            _service_task_execution_context,
-            _sync_inactive_work_items,
-            _update_process_instance_status_from_workflow,
-        )
+    from m8flow_core.services.workflow_runtime import (
+        _apply_metadata_to_workflow,
+        _failed_task,
+        _load_process_instance_metadata_payload,
+        _materialize_ready_manual_tasks,
+        _persist_workflow_state,
+        _run_workflow_with_service_task_failure_handling,
+        _service_task_execution_context,
+        _sync_inactive_work_items,
+        _transition_process_instance_to_error_for_failed_workflow_task,
+        _update_process_instance_status_from_workflow,
+    )
 
+    try:
         workflow = _restore_workflow(
             checkpoint,
             data_store_session=session,
@@ -212,38 +240,67 @@ def retry_failed_task(
                 process_definition_id=process_instance.bpmn_process_definition_id,
             ),
         )
-        metadata = _load_process_instance_metadata_payload(
-            session, tenant_id=tenant_id, process_instance_id=process_instance_id
-        )
-        _apply_metadata_to_workflow(workflow, metadata)
-        _run_workflow_with_service_task_failure_handling(
-            session,
-            tenant_id=tenant_id,
-            process_instance=process_instance,
-            workflow=workflow,
-            occurred_at=timestamp,
-        )
-        _persist_workflow_state(
-            session, process_instance, workflow, occurred_at=timestamp
-        )
-        _sync_inactive_work_items(
-            session,
-            process_instance=process_instance,
-            workflow=workflow,
-            occurred_at=timestamp,
-        )
-        _materialize_ready_manual_tasks(
-            session,
-            process_instance=process_instance,
-            workflow=workflow,
-            occurred_at=timestamp,
-        )
-        _update_process_instance_status_from_workflow(
-            process_instance, workflow, occurred_at=timestamp
-        )
+    except SQLAlchemyError:
+        raise
     except Exception as exc:
+        # A malformed or incompatible checkpoint consumes an attempt, but
+        # failures during later database or workflow persistence must escape.
         failure = exc
-        if workflow is not None:
+
+    if workflow is not None:
+        try:
+            metadata = _load_process_instance_metadata_payload(
+                session, tenant_id=tenant_id, process_instance_id=process_instance_id
+            )
+            _apply_metadata_to_workflow(workflow, metadata)
+            _run_workflow_with_service_task_failure_handling(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+                workflow=workflow,
+                occurred_at=timestamp,
+            )
+            _persist_workflow_state(
+                session, process_instance, workflow, occurred_at=timestamp
+            )
+            _sync_inactive_work_items(
+                session,
+                process_instance=process_instance,
+                workflow=workflow,
+                occurred_at=timestamp,
+            )
+            _materialize_ready_manual_tasks(
+                session,
+                process_instance=process_instance,
+                workflow=workflow,
+                occurred_at=timestamp,
+            )
+            _update_process_instance_status_from_workflow(
+                process_instance, workflow, occurred_at=timestamp
+            )
+        except (
+            WorkflowTaskException,
+            ServiceTaskExecutionError,
+            CompensationExecutionError,
+            DataStoreConflictError,
+            DataStoreExecutionError,
+        ) as exc:
+            failure = exc
+            if (
+                isinstance(exc, WorkflowTaskException)
+                and process_instance.status != ProcessInstanceStatus.error.value
+            ):
+                failed_task = _failed_task(workflow, exc)
+                _transition_process_instance_to_error_for_failed_workflow_task(
+                    session,
+                    tenant_id=tenant_id,
+                    process_instance=process_instance,
+                    workflow=workflow,
+                    occurred_at=timestamp,
+                    failed_task_guid=(
+                        str(failed_task.id) if failed_task is not None else None
+                    ),
+                )
             try:
                 retried_task = runtime_task(workflow, task_run_uuid)
             except (KeyError, NotFoundError):
@@ -254,11 +311,13 @@ def retry_failed_task(
                 # run; attribute the ledger outcome to the selected task run.
                 if retried_task.state == TaskState.COMPLETED:
                     failure = None
+
+    if failure is not None:
         process_instance.status = ProcessInstanceStatus.error.value
         process_instance.ended_at = timestamp
         process_instance.updated_at = timestamp
 
-    attempt.finished_at = datetime.now(UTC)
+    attempt.finished_at = timestamp
     if failure is None:
         attempt.outcome = "succeeded"
     else:
@@ -270,18 +329,3 @@ def retry_failed_task(
 
 
 __all__ = ["DEFAULT_MANUAL_RETRIES", "retry_failed_task"]
-
-
-def _workflow_tasks(workflow: Any) -> list[Any]:
-    """Return task runs nested under loop and subprocess activities too."""
-    tasks: dict[UUID, Any] = {}
-    scopes = [workflow, *workflow.subprocesses.values()]
-    for scope in scopes:
-        pending = [scope.task_tree]
-        while pending:
-            task = pending.pop()
-            if task.id in tasks:
-                continue
-            tasks[task.id] = task
-            pending.extend(task.children)
-    return list(tasks.values())

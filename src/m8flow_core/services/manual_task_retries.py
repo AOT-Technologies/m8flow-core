@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from functools import lru_cache
 
 from defusedxml import ElementTree
 
@@ -16,23 +16,30 @@ from m8flow_core.errors import ValidationError
 
 M8FLOW_BPMN_NAMESPACE = "urn:m8flow:bpmn:extensions"
 DEFAULT_MANUAL_RETRIES = 3
+MANUAL_RETRY_CHECKPOINT_KEY = "m8f_manual_retry_checkpoint"
 _BPMN_NAMESPACE = "http://www.omg.org/spec/BPMN/20100524/MODEL"
 _RETRYABLE_TASKS = {"serviceTask", "scriptTask"}
 _INTEGER = re.compile(r"[0-9]+\Z")
 
 
-def manual_retry_limits(source_bpmn_xml: str | bytes) -> dict[str, int]:
-    """Validate and return per-BPMN-task manual retry overrides."""
+@lru_cache(maxsize=256)
+def _manual_retry_policy(
+    source_bpmn_xml: str | bytes,
+) -> tuple[frozenset[str], tuple[tuple[str, int], ...]]:
+    """Parse a pinned BPMN retry policy once, with bounded process memory."""
     try:
         root = ElementTree.fromstring(source_bpmn_xml)
     except Exception as exc:
         raise ValidationError(f"BPMN XML is not parseable: {exc}") from exc
+    retryable_task_ids: set[str] = set()
     limits: dict[str, int] = {}
     for task in root.iter():
         if not isinstance(task.tag, str):
             continue
         kind = task.tag.rsplit("}", 1)[-1]
         task_id = task.get("id")
+        if kind in _RETRYABLE_TASKS and task_id:
+            retryable_task_ids.add(task_id)
         extension = task.find(f"{{{_BPMN_NAMESPACE}}}extensionElements")
         if extension is None:
             continue
@@ -65,7 +72,13 @@ def manual_retry_limits(source_bpmn_xml: str | bytes) -> dict[str, int]:
             ) from exc
         if task_id:
             limits[task_id] = retry_limit
-    return limits
+    return frozenset(retryable_task_ids), tuple(limits.items())
+
+
+def manual_retry_limits(source_bpmn_xml: str | bytes) -> dict[str, int]:
+    """Validate and return per-BPMN-task manual retry overrides."""
+    _, limits = _manual_retry_policy(source_bpmn_xml)
+    return dict(limits)
 
 
 def validate_manual_retry_bpmn(source_bpmn_xml: str | bytes) -> None:
@@ -74,25 +87,24 @@ def validate_manual_retry_bpmn(source_bpmn_xml: str | bytes) -> None:
 
 
 def retryable_bpmn_task_ids(source_bpmn_xml: str | bytes) -> frozenset[str]:
-    try:
-        root = ElementTree.fromstring(source_bpmn_xml)
-    except Exception as exc:
-        raise ValidationError(f"Invalid BPMN XML: {exc}") from exc
-    return frozenset(
-        task_id
-        for task in root.iter()
-        if isinstance(task.tag, str)
-        and task.tag.rsplit("}", 1)[-1] in _RETRYABLE_TASKS
-        and (task_id := task.get("id")) is not None
-    )
+    """Return retryable tasks, reusing the bounded cache for pinned BPMN."""
+    retryable_task_ids, _ = _manual_retry_policy(source_bpmn_xml)
+    return retryable_task_ids
+
+
+def manual_retry_task_limits(source_bpmn_xml: str | bytes) -> dict[str, int]:
+    """Return effective limits for retryable tasks, including the default."""
+    retryable_task_ids, overrides = _manual_retry_policy(source_bpmn_xml)
+    override_by_task = dict(overrides)
+    return {
+        task_id: override_by_task.get(task_id, DEFAULT_MANUAL_RETRIES)
+        for task_id in retryable_task_ids
+    }
 
 
 def manual_retry_limit_for_task(
     source_bpmn_xml: str | bytes,
     task_id: str,
-    *,
-    task_definition: Mapping[str, object] | None = None,
 ) -> int:
     """Resolve an override from pinned BPMN, defaulting when it is absent."""
-    del task_definition  # The source XML is the authoritative pinned definition.
     return manual_retry_limits(source_bpmn_xml).get(task_id, DEFAULT_MANUAL_RETRIES)

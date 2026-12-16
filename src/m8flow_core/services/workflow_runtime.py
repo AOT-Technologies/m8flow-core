@@ -109,7 +109,10 @@ from m8flow_core.services.event_subprocess_runtime import (
 from m8flow_core.services.lane_assignment import (
     assign_work_item_potential_owners,
 )
-from m8flow_core.services.manual_task_retries import retryable_bpmn_task_ids
+from m8flow_core.services.manual_task_retries import (
+    MANUAL_RETRY_CHECKPOINT_KEY,
+    manual_retry_task_limits,
+)
 from m8flow_core.services.message_model import read_message_catches
 from m8flow_core.services.message_registry import (
     _key_digest,
@@ -1056,13 +1059,31 @@ def advance_process_instance_workflow(
             failed_task_guid=str(completed_task.id),
         )
         raise
-    _run_workflow_with_service_task_failure_handling(
-        session,
-        tenant_id=tenant_id,
-        process_instance=process_instance,
-        workflow=workflow,
-        occurred_at=occurred_at,
-    )
+    try:
+        _run_workflow_with_service_task_failure_handling(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+        )
+    except WorkflowTaskException as exc:
+        # Unlike initialization, a normal task advance has no outer recovery
+        # handler. Persist script failures here so the failed run and its retry
+        # checkpoint survive the exception returned to the caller.
+        if process_instance.status != ProcessInstanceStatus.error.value:
+            failed_task = _failed_task(workflow, exc)
+            _transition_process_instance_to_error_for_failed_workflow_task(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+                workflow=workflow,
+                occurred_at=occurred_at,
+                failed_task_guid=(
+                    str(failed_task.id) if failed_task is not None else None
+                ),
+            )
+        raise
 
     _persist_workflow_state(
         session,
@@ -1701,20 +1722,21 @@ def _run_workflow_with_service_task_failure_handling(
     bind_signal_runtime(session, process_instance, workflow, occurred_at)
     bind_fact_runtime(session, process_instance, workflow, occurred_at)
     try:
+        source_bpmn = (
+            process_instance.bpmn_process_definition.source_bpmn_xml
+            if process_instance.bpmn_process_definition is not None
+            else None
+        )
+        retry_limits = (
+            manual_retry_task_limits(source_bpmn) if source_bpmn is not None else {}
+        )
         if comp := coordinator(workflow):
-            comp.run()
+            comp.run(
+                retry_limits=retry_limits,
+                checkpoint_factory=lambda: _serialize_runtime_workflow(workflow),
+            )
         else:
-            source_bpmn = (
-                process_instance.bpmn_process_definition.source_bpmn_xml
-                if process_instance.bpmn_process_definition is not None
-                else None
-            )
-            retryable_ids = (
-                retryable_bpmn_task_ids(source_bpmn)
-                if source_bpmn is not None
-                else frozenset()
-            )
-            _run_all_catching_bpmn_errors(workflow, retryable_ids)
+            _run_all_catching_bpmn_errors(workflow, retry_limits)
     except (
         ServiceTaskExecutionError,
         CompensationExecutionError,
@@ -1760,7 +1782,7 @@ def _run_workflow_with_service_task_failure_handling(
 
 
 def _run_all_catching_bpmn_errors(
-    workflow: BpmnWorkflow, retryable_ids: frozenset[str] = frozenset()
+    workflow: BpmnWorkflow, retry_limits: Mapping[str, int] | None = None
 ) -> None:
     """Run the workflow, handing BPMN errors raised by task code to a catcher.
 
@@ -1786,16 +1808,27 @@ def _run_all_catching_bpmn_errors(
         if task is None and use_last_task:
             task = workflow.get_next_task(workflow.task_tree, task_filter=task_filter)
         task_bpmn_id = getattr(task.task_spec, "bpmn_id", None) if task else None
+        if task is not None:
+            # A process-level retry can re-run a task that still carries the
+            # checkpoint from its earlier failure. Drop it before serializing
+            # the next pre-run image to prevent recursive snapshot growth.
+            task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
         checkpoint = (
             _serialize_runtime_workflow(workflow)
-            if task is not None and task_bpmn_id in retryable_ids
+            if task is not None
+            and retry_limits is not None
+            and isinstance(task_bpmn_id, str)
+            and retry_limits.get(task_bpmn_id, 0) > 0
             else None
         )
+        if task is None:
+            workflow.update_waiting_tasks()
+            return None
         try:
-            return cast(bool | None, original_run_next(use_last_task, halt_on_manual))
+            return cast(bool | None, task.run())
         except Exception:
-            if checkpoint is not None and task is not None:
-                task.internal_data["m8f_manual_retry_checkpoint"] = checkpoint
+            if checkpoint is not None:
+                task.internal_data[MANUAL_RETRY_CHECKPOINT_KEY] = checkpoint
             raise
 
     setattr(  # noqa: B010 - temporary per-run wrapper captures task checkpoints
@@ -1834,6 +1867,7 @@ def _throw_bpmn_error_from_task_code(workflow: BpmnWorkflow, exc: Exception) -> 
     catcher = _nearest_error_catcher(failed, code)
     if catcher is None:
         return False
+    failed.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
     # Spiff marked the task ERROR. Put it back to running so the interrupting
     # boundary cancels it, as it would any activity it interrupts.
     failed._set_state(TaskState.STARTED)
@@ -1967,11 +2001,11 @@ def _transition_process_instance_to_error_for_failed_workflow_task(
     failed_task_guid: str | None = None,
     recovery_only: bool = False,
 ) -> None:
-    errored_service_tasks = _errored_service_tasks(workflow)
-    if has_data_stores(workflow):
-        errored_service_tasks = runtime_tasks(workflow, state=TaskState.ERROR)
-    if failed_task_guid is None and errored_service_tasks:
-        failed_task_guid = str(errored_service_tasks[0].id)
+    errored_tasks = _errored_service_tasks(workflow)
+    if has_data_stores(workflow) or coordinator(workflow) is not None:
+        errored_tasks = runtime_tasks(workflow, state=TaskState.ERROR)
+    if failed_task_guid is None and errored_tasks:
+        failed_task_guid = str(errored_tasks[0].id)
 
     if recovery_only:
         _persist_workflow_recovery_state(

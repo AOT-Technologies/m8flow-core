@@ -27,7 +27,8 @@ from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
-from m8flow_core.services.workflow_runtime import _restore_workflow
+from m8flow_core.services.manual_task_retries import MANUAL_RETRY_CHECKPOINT_KEY
+from m8flow_core.services.workflow_runtime import _restore_workflow, runtime_tasks
 
 _NS = (
     'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
@@ -189,6 +190,10 @@ def _assert_caught(process_instance: ProcessInstanceModel) -> dict[str, object]:
     workflow = _restore_workflow(process_instance.workflow_state_json)
     assert workflow.data.get("error_caught") is True
     assert "normal_path" not in workflow.data
+    assert not any(
+        MANUAL_RETRY_CHECKPOINT_KEY in task.internal_data
+        for task in runtime_tasks(workflow)
+    )
     work = [t for t in workflow.get_tasks() if t.task_spec.name == "Work"]
     assert [t.state for t in work] == [TaskState.CANCELLED]
     return workflow.data

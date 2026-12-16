@@ -95,8 +95,11 @@ registry.register_connector(DemoConnector())
 
 The request carries the evaluated `parameters`, the `task_data`, and a
 `context` with the tenant ID, process instance ID, and task details. The
-`payload` you return must be JSON-serializable. The library stores it in the
-BPMN result variable.
+`context.task_guid` is stable for that task run across workflow retries and
+can serve as an idempotency key. Connector work can be repeated if an external
+side effect succeeds before a later failure, so make operations idempotent or
+deduplicate by this key. The `payload` you return must be JSON-serializable;
+the library stores it in the BPMN result variable.
 
 To report a failure, raise an exception. The library surfaces it to your
 caller as `ServiceTaskExecutionError`.

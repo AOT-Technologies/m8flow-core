@@ -12,9 +12,20 @@ that task run, so completed upstream work is not run again. On success, the
 instance continues to its next wait point or completion. On failure, it stays
 in `error`; the failed attempt and its details are stored in
 `task_retry_attempt`.
+Service Tasks and Script Tasks in compensation handlers use the same retry
+checkpoint and can be retried by their task-run UUID.
+
+Retrying a Service Task can repeat an external side effect if the connector
+completed it before reporting a failure. Make connector operations idempotent
+or deduplicate them with `request.context.task_guid`, which is stable for the
+same task run across retries.
 
 The target is a task-run UUID, not a BPMN task ID. Read `task_guid` from the
 instance's `task_failed` event and pass it with the instance ID:
+
+When a Script Task fails after a human task is completed, core persists the
+advanced workflow state and `task_failed` event before returning the failure.
+The event identifies the Script Task run that can be retried.
 
 ```python
 from m8flow_core import api
@@ -34,7 +45,9 @@ instance = api.execute_command(
 tenant-scoped RBAC and should authorize this operation against the same
 process instance before dispatch. Core also checks tenant membership, instance
 state, current task state and type, and the retry limit. Keep compensation
-retry on the existing process retry permission and operation.
+orchestration retry on the existing process retry permission and operation.
+For an individual failed Service Task or Script Task inside a compensation
+handler, use this task retry command.
 
 The default allowance is three additional attempts for each task run. A
 Service Task or Script Task can set its own value in the pinned BPMN model:
@@ -53,6 +66,8 @@ disables manual retry. Each loop or multi-instance execution has a separate
 task-run ID and allowance. Rejected requests do not consume an attempt. Once
 core accepts a request, it reserves an attempt before restoring and running the
 checkpoint, including when that work fails before the task is re-run.
+Each accepted attempt also records the `process_instance_retried` lifecycle
+event; a failed retry is followed by the task and process failure events.
 
 The operation uses the caller's transaction. Commit a captured failed result
 to retain its attempt history; rolling back the caller's transaction discards

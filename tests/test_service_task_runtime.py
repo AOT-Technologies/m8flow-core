@@ -13,7 +13,8 @@ from threading import Event, Lock
 
 import pytest
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import select
+from sqlalchemy import event, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
@@ -1031,6 +1032,10 @@ def test_retry_process_instance_reruns_failed_service_task(
 
     restored_workflow = _restore_workflow(retried_process_instance.workflow_state_json)
     assert restored_workflow.get_tasks(state=TaskState.ERROR) == []
+    assert all(
+        "m8f_manual_retry_checkpoint" not in task.internal_data
+        for task in restored_workflow.get_tasks()
+    )
 
 
 def test_retry_failed_task_uses_same_instance_and_records_attempt(
@@ -1039,6 +1044,16 @@ def test_retry_failed_task_uses_same_instance_and_records_attempt(
     tenant, user = _seed_tenant_and_admin(session)
     connector = DemoServiceTaskConnector(fail_operation_id="demo/PrepareReview")
     registry = api.ServiceTaskRegistry(connectors=(connector,))
+    request_task_guids: list[str | None] = []
+    execute_connector = connector.execute
+
+    def record_task_guid(request: api.ServiceTaskRequest) -> api.ServiceTaskResult:
+        request_task_guids.append(
+            request.context.task_guid if request.context is not None else None
+        )
+        return execute_connector(request)
+
+    connector.execute = record_task_guid  # type: ignore[method-assign]
     bpmn_xml = SERVICE_TASK_RUNTIME_BPMN_PATH.read_text(encoding="utf-8")
     bpmn_xml = bpmn_xml.replace(
         'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"',
@@ -1141,6 +1156,12 @@ def test_retry_failed_task_uses_same_instance_and_records_attempt(
     pending = api.execute_query(
         session, api.GetPendingTasksQuery(tenant_id=tenant.id, user_id=user.id)
     )
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
     assert retried.id == process_instance.id
     assert retried.bpmn_process_definition_id == definition.id
     assert retried.status == api.ProcessInstanceStatus.user_input_required
@@ -1149,10 +1170,22 @@ def test_retry_failed_task_uses_same_instance_and_records_attempt(
         "demo/FinalizeReview",
         "demo/PrepareReview",
     ]
+    assert request_task_guids[-2:] == [str(failed_task.id), str(failed_task.id)]
     assert len(attempts) == 1
     assert attempts[0].attempt_number == 1
     assert attempts[0].outcome == "succeeded"
     assert attempts[0].request_metadata == {"request_id": "retry-1"}
+    assert attempts[0].finished_at == datetime.fromtimestamp(30, UTC)
+    assert attempts[0].started_at == attempts[0].finished_at
+    retried_events = [
+        event
+        for event in events
+        if event.event_type
+        == api.ProcessLifecycleEventType.process_instance_retried.value
+    ]
+    assert len(retried_events) == 1
+    assert retried_events[0].user_id == user.id
+    assert retried_events[0].occurred_at == datetime.fromtimestamp(30, UTC)
     assert "manualRetries" in definition.source_bpmn_xml
 
 
@@ -1217,13 +1250,23 @@ def test_failed_manual_retry_consumes_attempt_and_preserves_failure_events(
     assert len(attempts) == 1
     assert attempts[0].outcome == "failed"
     assert "demo/PrepareReview" in attempts[0].failure_message
+    assert attempts[0].finished_at == datetime.fromtimestamp(30, UTC)
+    assert attempts[0].started_at == attempts[0].finished_at
+    retried_events = [
+        event
+        for event in events
+        if event.event_type
+        == api.ProcessLifecycleEventType.process_instance_retried.value
+    ]
+    assert len(retried_events) == 1
+    assert retried_events[0].user_id == user.id
     assert [event.event_type for event in events].count(
         api.TaskEventType.task_failed.value
     ) == 2
 
 
 def test_manual_retry_rejects_non_retryable_task_without_reserving_attempt(
-    session: Session,
+    session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tenant, user = _seed_tenant_and_admin(session)
     connector = DemoServiceTaskConnector()
@@ -1258,6 +1301,38 @@ def test_manual_retry_rejects_non_retryable_task_without_reserving_attempt(
     )
     workflow = _restore_workflow(process_instance.workflow_state_json)
     waiting_task = workflow.get_tasks(state=TaskState.READY, manual=True)[0]
+
+    import m8flow_core.services.task_retries as task_retry_service
+
+    lock_updates: list[str] = []
+
+    def track_instance_lock(connection, cursor, statement, parameters, context, many):
+        if statement.lstrip().lower().startswith("update process_instance"):
+            lock_updates.append(statement)
+
+    def deny_retry(*args, **kwargs):
+        raise api.AuthorizationError("retry permission denied")
+
+    engine = session.get_bind()
+    event.listen(engine, "before_cursor_execute", track_instance_lock)
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setattr(
+                task_retry_service, "require_command_authorization", deny_retry
+            )
+            with pytest.raises(api.AuthorizationError, match="permission denied"):
+                api.execute_command(
+                    session,
+                    api.RetryFailedTaskCommand(
+                        tenant_id=tenant.id,
+                        process_instance_id=process_instance.id,
+                        task_run_id=str(waiting_task.id),
+                        user_id=user.id,
+                    ),
+                )
+    finally:
+        event.remove(engine, "before_cursor_execute", track_instance_lock)
+    assert lock_updates == []
 
     with pytest.raises(api.NonRetryableTaskError):
         api.execute_command(
@@ -1401,7 +1476,10 @@ def test_concurrent_manual_retries_are_serialized_and_limited(session: Session) 
 
 @pytest.mark.parametrize(("retry_limit", "allowed_attempts"), [("0", 0), (None, 3)])
 def test_manual_retry_zero_and_default_limits_are_enforced(
-    session: Session, retry_limit: str | None, allowed_attempts: int
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    retry_limit: str | None,
+    allowed_attempts: int,
 ) -> None:
     tenant, user = _seed_tenant_and_admin(session)
     connector = DemoServiceTaskConnector(fail_operation_id="demo/PrepareReview")
@@ -1428,6 +1506,21 @@ def test_manual_retry_zero_and_default_limits_are_enforced(
                 source_bpmn_xml=bpmn_xml,
             ),
         )
+        from m8flow_core.services import workflow_runtime
+
+        serialize_workflow = workflow_runtime._serialize_runtime_workflow
+        serialized_snapshots = 0
+
+        def count_serialized_snapshots(workflow):
+            nonlocal serialized_snapshots
+            serialized_snapshots += 1
+            return serialize_workflow(workflow)
+
+        monkeypatch.setattr(
+            workflow_runtime,
+            "_serialize_runtime_workflow",
+            count_serialized_snapshots,
+        )
         with pytest.raises(api.ServiceTaskExecutionError):
             api.execute_command(
                 session,
@@ -1438,6 +1531,7 @@ def test_manual_retry_zero_and_default_limits_are_enforced(
                     submission_metadata={"submission_message": "retry limit"},
                 ),
             )
+        assert serialized_snapshots == (1 if retry_limit == "0" else 2)
         process_instance = api.execute_query(
             session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
         )[0]
@@ -1681,6 +1775,62 @@ def test_failed_script_task_can_be_manually_retried(
         process_instance_id=process_instance.id,
         user_id=user.id,
     )
+    with pytest.raises(api.InvalidStateError, match="RetryFailedTaskCommand"):
+        api.execute_command(
+            session,
+            api.RetryProcessInstanceCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                user_id=user.id,
+            ),
+        )
+    with pytest.raises(api.InvalidStateError, match="RetryFailedTaskCommand"):
+        api.execute_command(
+            session,
+            api.ScheduleProcessInstanceRetryCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                user_id=user.id,
+                retry_at=datetime.now(UTC),
+            ),
+        )
+    assert session.scalar(
+        select(SchedulerJobModel.id).where(
+            SchedulerJobModel.process_instance_id == process_instance.id,
+            SchedulerJobModel.job_type == "process_retry",
+        )
+    ) is None
+    legacy_due_at = datetime.now(UTC)
+    session.add(
+        SchedulerJobModel(
+            m8f_tenant_id=tenant.id,
+            job_key=f"process_retry|pi:{process_instance.id}",
+            job_type="process_retry",
+            process_instance_id=process_instance.id,
+            run_at=legacy_due_at,
+            payload_json={"requested_by_user_id": user.id},
+            updated_at=legacy_due_at,
+            created_at=legacy_due_at,
+        )
+    )
+    session.flush()
+    assert api.run_due_scheduler_jobs(session, now=legacy_due_at) == 1
+    assert session.scalar(
+        select(SchedulerJobModel.id).where(
+            SchedulerJobModel.process_instance_id == process_instance.id,
+            SchedulerJobModel.job_type == "process_retry",
+        )
+    ) is None
+    assert process_instance.status == api.ProcessInstanceStatus.error
+    retry_events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    assert [event.event_type for event in retry_events] == [
+        event.event_type for event in failure_events
+    ] + [api.ProcessLifecycleEventType.process_instance_error.value]
     import m8flow_core.services.task_retries as task_retry_service
 
     restore_workflow = task_retry_service._restore_workflow
@@ -1851,6 +2001,357 @@ def test_failed_script_task_retry_can_succeed_and_advance_process(
     assert attempt.attempt_number == 1
 
 
+def test_script_failure_after_manual_task_completion_is_retryable(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from m8flow_core.services.workflow_runtime import runtime_tasks
+
+    tenant, user = _seed_tenant_and_admin(session)
+    source = """<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:m8flow="urn:m8flow:bpmn:extensions">
+      <bpmn:process id="retry_after_manual_task" isExecutable="true">
+        <bpmn:laneSet><bpmn:lane id="reviewLane" name="Review">
+          <bpmn:flowNodeRef>review</bpmn:flowNodeRef>
+        </bpmn:lane></bpmn:laneSet>
+        <bpmn:startEvent id="start"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review"/>
+        <bpmn:userTask id="review" name="Review"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="script"/>
+        <bpmn:scriptTask id="script"><bpmn:extensionElements>
+          <m8flow:manualRetries>1</m8flow:manualRetries>
+        </bpmn:extensionElements>
+          <bpmn:script>script_succeeded = True</bpmn:script>
+        </bpmn:scriptTask>
+        <bpmn:sequenceFlow id="f3" sourceRef="script" targetRef="end"/>
+        <bpmn:endEvent id="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="retry-script-after-manual-task",
+            user_id=user.id,
+            source_bpmn_xml=source,
+            properties_json={"lane_owners": {"Review": [user.username]}},
+        ),
+    )
+    process_instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+        ),
+    )
+    pending = api.execute_query(
+        session, api.GetPendingTasksQuery(tenant_id=tenant.id, user_id=user.id)
+    )
+    assert len(pending) == 1
+    api.execute_command(
+        session,
+        api.ClaimTaskCommand(
+            tenant_id=tenant.id, work_item_id=pending[0].id, user_id=user.id
+        ),
+    )
+
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    calls = 0
+
+    def fail_first_execution(script_engine, task, script, external_context=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise script_engine.create_task_exec_exception(
+                task, script, RuntimeError("downstream script failed")
+            )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_first_execution)
+    with pytest.raises(Exception, match="downstream script failed"):
+        api.execute_command(
+            session,
+            api.CompleteTaskCommand(
+                tenant_id=tenant.id,
+                work_item_id=pending[0].id,
+                user_id=user.id,
+            ),
+        )
+
+    failed_instance = api.execute_query(
+        session,
+        api.GetProcessInstanceQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    failed_workflow = _restore_workflow(failed_instance.workflow_state_json)
+    failed_script = next(
+        task
+        for task in runtime_tasks(failed_workflow, state=TaskState.ERROR)
+        if task.task_spec.bpmn_id == "script"
+    )
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    assert failed_instance.status == api.ProcessInstanceStatus.error
+    assert [event.event_type for event in events] == [
+        api.ProcessLifecycleEventType.process_instance_created.value,
+        api.TaskEventType.task_completed.value,
+        api.TaskEventType.task_failed.value,
+        api.ProcessLifecycleEventType.process_instance_error.value,
+    ]
+    assert [
+        event.task_guid
+        for event in events
+        if event.event_type == api.TaskEventType.task_failed.value
+    ] == [str(failed_script.id)]
+    assert any(
+        task.task_spec.bpmn_id == "review" and task.state == TaskState.COMPLETED
+        for task in runtime_tasks(failed_workflow)
+    )
+
+    retried = api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id=tenant.id,
+            process_instance_id=process_instance.id,
+            task_run_id=str(failed_script.id),
+            user_id=user.id,
+        ),
+    )
+    retried_workflow = _restore_workflow(retried.workflow_state_json)
+    assert retried.status == api.ProcessInstanceStatus.complete
+    assert retried_workflow.data["script_succeeded"] is True
+    assert calls == 2
+
+
+def test_script_task_retry_failure_is_persisted_for_another_attempt(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    source = """<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:m8flow="urn:m8flow:bpmn:extensions">
+      <bpmn:process id="script_retry_repeated_failure" isExecutable="true">
+        <bpmn:startEvent id="start"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="script"/>
+        <bpmn:scriptTask id="script"><bpmn:extensionElements>
+          <m8flow:manualRetries>2</m8flow:manualRetries>
+        </bpmn:extensionElements>
+          <bpmn:script>script_run_count = script_run_count + 1</bpmn:script>
+        </bpmn:scriptTask>
+        <bpmn:sequenceFlow id="f2" sourceRef="script" targetRef="end"/>
+        <bpmn:endEvent id="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="script-task-manual-retry-repeated-failure",
+            user_id=user.id,
+            source_bpmn_xml=source,
+        ),
+    )
+
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    calls = 0
+
+    def fail_twice(script_engine, task, script, external_context=None):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise script_engine.create_task_exec_exception(
+                task, script, RuntimeError(f"script run {calls} failed")
+            )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_twice)
+    with pytest.raises(Exception, match="script run 1 failed"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                submission_metadata={"script_run_count": 0},
+            ),
+        )
+
+    process_instance = api.execute_query(
+        session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+    )[0]
+    workflow = _restore_workflow(process_instance.workflow_state_json)
+    failed_task = workflow.get_tasks(state=TaskState.ERROR)[0]
+    api.error_process_instance(
+        session,
+        tenant_id=tenant.id,
+        process_instance_id=process_instance.id,
+        user_id=user.id,
+    )
+
+    first_retry = api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id=tenant.id,
+            process_instance_id=process_instance.id,
+            task_run_id=str(failed_task.id),
+            user_id=user.id,
+        ),
+    )
+    failed_retry_workflow = _restore_workflow(first_retry.workflow_state_json)
+    assert first_retry.status == api.ProcessInstanceStatus.error
+    retried_failed_task = failed_retry_workflow.get_tasks(state=TaskState.ERROR)[0]
+    assert retried_failed_task.id == failed_task.id
+    assert failed_retry_workflow.data["script_run_count"] == 0
+    events_after_failure = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    failed_event_guids = [
+        event.task_guid
+        for event in events_after_failure
+        if event.event_type == api.TaskEventType.task_failed.value
+    ]
+    assert failed_event_guids == [str(failed_task.id), str(failed_task.id)]
+
+    second_retry = api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id=tenant.id,
+            process_instance_id=process_instance.id,
+            task_run_id=str(failed_task.id),
+            user_id=user.id,
+        ),
+    )
+    attempts = session.scalars(
+        select(TaskRetryAttemptModel)
+        .where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+            TaskRetryAttemptModel.task_run_id == str(failed_task.id),
+        )
+        .order_by(TaskRetryAttemptModel.attempt_number)
+    ).all()
+    completed_workflow = _restore_workflow(second_retry.workflow_state_json)
+    assert second_retry.status == api.ProcessInstanceStatus.complete
+    assert completed_workflow.data["script_run_count"] == 1
+    assert not completed_workflow.get_tasks(state=TaskState.ERROR)
+    assert [(attempt.attempt_number, attempt.outcome) for attempt in attempts] == [
+        (1, "failed"),
+        (2, "succeeded"),
+    ]
+    assert calls == 3
+
+
+@pytest.mark.parametrize(
+    ("database_error", "expected_exception", "message"),
+    [
+        pytest.param(True, OperationalError, "no such table", id="database-error"),
+        pytest.param(False, RuntimeError, "unexpected runtime bug", id="runtime-bug"),
+    ],
+)
+def test_manual_retry_propagates_unexpected_errors_after_workflow_advance(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    database_error: bool,
+    expected_exception: type[Exception],
+    message: str,
+) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    source = """<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:m8flow="urn:m8flow:bpmn:extensions">
+      <bpmn:process id="script_retry_database_error" isExecutable="true">
+        <bpmn:startEvent id="start"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="script"/>
+        <bpmn:scriptTask id="script"><bpmn:extensionElements>
+          <m8flow:manualRetries>1</m8flow:manualRetries>
+        </bpmn:extensionElements>
+          <bpmn:script>script_succeeded = True</bpmn:script>
+        </bpmn:scriptTask>
+        <bpmn:sequenceFlow id="f2" sourceRef="script" targetRef="end"/>
+        <bpmn:endEvent id="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="script-retry-database-error",
+            user_id=user.id,
+            source_bpmn_xml=source,
+        ),
+    )
+
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    calls = 0
+
+    def fail_once(script_engine, task, script, external_context=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise script_engine.create_task_exec_exception(
+                task, script, RuntimeError("initial script failure")
+            )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_once)
+    with pytest.raises(Exception, match="initial script failure"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+            ),
+        )
+
+    process_instance = api.execute_query(
+        session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+    )[0]
+    failed_task = _restore_workflow(process_instance.workflow_state_json).get_tasks(
+        state=TaskState.ERROR
+    )[0]
+    api.error_process_instance(
+        session,
+        tenant_id=tenant.id,
+        process_instance_id=process_instance.id,
+        user_id=user.id,
+    )
+
+    import m8flow_core.services.workflow_runtime as workflow_runtime
+
+    def fail_database_operation(*args, **kwargs):
+        if database_error:
+            session.execute(text("SELECT * FROM table_that_does_not_exist"))
+        raise RuntimeError("unexpected runtime bug")
+
+    monkeypatch.setattr(
+        workflow_runtime, "_sync_inactive_work_items", fail_database_operation
+    )
+    with pytest.raises(expected_exception, match=message):
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(failed_task.id),
+                user_id=user.id,
+            ),
+        )
+    session.rollback()
+
+
 def test_failed_standard_loop_task_retry_advances_remaining_iterations(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1963,6 +2464,135 @@ def test_failed_standard_loop_task_retry_advances_remaining_iterations(
     assert attempt.outcome == "succeeded"
     assert attempt.attempt_number == 1
     assert calls == 3
+
+
+def test_failed_later_loop_iteration_is_persisted_for_a_second_retry(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from m8flow_core.services.workflow_runtime import runtime_tasks
+
+    tenant, user = _seed_tenant_and_admin(session)
+    source = """<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:m8flow="urn:m8flow:bpmn:extensions">
+      <bpmn:process id="standard_loop_retry_later_failure" isExecutable="true">
+        <bpmn:startEvent id="start"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="script"/>
+        <bpmn:scriptTask id="script"><bpmn:extensionElements>
+          <m8flow:manualRetries>1</m8flow:manualRetries>
+        </bpmn:extensionElements>
+          <bpmn:standardLoopCharacteristics loopMaximum="2"/>
+          <bpmn:script>loop_run_count = loop_run_count + 1</bpmn:script>
+        </bpmn:scriptTask>
+        <bpmn:sequenceFlow id="f2" sourceRef="script" targetRef="end"/>
+        <bpmn:endEvent id="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="standard-loop-task-manual-retry-later-failure",
+            user_id=user.id,
+            source_bpmn_xml=source,
+        ),
+    )
+
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    calls = 0
+
+    def fail_first_and_later_run(script_engine, task, script, external_context=None):
+        nonlocal calls
+        calls += 1
+        if calls in {1, 3}:
+            raise script_engine.create_task_exec_exception(
+                task, script, RuntimeError(f"script run {calls} failed")
+            )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_first_and_later_run)
+    with pytest.raises(Exception, match="script run 1 failed"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                submission_metadata={"loop_run_count": 0},
+            ),
+        )
+
+    process_instance = api.execute_query(
+        session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+    )[0]
+    initial_workflow = _restore_workflow(process_instance.workflow_state_json)
+    initial_failed_task = runtime_tasks(initial_workflow, state=TaskState.ERROR)[0]
+    api.error_process_instance(
+        session,
+        tenant_id=tenant.id,
+        process_instance_id=process_instance.id,
+        user_id=user.id,
+    )
+
+    first_retry = api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id=tenant.id,
+            process_instance_id=process_instance.id,
+            task_run_id=str(initial_failed_task.id),
+            user_id=user.id,
+        ),
+    )
+    first_attempt = session.scalar(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+            TaskRetryAttemptModel.task_run_id == str(initial_failed_task.id),
+        )
+    )
+    workflow_after_retry_failure = _restore_workflow(first_retry.workflow_state_json)
+    later_failed_task = runtime_tasks(
+        workflow_after_retry_failure, state=TaskState.ERROR
+    )[0]
+    assert later_failed_task.id != initial_failed_task.id
+    assert first_retry.status == api.ProcessInstanceStatus.error
+    assert first_attempt is not None
+    assert first_attempt.outcome == "succeeded"
+    assert [
+        event.task_guid
+        for event in api.execute_query(
+            session,
+            api.GetProcessInstanceEventsQuery(
+                tenant_id=tenant.id, process_instance_id=process_instance.id
+            ),
+        )
+        if event.event_type == api.TaskEventType.task_failed.value
+    ][-1] == str(later_failed_task.id)
+
+    second_retry = api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id=tenant.id,
+            process_instance_id=process_instance.id,
+            task_run_id=str(later_failed_task.id),
+            user_id=user.id,
+        ),
+    )
+    second_attempt = session.scalar(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+            TaskRetryAttemptModel.task_run_id == str(later_failed_task.id),
+        )
+    )
+    completed_workflow = _restore_workflow(second_retry.workflow_state_json)
+    assert second_retry.status == api.ProcessInstanceStatus.complete
+    assert second_attempt is not None
+    assert second_attempt.outcome == "succeeded"
+    assert completed_workflow.data["loop_run_count"] == 2
+    assert not runtime_tasks(completed_workflow, state=TaskState.ERROR)
+    assert calls == 4
 
 
 def test_failed_standard_loop_service_task_retry_advances_remaining_iterations(

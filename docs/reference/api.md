@@ -592,6 +592,11 @@ matching command permission before it checks the state transition:
 | `RetryProcessInstanceCommand` | `process.retry` | `error` → `running` | Instances not in `error` |
 | `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete` and `error` instances |
 
+`RetryProcessInstanceCommand` reruns failed Service Tasks and resumes failed
+compensation. For an isolated failed Script Task in a workflow without Data
+Stores or managed messages, it raises `InvalidStateError`; use
+`RetryFailedTaskCommand` with the failed task-run ID instead.
+
 All four also raise:
 
 - `NotFoundError` if the process instance or user doesn't exist.
@@ -620,9 +625,11 @@ executions.
 The command checks tenant membership and the distinct `task.retry` permission
 on the process instance. M8Flow must apply its tenant-scoped RBAC before
 dispatch; grant ordinary task retry separately from `process.retry`, which is
-used by existing process and compensation retry flows. Core checks that the
-instance is in `error`, the selected current run is an errored Service Task or
-Script Task, and that the run has retry allowance left.
+used to retry the process and its compensation orchestration. This command can
+also retry an individual failed Service Task or Script Task inside a
+compensation handler. Core checks that the instance is in `error`, the
+selected current run is an errored Service Task or Script Task, and that the
+run has retry allowance left.
 
 The default is three additional attempts per task run. A task can override it
 in the pinned BPMN definition with
@@ -631,8 +638,9 @@ in the pinned BPMN definition with
 non-negative integer. The command returns the same `ProcessInstanceModel` after
 it reaches the next wait or completion. A failed attempt leaves the instance
 in `error` and stores its failure in `task_retry_attempt`; accepted attempts
-consume allowance even if restoring or running the checkpoint fails. The
-caller owns the transaction and must commit to retain attempt history.
+consume allowance and record `process_instance_retried` even if restoring or
+running the checkpoint fails. The caller owns the transaction and must commit
+to retain attempt history.
 
 Typed rejections are `RetryInstanceStateError`, `NonRetryableTaskError`,
 `UnknownTaskRunError`, and `TaskRetryLimitExceededError`. The operation also
@@ -687,7 +695,9 @@ Raises:
 - `NotFoundError` if the process instance or user doesn't exist.
 - `AuthorizationError` if the user is outside the tenant or lacks the
   `process.retry` permission.
-- `InvalidStateError` if the instance isn't in `error`.
+- `InvalidStateError` if the instance isn't in `error`, or if an isolated
+  failed Script Task cannot be restarted by process retry. Use
+  `RetryFailedTaskCommand` for that task run.
 
 When `run_due_scheduler_jobs` reaches the job, it runs the normal retry on the
 same instance, as described in
@@ -828,6 +838,11 @@ The following names make up the service task extension point:
 | `service_task_registry_scope(registry_or_factory)` | Context manager | Installs a registry for a block of calls |
 | `set_default_service_task_registry_factory(factory)` | Function | Installs a registry factory for the whole process |
 
+`ServiceTaskContext.task_guid` identifies the runtime task run and remains
+stable when that run is retried from a saved workflow checkpoint. Connectors
+can use it as an idempotency key; retries can repeat external effects, so core
+does not provide exactly-once execution for connector calls.
+
 A connector failure reaches the caller as `ServiceTaskExecutionError`.
 Give it an `error_code`, as in
 `ServiceTaskExecutionError(message, error_code="HttpError404")`, to make the
@@ -865,6 +880,7 @@ are the following:
 | `PROCESS_TERMINATE_COMMAND` | `"process.terminate"` | `process_instance` | The instance ID |
 | `TASK_CLAIM_COMMAND` | `"task.claim"` | `task` | The task GUID |
 | `TASK_COMPLETE_COMMAND` | `"task.complete"` | `task` | The task GUID |
+| `TASK_RETRY_COMMAND` | `"task.retry"` | `process_instance` | The instance ID |
 
 For `process.start`, `task.claim`, and `task.complete`, the request also
 carries `metadata`, such as the work item's lane and owner or the process
