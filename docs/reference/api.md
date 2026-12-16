@@ -342,6 +342,10 @@ Raises:
   ambiguous, or the collaboration correlation key is invalid.
 - `NotFoundError` if a selected process ID is outside the executable participants.
 - `InvalidStateError` if a collaboration participant has no matching explicit start.
+- `StartConditionNotMetError` if every start event of the process is conditional
+  and the `submission_metadata` meets none of the conditions. An unset variable
+  counts as false. No instance is created. A condition that fails to evaluate
+  for another reason raises `ValidationError`.
 - `ServiceTaskExecutionError` if the workflow reaches a service task and the
   connector fails.
 - `CallActivityResolutionError` if a called process is missing, ambiguous, or
@@ -440,7 +444,11 @@ Raises:
 
 - `NotFoundError` if the process instance doesn't exist.
 - `InvalidStateError` if the instance is terminal or already initialized.
-- `ValidationError` if the BPMN or DMN fails to parse or validate.
+- `ValidationError` if the BPMN or DMN fails to parse or validate, or a start
+  condition fails to evaluate.
+- `StartConditionNotMetError` if every start event of the process is conditional
+  and the instance's metadata meets none of the conditions. An unset variable
+  counts as false. The instance row stays uninitialized; roll back to discard it.
 - `ServiceTaskExecutionError` if the workflow reaches a service task and the
   connector fails.
 - `CallActivityResolutionError` if a called process is missing, ambiguous, or
@@ -811,8 +819,12 @@ the metadata `conditional_start_event`, `conditional_start_key`, and
 `set_fact(model, name, value, key=None)`; a chain of `MAX_START_DEPTH` (10)
 starts that feed each other is refused as a loop.
 
-Starting a definition by hand whose only start events are conditional raises
-`ValidationError` with `CONDITIONAL_START_ONLY_MESSAGE`. An invalid condition or
+Starting a definition by hand whose only start events are conditional needs
+start data (`submission_metadata`) that meets one of the conditions. Without it,
+`StartConditionNotMetError` is raised and no instance is created. A
+collaboration participant whose only start events are conditional can't be
+started by hand: that raises `ValidationError` with
+`CONDITIONAL_START_ONLY_MESSAGE`. An invalid condition or
 option fails `ImportBpmnProcessDefinitionCommand` with `ValidationError`.
 
 ## Service task hooks
@@ -975,6 +987,7 @@ a built-in exception, so you can catch either:
 BpmnCoreError
 |- ValidationError            (also ValueError)
 |  |- InvalidStateError       (also ValueError)
+|  |- StartConditionNotMetError (also ValueError)
 |  `- CallActivityResolutionError (also ValueError)
 |- AuthorizationError         (also PermissionError)
 |- NotFoundError              (also LookupError)
@@ -998,6 +1011,7 @@ The following table shows when each error is raised:
 | `RetryInstanceStateError` | The instance isn't in `error` | `RetryFailedTaskCommand` |
 | `NonRetryableTaskError` | The selected run isn't the sole current failed Service Task or Script Task | `RetryFailedTaskCommand` |
 | `TaskRetryLimitExceededError` | The run used all configured manual retries | `RetryFailedTaskCommand` |
+| `StartConditionNotMetError` | A conditional-only process is started with data that meets none of its start conditions; no instance is created | Initialize from a definition, or initialize an existing instance's workflow |
 | `CallActivityResolutionError` | A called process is missing, ambiguous, or invalid | Initialize a workflow containing a call activity |
 | `CompensationExecutionError` | A non-connector undo handler failed | Initialize, complete-task, retry, and scheduler calls |
 | `ServiceTaskExecutionError` | A BPMN service task failed in its connector | Initialize, complete-task, retry, and scheduler calls |

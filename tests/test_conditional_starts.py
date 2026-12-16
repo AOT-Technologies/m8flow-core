@@ -641,7 +641,7 @@ def test_a_queued_start_survives_a_restart_and_runs_once(
 # Start shapes
 
 
-def test_manual_start_is_refused_when_only_conditions_start_the_process(
+def test_manual_start_without_data_is_refused_when_only_conditions_start(
     session: Session, user: UserModel
 ) -> None:
     definition = _import(session, user, LOW_STOCK)
@@ -655,6 +655,28 @@ def test_manual_start_is_refused_when_only_conditions_start_the_process(
                 started_at=T0,
             ),
         )
+
+
+def test_manual_start_with_data_meeting_the_condition_starts_beside_the_watcher(
+    session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, LOW_STOCK)
+    api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=TENANT_ID,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            submission_metadata={"stock_level": "10"},
+            started_at=T0,
+        ),
+    )
+    _publish(session, definition.id)
+    _write(session, stock_level=10)
+    _run_jobs(session)
+
+    assert len(_instances(session)) == 2
+    assert len(list(session.scalars(select(WorkItemModel)))) == 2
 
 
 def test_manual_start_works_beside_a_conditional_start(
@@ -944,9 +966,7 @@ def test_a_keyed_fact_source_reply_is_a_snapshot(
     assert len(_instances(session)) == 2
 
 
-def test_a_collaboration_pool_starts_on_its_condition(
-    session: Session, user: UserModel
-) -> None:
+def _supply_collaboration() -> str:
     pool = _bpmn("stock_level &lt; 50")
     retailer = (
         '<bpmn:process id="Process_retailer" isExecutable="true">'
@@ -961,10 +981,13 @@ def test_a_collaboration_pool_starts_on_its_condition(
         '<bpmn:participant id="Participant_supplier" processRef="Process_reorder" />'
         "</bpmn:collaboration>"
     )
-    bpmn_xml = pool.replace(
-        "<bpmn:process ", f"{collaboration}{retailer}<bpmn:process ", 1
-    )
-    definition = _import(session, user, bpmn_xml)
+    return pool.replace("<bpmn:process ", f"{collaboration}{retailer}<bpmn:process ", 1)
+
+
+def test_a_collaboration_pool_starts_on_its_condition(
+    session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, _supply_collaboration())
     _publish(session, definition.id)
     _write(session, stock_level=10)
     _run_jobs(session)
@@ -973,7 +996,26 @@ def test_a_collaboration_pool_starts_on_its_condition(
     assert _instance_data(session, instance)["sku"] == "A1"
 
 
-def test_a_refused_manual_start_leaves_no_instance(
+def test_a_conditional_only_pool_is_refused_by_hand_even_with_data(
+    session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, _supply_collaboration())
+    with pytest.raises(api.ValidationError) as raised:
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=TENANT_ID,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                bpmn_process_id="Process_reorder",
+                submission_metadata={"stock_level": "10"},
+                started_at=T0,
+            ),
+        )
+    assert str(raised.value) == api.CONDITIONAL_START_ONLY_MESSAGE
+
+
+def test_a_manual_start_without_data_leaves_no_instance(
     session: Session, user: UserModel
 ) -> None:
     definition = _import(session, user, LOW_STOCK)
