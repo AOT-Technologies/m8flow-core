@@ -135,6 +135,17 @@ definition ID per process model is initially active for Signal Starts. Later
 imports select the most recently imported version, including when re-importing
 an older version. Previously queued start deliveries retain their captured version.
 
+A host with an independent publish lifecycle can import with
+`activate_signal_starts=False` and call `reconcile_signal_start_definitions`
+with its deployed definition IDs in the same transaction as publication. Use
+an empty collection when taking the model out of service.
+
+Multiple Signal Starts accept any listed signal. Parallel Multiple Starts
+persist one receipt per distinct required signal until all have arrived.
+Start another cycle by broadcasting every required signal again. For the
+M8Flow Designer, the [host sample](https://github.com/AOT-Technologies/m8flow/tree/main/docs/examples/signal-starts)
+includes sender and receiver diagrams for all three variants.
+
 Signal Starts use a dedicated tenant system user as initiator. Put their human
 tasks in lanes if they should be assigned to people. Re-run `ensure_v1_role` for
 existing manager/admin roles to provision the new publication grant.

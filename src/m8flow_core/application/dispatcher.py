@@ -185,6 +185,7 @@ def execute_command(
                 user_id=command.user_id,
                 created_at=command.created_at,
                 updated_at=command.updated_at,
+                activate_signal_starts=command.activate_signal_starts,
             )
         if isinstance(command, InitializeProcessInstanceFromDefinitionCommand):
             return initialize_process_instance_from_definition(
