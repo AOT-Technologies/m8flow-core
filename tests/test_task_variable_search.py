@@ -4,12 +4,12 @@
 
 import pytest
 from sqlalchemy import delete, select
-from tests.test_multi_instance_human_tasks import _flows, _Run
 
 from m8flow_core import api
 from m8flow_core.api import task_variable_search as search
 from m8flow_core.models.task_search_variable import TaskSearchVariableModel
 from m8flow_core.models.work_item import WorkItemModel
+from test_multi_instance_human_tasks import _flows, _Run
 
 
 def test_script_values_and_local_variables_are_indexed_and_backfilled(session):
@@ -437,3 +437,14 @@ def test_committed_backfill_cursor_can_resume_after_a_runtime_write(session):
         second.id: {"process": {"amount": 42}},
     }
     assert search.backfill_page(session, tenant_id=tenant_id, after_id=later_id) is None
+
+
+@pytest.mark.parametrize(
+    "value", ["invalid-date", "2026-08-10T12:00:00", "0001-01-01T00:00:00+01:00"]
+)
+def test_date_predicates_reject_invalid_values(value):
+    field = {"scope": "process", "name": "submitted", "type": "date"}
+    predicate = {**field, "operator": "eq", "value": value}
+
+    with pytest.raises(api.ValidationError, match="Invalid value"):
+        search.validate_search_field(predicate, [field], predicate=True)

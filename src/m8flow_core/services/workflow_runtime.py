@@ -1112,8 +1112,12 @@ def advance_process_instance_workflow(
 
     if searchable:
         snapshot_completion(
-            session, process_instance, workflow, completed_task,
-            {**completed_task_values, **completed_task.data}, set(task_payload or {}),
+            session,
+            process_instance,
+            workflow,
+            completed_task,
+            {**completed_task_values, **completed_task.data},
+            set(task_payload or {}),
         )
 
     _run_workflow_with_service_task_failure_handling(

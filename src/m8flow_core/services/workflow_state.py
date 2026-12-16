@@ -81,7 +81,9 @@ def _sync_searchable_variables(
     from m8flow_core.services.task_variable_search import sync_projection
 
     sync_projection(
-        session, process_instance, workflow,
+        session,
+        process_instance,
+        workflow,
         runtime_tasks(workflow, state=TaskState.READY, manual=True),
     )
 
