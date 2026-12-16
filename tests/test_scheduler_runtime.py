@@ -432,6 +432,46 @@ TIMER_EVENT_SUBPROCESS_BPMN = (
 """
 )
 
+CRON_TIMER_EVENT_SUBPROCESS_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"
+  id="Definitions_Cron_Timer_Event_Subprocess"
+  targetNamespace="http://m8flow.example/timers">
+  <bpmn:process id="Process_cron_timer_event_subprocess" isExecutable="true">
+    <bpmn:startEvent id="StartEvent_1" />
+    <bpmn:sequenceFlow id="Flow_1" sourceRef="StartEvent_1" targetRef="Task_review" />
+    <bpmn:userTask id="Task_review" name="Review Request" />
+    <bpmn:sequenceFlow id="Flow_2" sourceRef="Task_review" targetRef="EndEvent_1" />
+    <bpmn:endEvent id="EndEvent_1" />
+    <bpmn:subProcess id="Reminder" triggeredByEvent="true">
+      <bpmn:startEvent id="ReminderStart" isInterrupting="false">
+        <bpmn:timerEventDefinition>
+          <bpmn:timeCycle xsi:type="bpmn:tFormalExpression">
+            '0 0/5 * * * ?'
+          </bpmn:timeCycle>
+        </bpmn:timerEventDefinition>
+      </bpmn:startEvent>
+      <bpmn:sequenceFlow
+        id="Flow_reminder"
+        sourceRef="ReminderStart"
+        targetRef="Task_count_reminder" />
+      <bpmn:serviceTask id="Task_count_reminder" name="Count Reminder">
+        <bpmn:extensionElements>
+          <spiffworkflow:serviceTaskOperator id="timer-test/Count" />
+        </bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:sequenceFlow
+        id="Flow_reminder_end"
+        sourceRef="Task_count_reminder"
+        targetRef="EndEvent_reminder" />
+      <bpmn:endEvent id="EndEvent_reminder" />
+    </bpmn:subProcess>
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
 
 def test_run_due_scheduler_jobs_reschedules_stale_due_timer(
     session: Session,
@@ -899,6 +939,78 @@ def test_run_due_scheduler_jobs_fires_timer_event_subprocess(
         payload["task_spec_name"]
         for payload in scheduler_job.payload_json["timer_tasks"]
     ] == ["TimerCatch_1"]
+
+
+def test_delayed_cron_timer_event_subprocess_skips_missed_boundaries(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    poll_time = datetime(2026, 12, 15, 12, 17, tzinfo=UTC)
+    scheduled_at = datetime(2026, 12, 14, 12, 5, tzinfo=UTC)
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: poll_time)
+    connector = CountingTimerServiceTaskConnector()
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    with api.service_task_registry_scope(registry):
+        definition = _import_process_definition(
+            session,
+            tenant_id=tenant.id,
+            user_id=user.id,
+            bpmn_identifier="cron-timer-event-subprocess",
+            bpmn_name="Cron Timer Event Subprocess",
+            source_bpmn_xml=CRON_TIMER_EVENT_SUBPROCESS_BPMN,
+        )
+        process_instance = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                started_at=scheduled_at - timedelta(minutes=5),
+            ),
+        )
+
+    scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
+    reminder_start = next(
+        payload
+        for payload in scheduler_job.payload_json["timer_tasks"]
+        if payload["task_spec_name"] == "ReminderStart"
+    )
+    _set_waiting_timer_event_value(
+        session,
+        process_instance=process_instance,
+        task_guid=reminder_start["task_guid"],
+        event_value={
+            "cycles": -1,
+            "cron": "0 0/5 * * * ?",
+            "next": scheduled_at.isoformat(),
+            "timezone": "UTC",
+        },
+    )
+    scheduler_job.run_at = scheduled_at
+    session.flush()
+
+    observed: list[tuple[int, datetime]] = []
+    with api.service_task_registry_scope(registry):
+        for _ in range(2):
+            processed = api.run_due_scheduler_jobs(
+                session,
+                now=poll_time,
+                tenant_id=tenant.id,
+            )
+            session.commit()
+            session.expire_all()
+
+            scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
+            observed.append((processed, scheduler_job.run_at))
+
+    next_boundary = poll_time.replace(minute=20, second=0)
+    assert observed == [(1, next_boundary), (0, next_boundary)]
+
+    process_instance = session.get(ProcessInstanceModel, process_instance.id)
+    assert process_instance is not None
+    assert process_instance.status == api.ProcessInstanceStatus.user_input_required
+    assert connector.call_count == 1
 
 
 def test_run_due_scheduler_jobs_executes_scheduled_process_retry(
