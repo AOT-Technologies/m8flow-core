@@ -164,14 +164,10 @@ def reassign_task(
     comment: str | None = None,
 ) -> WorkItemModel:
     item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
-    # Owners hand off their own claim; assigning an unclaimed task or someone
-    # else's claim is an override.
-    command = (
-        TASK_REASSIGN_COMMAND
-        if item.actual_owner_id == user_id
-        else TASK_OVERRIDE_COMMAND
-    )
-    _authorize_task(session, item, user_id, command)
+    _authorize_task(session, item, user_id, TASK_REASSIGN_COMMAND)
+    owner_handoff = item.actual_owner_id == user_id
+    if not owner_handoff:
+        _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
     _require_open(item)
     if item.actual_owner_id == assignee_id:
         return item
@@ -179,7 +175,9 @@ def reassign_task(
         raise ValidationError("Use claim or takeover to assign the task to yourself")
     if comment is not None and (not isinstance(comment, str) or len(comment) > 2000):
         raise ValidationError("Reassignment comment must be at most 2000 characters")
-    _authorize_assignee(session, item, user_id, assignee_id)
+    _authorize_assignee(
+        session, item, user_id, assignee_id, require_override=owner_handoff
+    )
     return _assign_task(
         session, item, user_id, assignee_id, TaskEventType.task_reassigned, comment
     )
@@ -198,7 +196,12 @@ def take_over_task(
 
 
 def _authorize_assignee(
-    session: Session, item: WorkItemModel, actor_id: int, assignee_id: int
+    session: Session,
+    item: WorkItemModel,
+    actor_id: int,
+    assignee_id: int,
+    *,
+    require_override: bool = False,
 ) -> None:
     ensure_user_belongs_to_tenant(
         session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
@@ -212,6 +215,8 @@ def _authorize_assignee(
         )
     )
     if not in_group:
+        if require_override:
+            _authorize_task(session, item, actor_id, TASK_OVERRIDE_COMMAND)
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
 
 

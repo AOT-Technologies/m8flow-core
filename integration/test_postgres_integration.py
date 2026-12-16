@@ -414,8 +414,11 @@ def test_postgres_runs_conditional_approval_workflow_end_to_end(
             )
             assert [event.event_type for event in events] == [
                 "process_instance_created",
+                "task_claimed",
                 "task_completed",
+                "task_claimed",
                 "task_completed",
+                "task_claimed",
                 "task_completed",
                 "process_instance_completed",
             ]

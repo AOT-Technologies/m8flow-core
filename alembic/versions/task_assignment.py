@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "task_assignment"
-down_revision = "signal_start_progress"
+down_revision = "conditional_start_watcher"
 branch_labels = None
 depends_on = None
 

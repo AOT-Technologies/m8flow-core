@@ -24,6 +24,9 @@ from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
 from SpiffWorkflow.bpmn.serializer.helpers import BpmnDataSpecificationConverter
 from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
 from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
+from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
+    ConditionalEventDefinition,
+)
 from SpiffWorkflow.bpmn.specs.event_definitions.multiple import (
     MultipleEventDefinition,
 )
@@ -254,6 +257,23 @@ def _script_environment() -> TaskDataEnvironment:
     return TaskDataEnvironment({"BpmnError": BpmnError})
 
 
+def _fact_setter(task: object) -> Any:
+    """Return ``set_fact(model, name, value, key=None)`` for a script task.
+
+    The write runs in the instance's transaction, through the conditional
+    start watcher, so it can start other process models.
+    """
+
+    def set_fact(model: str, name: str, value: object, key: str | None = None) -> None:
+        workflow = getattr(getattr(task, "workflow", None), "top_workflow", None)
+        writer = getattr(workflow, "_m8f_fact_writer", None)
+        if writer is None:
+            raise ValidationError("set_fact is only available in a running instance")
+        writer(model, name, value, key)
+
+    return set_fact
+
+
 class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
     """Script engine that routes Spiff service tasks through the registry."""
 
@@ -268,6 +288,21 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
         self._tenant_id = tenant_id
         self._process_instance_id = process_instance_id
         self._process_definition_id = process_definition_id
+
+    def execute(
+        self,
+        task: object,
+        script: str,
+        external_context: Mapping[str, object] | None = None,
+    ) -> object:
+        return super().execute(
+            task,
+            script,
+            external_context={
+                **dict(external_context or {}),
+                "set_fact": _fact_setter(task),
+            },
+        )
 
     def evaluate(
         self,
@@ -404,6 +439,7 @@ def _build_workflow(
     bind_data_store_specs(
         [spec, *subprocess_specs.values()], data_store_session, service_task_context
     )
+    _strip_condition_expressions(spec, *subprocess_specs.values())
     arm_event_subprocesses(spec, subprocess_specs)
     workflow = BpmnWorkflow(
         spec,
@@ -432,6 +468,26 @@ def _build_workflow(
                 },
             }
     return workflow
+
+
+def _strip_condition_expressions(*specs: Any) -> None:
+    """Evaluate conditions without the XML's surrounding whitespace.
+
+    A condition written on its own indented line would otherwise fail with
+    IndentationError. The start-condition precheck strips the same way, so both
+    evaluate the same expression.
+    """
+    for spec in specs:
+        for task_spec in spec.task_specs.values():
+            definition = getattr(task_spec, "event_definition", None)
+            for candidate in (
+                definition,
+                *getattr(definition, "event_definitions", ()),
+            ):
+                if isinstance(candidate, ConditionalEventDefinition) and isinstance(
+                    candidate.expression, str
+                ):
+                    candidate.expression = candidate.expression.strip()
 
 
 def _bind_collaboration_events(

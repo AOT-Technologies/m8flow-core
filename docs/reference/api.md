@@ -342,6 +342,10 @@ Raises:
   ambiguous, or the collaboration correlation key is invalid.
 - `NotFoundError` if a selected process ID is outside the executable participants.
 - `InvalidStateError` if a collaboration participant has no matching explicit start.
+- `StartConditionNotMetError` if every start event of the process is conditional
+  and the `submission_metadata` meets none of the conditions. An unset variable
+  counts as false. No instance is created. A condition that fails to evaluate
+  for another reason raises `ValidationError`.
 - `ServiceTaskExecutionError` if the workflow reaches a service task and the
   connector fails.
 - `CallActivityResolutionError` if a called process is missing, ambiguous, or
@@ -440,7 +444,11 @@ Raises:
 
 - `NotFoundError` if the process instance doesn't exist.
 - `InvalidStateError` if the instance is terminal or already initialized.
-- `ValidationError` if the BPMN or DMN fails to parse or validate.
+- `ValidationError` if the BPMN or DMN fails to parse or validate, or a start
+  condition fails to evaluate.
+- `StartConditionNotMetError` if every start event of the process is conditional
+  and the instance's metadata meets none of the conditions. An unset variable
+  counts as false. The instance row stays uninitialized; roll back to discard it.
 - `ServiceTaskExecutionError` if the workflow reaches a service task and the
   connector fails.
 - `CallActivityResolutionError` if a called process is missing, ambiguous, or
@@ -508,12 +516,12 @@ and returns the updated `WorkItemModel`.
   permission on the task. It clears ownership and `claimed_at` and returns the
   task to `READY` for its original candidates.
 - `ReassignTaskCommand` also accepts `assignee_id` and an optional `comment`
-  of at most 2,000 characters. The task doesn't have to be claimed first. An
-  owner handing off their own claim needs `task.reassign` on the task.
-  Assigning an unclaimed task, or another user's claim, requires
-  `task.override` on the tenant (the basic `admin` role has it).
-  Assigning outside the original lane group also requires
-  `task.reassign_cross_group` on the tenant.
+  of at most 2,000 characters and always requires `task.reassign` on the task.
+  Assigning an unclaimed task, assigning another user's claim, or reassigning
+  outside the original lane group requires tenant-scoped `task.override`.
+  Reassigning outside the original lane group also requires tenant-scoped
+  `task.reassign_cross_group`. The basic `admin` role includes both
+  `task.reassign` and `task.override`.
 - `TakeOverTaskCommand` assigns another user's claim to the caller with
   `task.override`. Taking over from outside the lane group also requires
   `task.reassign_cross_group`.
@@ -733,7 +741,8 @@ api.run_due_scheduler_jobs(
 ```
 
 Runs due timer starts, intermediate and boundary timers, recurring timer
-starts, scheduled retries, and collaboration messages. It's a service
+starts, scheduled retries, collaboration messages, conditional starts, and
+fact source polls. It's a service
 function, not a command, because your application calls it from a worker loop,
 not on behalf of a user. It takes the following parameters:
 
@@ -763,6 +772,48 @@ Raises:
 
 [Run timers and scheduled retries](../how-to/run-timers-and-retries.md) shows
 how to call it.
+
+## Conditional starts and facts
+
+Conditional start events start an instance when a condition over a process
+model's facts turns from false to true. These are service functions, not
+commands: each takes a `Session` or `Connection` and keyword arguments, and
+leaves the transaction to the caller.
+[Start processes when a condition becomes true](../how-to/start-processes-on-conditions.md)
+shows how to use them.
+
+| Function | Description |
+|---|---|
+| `reconcile_conditional_starts(session, *, tenant_id, process_model_identifier, active_definition_ids, timestamp=None)` | Activates the conditional starts of the given definitions and deactivates the model's others. On activation, every key whose condition is already true starts one instance. An empty list stops watching and drops pending starts. Returns one outcome per evaluated start and key. |
+| `write_process_model_facts(session, *, tenant_id, process_model_identifier, values, source, source_ref, key=None, delivery_id=None, timestamp=None)` | Saves facts for one key and evaluates the active starts that read a changed fact and match the write's key mode. `source` is `push`, `workflow`, or `pull`. A repeated `delivery_id` returns the first write's result, also when the writes run concurrently. Returns `FactWriteResult`. |
+| `list_process_model_facts(session, *, tenant_id, process_model_identifier, key=None)` | The current facts, optionally for one key |
+| `list_process_model_fact_log(session, *, tenant_id, process_model_identifier, key=None, limit=50, offset=0)` | Fact changes with their start outcomes, newest first |
+| `list_conditional_starts(session, *, tenant_id, process_model_identifier)` | Each active start as `{"start": ConditionalStartModel, "states": [ConditionalStartStateModel, ...]}`, with its memory per key |
+| `save_fact_source(session, *, tenant_id, process_model_identifier, name, connector, parameters, value_path, interval_seconds, items_path=None, key_path=None, enabled=True, timestamp=None)` | Creates or replaces a scheduled connector read that fills the fact `name`. With `items_path` and `key_path`, each reply is a snapshot of every key: a key the source wrote before and no longer lists is dropped and its starts re-arm. |
+| `list_fact_sources(session, *, tenant_id, process_model_identifier)` | The model's fact sources, by name |
+| `delete_fact_source(session, *, tenant_id, process_model_identifier, name)` | Deletes a fact source and its poll job |
+| `prune_process_model_fact_log(session, *, tenant_id, older_than)` | Deletes fact log entries recorded before `older_than`. Returns the count. |
+
+`FactWriteResult` has `changed` (the fact names whose value changed), `starts`
+(one outcome per evaluated start), and `replayed`. Each outcome is a dict with
+`bpmnProcessId`, `startEventId`, `result`, `action`, and, for an evaluation
+error, `error`. `action` is one of `queued`, `held`, `rearmed`, `none`,
+`waiting_for_facts`, `error`, `skipped_active`, or `refused_loop`.
+
+A queued start runs from `run_due_scheduler_jobs`. The instance receives every
+fact of its key as variables, plus the key under the start's `key` name, and
+the metadata `conditional_start_event`, `conditional_start_key`, and
+`conditional_start_depth`. Script tasks can call
+`set_fact(model, name, value, key=None)`; a chain of `MAX_START_DEPTH` (10)
+starts that feed each other is refused as a loop.
+
+Starting a definition by hand whose only start events are conditional needs
+start data (`submission_metadata`) that meets one of the conditions. Without it,
+`StartConditionNotMetError` is raised and no instance is created. A
+collaboration participant whose only start events are conditional can't be
+started by hand: that raises `ValidationError` with
+`CONDITIONAL_START_ONLY_MESSAGE`. An invalid condition or
+option fails `ImportBpmnProcessDefinitionCommand` with `ValidationError`.
 
 ## Service task hooks
 
@@ -922,6 +973,7 @@ a built-in exception, so you can catch either:
 BpmnCoreError
 |- ValidationError            (also ValueError)
 |  |- InvalidStateError       (also ValueError)
+|  |- StartConditionNotMetError (also ValueError)
 |  `- CallActivityResolutionError (also ValueError)
 |- AuthorizationError         (also PermissionError)
 |- NotFoundError              (also LookupError)
@@ -937,6 +989,7 @@ The following table shows when each error is raised:
 | `InvalidStateError` | The entity's state doesn't allow the operation, such as claiming a completed work item or suspending a terminated instance | Task and lifecycle commands |
 | `AuthorizationError` | The user isn't in the tenant, lacks the command permission, isn't a potential owner, or doesn't own the claim | Any call that takes a `user_id` |
 | `NotFoundError` | The entity doesn't exist in the tenant | Any call that loads a user, work item, instance, or definition |
+| `StartConditionNotMetError` | A conditional-only process is started with data that meets none of its start conditions; no instance is created | Initialize from a definition, or initialize an existing instance's workflow |
 | `CallActivityResolutionError` | A called process is missing, ambiguous, or invalid | Initialize a workflow containing a call activity |
 | `CompensationExecutionError` | A non-connector undo handler failed | Initialize, complete-task, retry, and scheduler calls |
 | `ServiceTaskExecutionError` | A BPMN service task failed in its connector | Initialize, complete-task, retry, and scheduler calls |

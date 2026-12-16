@@ -26,7 +26,7 @@ and what each version part means.
 
 - Track when users claim tasks and add unclaim, reassignment, and takeover
   commands with tenant-scoped permissions and assignment history. Reassignment
-  does not require a prior claim; assigning an unclaimed task or another
+  requires `task.reassign`. Assigning an unclaimed task or another
   user's claim requires `task.override`, which the basic `admin` role holds.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
@@ -34,7 +34,18 @@ and what each version part means.
   progress, and a host API for activating published Signal Starts.
 - Public persistent Data Store provider contract, tenant/session binding, BPMN
   associations, snapshot serialization, atomic outputs, and stale-write errors.
-
+- Conditional start events placed directly in a process or pool start an
+  instance when their condition over the process model's facts turns from
+  false to true, per key, with the `key`, `singleActive`, and `holdFor` options
+  on `m8flow:conditionalStart`. New functions write and read facts
+  (`write_process_model_facts`, `list_process_model_facts`,
+  `list_process_model_fact_log`, `prune_process_model_fact_log`), activate a
+  release's starts (`reconcile_conditional_starts`, `list_conditional_starts`),
+  and poll connectors for facts (`save_fact_source`, `list_fact_sources`,
+  `delete_fact_source`). Scripts write facts with `set_fact`. Migration
+  `conditional_start_watcher` adds five tenant-owned tables, and the scheduler
+  runs three new job types. See
+  [Start processes when a condition becomes true](docs/how-to/start-processes-on-conditions.md).
 
 ### Fixed
 
@@ -117,7 +128,19 @@ and what each version part means.
   Internal jobs persist payloads and evaluated correlation digests across retries.
   External delivery accepts `collaboration_correlation_key` or an explicit instance.
   A process can mix keyed and unkeyed catches for different messages.
-
+- Starting a conditional-only process by hand. A process whose only start
+  events are conditional can now be started from its start data
+  (`submission_metadata`) as well as by the condition watcher. The conditions
+  are checked before the instance is created, an unset variable counts as
+  false, and data that meets no condition raises the new
+  `StartConditionNotMetError` without creating an instance. With several
+  conditional starts the process starts when any condition holds, and only
+  once when several hold; the others are cancelled, and a condition that fails
+  to evaluate raises `ValidationError`. Surrounding whitespace in a condition
+  is ignored. `InitializeProcessInstanceWorkflowCommand` applies the same check
+  to the instance's metadata. Collaboration participants whose only start
+  events are conditional are still refused with
+  `CONDITIONAL_START_ONLY_MESSAGE`.
 - Standard BPMN call-activity input and output data associations with isolated
   directional mappings, persisted across child waits. Directions without
   associations retain the transitional implicit variable behavior; migration

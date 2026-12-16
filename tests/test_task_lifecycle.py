@@ -92,6 +92,8 @@ def _seed_assignment_queue(session):
         )
     for name, permission in (
         ("tenant_admin", api.TASK_OVERRIDE_COMMAND),
+        ("tenant_admin", api.TASK_REASSIGN_COMMAND),
+        ("administrator", api.TASK_REASSIGN_COMMAND),
         ("administrator", api.TASK_OVERRIDE_COMMAND),
         ("administrator", api.TASK_CROSS_GROUP_COMMAND),
     ):
@@ -134,6 +136,7 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
     assert item.actual_owner_id == ids["asha"]
     for actor, recipient in (
         ("asha", "auditor"),
+        ("asha", "ravi"),
         ("tenant_admin", "auditor"),
         ("administrator", "foreign"),
     ):
@@ -147,7 +150,7 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
         api.ReassignTaskCommand(
             tenant.id,
             item.id,
-            ids["asha"],
+            ids["tenant_admin"],
             ids["ravi"],
             "Coverage",
         ),
@@ -235,11 +238,46 @@ def test_reassign_without_claim_requires_override(session) -> None:
         "to_user_id": ids["ravi"],
         "comment": "Please cover",
     }
-    # The new owner can hand off their own claim without override.
-    api.execute_command(
-        session, api.ReassignTaskCommand(tenant.id, item.id, ids["ravi"], ids["asha"])
+    # Ownership does not give a reviewer permission to hand off the claim.
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session,
+            api.ReassignTaskCommand(tenant.id, item.id, ids["ravi"], ids["asha"]),
+        )
+    assert item.actual_owner_id == ids["ravi"]
+
+
+def test_cross_group_owner_handoff_requires_override_even_with_reassign_grants(
+    session,
+) -> None:
+    tenant, _, _, item, ids = _seed_assignment_queue(session)
+    actor = ids["asha"]
+    for command in (api.TASK_REASSIGN_COMMAND, api.TASK_CROSS_GROUP_COMMAND):
+        grant_permission_to_user(
+            session,
+            user_id=actor,
+            permission="execute",
+            command=command,
+            resource_type="tenant",
+            resource_id=tenant.id,
+        )
+    api.execute_command(session, api.ClaimTaskCommand(tenant.id, item.id, actor))
+    handoff = api.ReassignTaskCommand(tenant.id, item.id, actor, ids["auditor"])
+
+    with pytest.raises(api.AuthorizationError, match="task.override"):
+        api.execute_command(session, handoff)
+    assert item.actual_owner_id == actor
+
+    grant_permission_to_user(
+        session,
+        user_id=actor,
+        permission="execute",
+        command=api.TASK_OVERRIDE_COMMAND,
+        resource_type="tenant",
+        resource_id=tenant.id,
     )
-    assert item.actual_owner_id == ids["asha"]
+    api.execute_command(session, handoff)
+    assert item.actual_owner_id == ids["auditor"]
 
 
 def test_basic_admin_role_can_override_task_assignments(session) -> None:
@@ -252,6 +290,7 @@ def test_basic_admin_role_can_override_task_assignments(session) -> None:
     assert api.TASK_OVERRIDE_COMMAND in V1_BASIC_ROLE_COMMAND_KEYS[ROLE_ADMIN]
     for role in (ROLE_USER, ROLE_MANAGER):
         assert api.TASK_OVERRIDE_COMMAND not in V1_BASIC_ROLE_COMMAND_KEYS[role]
+        assert api.TASK_REASSIGN_COMMAND not in V1_BASIC_ROLE_COMMAND_KEYS[role]
     for role in (ROLE_USER, ROLE_MANAGER, ROLE_ADMIN):
         assert api.TASK_CROSS_GROUP_COMMAND not in V1_BASIC_ROLE_COMMAND_KEYS[role]
     tenant, _, _, item, ids = _seed_assignment_queue(session)
@@ -285,7 +324,9 @@ def test_competing_assignment_writes_have_one_winner(
         if already_claimed:
             api.execute_command(session, first_claim)
             commands = [
-                api.ReassignTaskCommand(tenant_id, item_id, ids["asha"], ids["ravi"]),
+                api.ReassignTaskCommand(
+                    tenant_id, item_id, ids["tenant_admin"], ids["ravi"]
+                ),
                 api.CompleteTaskCommand(tenant_id, item_id, ids["asha"]),
             ]
         else:
