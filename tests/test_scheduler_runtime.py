@@ -73,6 +73,7 @@ INTERMEDIATE_CRON_TIMER_LOOP_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"
   id="Definitions_Intermediate_Cron_Loop"
   targetNamespace="http://m8flow.example/timers">
   <bpmn:process id="Process_intermediate_cron_loop" isExecutable="true">
@@ -80,16 +81,9 @@ INTERMEDIATE_CRON_TIMER_LOOP_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
     <bpmn:sequenceFlow
       id="Flow_1"
       sourceRef="StartEvent_1"
-      targetRef="InitializeCount" />
-    <bpmn:scriptTask id="InitializeCount" name="InitializeCount" scriptFormat="python">
-      <bpmn:script>fire_count = 0</bpmn:script>
-    </bpmn:scriptTask>
-    <bpmn:sequenceFlow
-      id="Flow_1a"
-      sourceRef="InitializeCount"
       targetRef="TimerCatch_1" />
     <bpmn:intermediateCatchEvent id="TimerCatch_1" name="TimerCatch_1">
-      <bpmn:incoming>Flow_1a</bpmn:incoming>
+      <bpmn:incoming>Flow_1</bpmn:incoming>
       <bpmn:incoming>Flow_3</bpmn:incoming>
       <bpmn:outgoing>Flow_2</bpmn:outgoing>
       <bpmn:timerEventDefinition>
@@ -102,9 +96,11 @@ INTERMEDIATE_CRON_TIMER_LOOP_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
       id="Flow_2"
       sourceRef="TimerCatch_1"
       targetRef="CountBoundary" />
-    <bpmn:scriptTask id="CountBoundary" name="CountBoundary" scriptFormat="python">
-      <bpmn:script>fire_count = fire_count + 1</bpmn:script>
-    </bpmn:scriptTask>
+    <bpmn:serviceTask id="CountBoundary" name="CountBoundary">
+      <bpmn:extensionElements>
+        <spiffworkflow:serviceTaskOperator id="timer-test/Count" />
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
     <bpmn:sequenceFlow
       id="Flow_2a"
       sourceRef="CountBoundary"
@@ -339,6 +335,50 @@ BOUNDARY_TIMER_BPMN = (
 """
 )
 
+NON_INTERRUPT_CRON_BOUNDARY_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"
+  id="Definitions_Noninterrupting_Cron_Boundary"
+  targetNamespace="http://m8flow.example/timers">
+  <bpmn:process id="Process_noninterrupting_cron_boundary" isExecutable="true">
+    <bpmn:startEvent id="StartEvent_1" />
+    <bpmn:sequenceFlow id="Flow_1" sourceRef="StartEvent_1" targetRef="Task_review" />
+    <bpmn:userTask id="Task_review" name="Review Request" />
+    <bpmn:boundaryEvent
+      id="BoundaryEvent_reminder"
+      attachedToRef="Task_review"
+      cancelActivity="false">
+      <bpmn:timerEventDefinition>
+        <bpmn:timeCycle xsi:type="bpmn:tFormalExpression">
+          '0 0/5 * * * ?'
+        </bpmn:timeCycle>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow
+      id="Flow_reminder"
+      sourceRef="BoundaryEvent_reminder"
+      targetRef="Task_count_reminder" />
+    <bpmn:serviceTask id="Task_count_reminder" name="Count Reminder">
+      <bpmn:extensionElements>
+        <spiffworkflow:serviceTaskOperator id="timer-test/Count" />
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow
+      id="Flow_reminder_end"
+      sourceRef="Task_count_reminder"
+      targetRef="EndEvent_reminder" />
+    <bpmn:endEvent id="EndEvent_reminder" />
+    <bpmn:sequenceFlow
+      id="Flow_review"
+      sourceRef="Task_review"
+      targetRef="EndEvent_review" />
+    <bpmn:endEvent id="EndEvent_review" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
 TIMER_EVENT_SUBPROCESS_BPMN = (
     """<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions
@@ -511,19 +551,6 @@ def test_delayed_intermediate_cron_timer_skips_missed_boundaries(
     monkeypatch.setattr(cron_timers, "utc_now", lambda: poll_time)
     connector = CountingTimerServiceTaskConnector()
     registry = api.ServiceTaskRegistry(connectors=(connector,))
-    bpmn_xml = INTERMEDIATE_CRON_TIMER_LOOP_BPMN.replace(
-        'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"',
-        'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
-        'xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core"',
-    ).replace(
-        '<bpmn:scriptTask id="CountBoundary" name="CountBoundary" '
-        'scriptFormat="python">\n'
-        "      <bpmn:script>fire_count = fire_count + 1</bpmn:script>\n"
-        "    </bpmn:scriptTask>",
-        '<bpmn:serviceTask id="CountBoundary" name="CountBoundary">'
-        "<bpmn:extensionElements><spiffworkflow:serviceTaskOperator "
-        'id="timer-test/Count" /></bpmn:extensionElements></bpmn:serviceTask>',
-    )
     with api.service_task_registry_scope(registry):
         definition = _import_process_definition(
             session,
@@ -531,7 +558,7 @@ def test_delayed_intermediate_cron_timer_skips_missed_boundaries(
             user_id=user.id,
             bpmn_identifier="intermediate-cron-timer-loop",
             bpmn_name="Intermediate Cron Timer Loop",
-            source_bpmn_xml=bpmn_xml,
+            source_bpmn_xml=INTERMEDIATE_CRON_TIMER_LOOP_BPMN,
         )
         process_instance = api.execute_command(
             session,
@@ -582,6 +609,78 @@ def test_delayed_intermediate_cron_timer_skips_missed_boundaries(
     process_instance = session.get(ProcessInstanceModel, process_instance.id)
     assert process_instance is not None
     assert process_instance.status == api.ProcessInstanceStatus.waiting.value
+    assert connector.call_count == 1
+
+
+def test_delayed_noninterrupting_cron_boundary_skips_missed_boundaries(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    poll_time = datetime(2026, 12, 15, 12, 17, tzinfo=UTC)
+    scheduled_at = datetime(2026, 12, 14, 12, 5, tzinfo=UTC)
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: poll_time)
+    connector = CountingTimerServiceTaskConnector()
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    with api.service_task_registry_scope(registry):
+        definition = _import_process_definition(
+            session,
+            tenant_id=tenant.id,
+            user_id=user.id,
+            bpmn_identifier="noninterrupting-cron-boundary",
+            bpmn_name="Noninterrupting Cron Boundary",
+            source_bpmn_xml=NON_INTERRUPT_CRON_BOUNDARY_BPMN,
+        )
+        process_instance = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                started_at=scheduled_at - timedelta(minutes=5),
+            ),
+        )
+
+    boundary_task = next(
+        task
+        for task in process_instance.tasks
+        if task.task_definition.bpmn_identifier == "BoundaryEvent_reminder"
+    )
+    _set_waiting_timer_event_value(
+        session,
+        process_instance=process_instance,
+        task_guid=boundary_task.guid,
+        event_value={
+            "cycles": -1,
+            "cron": "0 0/5 * * * ?",
+            "next": scheduled_at.isoformat(),
+            "timezone": "UTC",
+        },
+    )
+    scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
+    scheduler_job.run_at = scheduled_at
+    session.flush()
+
+    observed: list[tuple[int, datetime]] = []
+    with api.service_task_registry_scope(registry):
+        for _ in range(2):
+            processed = api.run_due_scheduler_jobs(
+                session,
+                now=poll_time,
+                tenant_id=tenant.id,
+            )
+            session.commit()
+            session.expire_all()
+
+            scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
+            observed.append((processed, scheduler_job.run_at))
+
+    next_boundary = poll_time.replace(minute=20, second=0)
+    assert observed == [(1, next_boundary), (0, next_boundary)]
+
+    process_instance = session.get(ProcessInstanceModel, process_instance.id)
+    assert process_instance is not None
+    assert process_instance.status == api.ProcessInstanceStatus.user_input_required
     assert connector.call_count == 1
 
 

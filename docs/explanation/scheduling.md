@@ -158,10 +158,12 @@ UTC on every worker, regardless of the host's local timezone. UTC has no
 daylight-saving transitions, so cron schedules do not shift at DST boundaries.
 For cron timer-start schedules, each occurrence is calculated from the prior
 scheduled fire time; missed starts are caught up on later polls rather than
-moving the cadence to the poll time. An intermediate cron timer that becomes
-overdue fires once. If the process loops back to that timer, its next boundary
-is calculated from the current time, so downtime does not replay missed loop
-iterations in one transaction.
+moving the cadence to the poll time. A recurring cron timer inside a running
+process—an intermediate catch, boundary timer, or event-subprocess timer
+start—that becomes overdue fires once. Its next boundary is calculated from
+the current time, so downtime does not replay missed occurrences in one
+workflow transaction. Top-level timer starts keep their separate catch-up
+policy.
 
 ### Intermediate and boundary timer lifecycle
 
