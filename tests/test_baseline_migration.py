@@ -50,7 +50,7 @@ MESSAGE_REVISION = MESSAGE_CORRELATION_REVISION
 SIGNAL_START_REVISION = "signal_start_progress"
 CONDITIONAL_START_REVISION = "conditional_start_watcher"
 TASK_RETRY_REVISION = "task_retry_attempts"
-HEAD_REVISION = "m8f_merge_retry_conditional_starts"
+HEAD_REVISION = "m8f_merge_retry_heads"
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
 
@@ -135,6 +135,7 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
 
     revisions = list(script.walk_revisions())
 
+    assert all(len(revision.revision) <= 32 for revision in revisions)
     assert {revision.revision: revision.down_revision for revision in revisions} == {
         HEAD_REVISION: (TASK_RETRY_REVISION, CONDITIONAL_START_REVISION),
         CONDITIONAL_START_REVISION: SIGNAL_START_REVISION,

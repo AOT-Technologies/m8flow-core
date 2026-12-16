@@ -5,7 +5,7 @@
 
 """Merge the task retry and conditional start migration heads."""
 
-revision = "m8f_merge_retry_conditional_starts"
+revision = "m8f_merge_retry_heads"
 down_revision = ("task_retry_attempts", "conditional_start_watcher")
 branch_labels = None
 depends_on = None
