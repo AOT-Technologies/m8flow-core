@@ -251,7 +251,7 @@ def test_postgres_runs_conditional_approval_workflow_end_to_end(
                     tenant_id=tenant.id,
                     work_item_id=submit_task.id,
                     user_id=users["requester"].id,
-                    completed_at=datetime.fromtimestamp(110, UTC),
+                    completed_at=datetime.now(UTC),
                     task_payload={
                         "expense_date": "2026-04-01",
                         "expense_type": "Travel",
@@ -320,7 +320,7 @@ def test_postgres_runs_conditional_approval_workflow_end_to_end(
                     tenant_id=tenant.id,
                     work_item_id=manager_task.id,
                     user_id=users["manager"].id,
-                    completed_at=datetime.fromtimestamp(120, UTC),
+                    completed_at=datetime.now(UTC),
                     task_payload={"decision": "Approved"},
                 ),
             )
@@ -368,13 +368,14 @@ def test_postgres_runs_conditional_approval_workflow_end_to_end(
                     user_id=users["finance"].id,
                 ),
             )
+            finance_completed_at = datetime.now(UTC)
             api.execute_command(
                 session,
                 api.CompleteTaskCommand(
                     tenant_id=tenant.id,
                     work_item_id=finance_task.id,
                     user_id=users["finance"].id,
-                    completed_at=datetime.fromtimestamp(130, UTC),
+                    completed_at=finance_completed_at,
                     task_payload={"finance_decision": "Approved"},
                 ),
             )
@@ -387,7 +388,7 @@ def test_postgres_runs_conditional_approval_workflow_end_to_end(
                 ),
             )
             assert process_instance.status == api.ProcessInstanceStatus.complete
-            assert process_instance.ended_at == datetime.fromtimestamp(130, UTC)
+            assert process_instance.ended_at == finance_completed_at
 
             metadata_rows = api.execute_query(
                 session,
