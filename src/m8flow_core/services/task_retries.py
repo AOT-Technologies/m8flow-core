@@ -270,15 +270,13 @@ def retry_failed_task(
                 from m8flow_core.services.compensation_runtime import coordinator
 
                 comp = coordinator(candidate_workflow)
-                is_compensation_task = comp is not None and any(
-                    task_run_uuid in scope.tasks
-                    for handler in comp.handlers.values()
-                    for scope in [handler, *handler.subprocesses.values()]
-                )
                 try:
-                    if is_compensation_task:
+                    if comp is not None and any(
+                        task_run_uuid in scope.tasks
+                        for handler in comp.handlers.values()
+                        for scope in [handler, *handler.subprocesses.values()]
+                    ):
                         retried_task.data.update(metadata)
-                        assert comp is not None
                         comp.retry(metadata)
                         if retried_task.state == TaskState.ERROR:
                             from m8flow_core.services.data_stores import (
