@@ -92,6 +92,12 @@ the task is re-run.
 Each accepted attempt also records the `process_instance_retried` lifecycle
 event; a failed retry is followed by the task and process failure events.
 
+For an isolated failed Script Task in a workflow without Data Stores or
+managed messages, process-level retry cannot restart the task either. In that
+case, `manualRetries=0` or an exhausted task retry allowance leaves the
+instance unrecoverable through retry commands; terminate the instance. Set a
+positive allowance when operators must be able to retry that Script Task.
+
 The operation uses the caller's transaction. Commit a captured failed result
 to retain its attempt history; rolling back the caller's transaction discards
 both the retry and its ledger record. `RetryInstanceStateError`,

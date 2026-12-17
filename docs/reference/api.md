@@ -604,6 +604,10 @@ matching command permission before it checks the state transition:
 compensation. For an isolated failed Script Task in a workflow without Data
 Stores or managed messages, it raises `InvalidStateError`; use
 `RetryFailedTaskCommand` with the failed task-run ID instead.
+If that Script Task has `m8flow:manualRetries` set to `0`, or its retry
+allowance is exhausted, the task retry is rejected too and the instance cannot
+be recovered with a retry command; terminate it instead. See
+[Retry one failed task](../how-to/retry-failed-task.md) for details.
 
 All four also raise:
 

@@ -52,11 +52,11 @@ def runtime_tasks(workflow: Any, **kwargs: Any) -> list[Any]:
     tasks: dict[UUID, Any] = {}
     include_finished_states = bool(task_filter.state & TaskState.FINISHED_MASK)
     for tree in execution_workflows(workflow):
+        if not include_finished_states:
+            for task in tree.get_tasks(**kwargs):
+                tasks.setdefault(task.id, task)
+            continue
         for scope in [tree, *tree.subprocesses.values()]:
-            if not include_finished_states:
-                for task in scope.get_tasks(**kwargs):
-                    tasks.setdefault(task.id, task)
-                continue
             pending = [scope.task_tree]
             while pending:
                 task = pending.pop()

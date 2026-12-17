@@ -664,6 +664,25 @@ def test_failed_compensation_script_task_can_retry_from_its_checkpoint(
     assert all(record.status == "completed" for record in records(session, instance.id))
 
 
+def test_runtime_tasks_does_not_revisit_subprocesses_for_active_filters() -> None:
+    from SpiffWorkflow.util.task import TaskState
+
+    from m8flow_core.services.compensation_runtime import runtime_tasks
+
+    class Workflow:
+        _m8f_compensation = None
+
+        def get_tasks(self, **kwargs):
+            assert kwargs == {"state": TaskState.READY}
+            return []
+
+        @property
+        def subprocesses(self):
+            raise AssertionError("active task traversal already descends into subprocesses")
+
+    assert runtime_tasks(Workflow(), state=TaskState.READY) == []
+
+
 def test_empty_and_repeated_throw() -> None:
     xml = saga(handler_type="scriptTask").replace(
         '<userTask id="after" name="After compensation"/>',

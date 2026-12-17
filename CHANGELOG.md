@@ -21,6 +21,10 @@ and what each version part means.
 - Documented cron timer-start catch-up behavior: every missed scheduled fire
   creates its own occurrence and process instance, so a long scheduler outage
   can leave a backlog.
+- Direct and scheduled process retries now reject isolated failed Script Tasks
+  in workflows without Data Stores or managed messages. These failures require
+  a positive `m8flow:manualRetries` allowance and an available task retry; once
+  that allowance is disabled or exhausted, terminate the instance.
 
 ### Added
 
@@ -55,10 +59,6 @@ and what each version part means.
 
 - Reject missing, malformed, unsupported, or mismatched manual retry checkpoints
   before reserving an attempt, so these requests do not consume retry allowance.
-
-- Keep isolated failed Script Task instances in `error` when
-  `RetryProcessInstanceCommand` cannot restart them; callers can use
-  `RetryFailedTaskCommand` with the failed task-run ID.
 
 - Reject scheduled process retries for isolated failed Script Tasks before
   creating a job, avoiding a scheduler failure when the unsupported retry is due.
