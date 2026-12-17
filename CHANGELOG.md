@@ -45,6 +45,17 @@ and what each version part means.
 
 ### Fixed
 
+- Non-instantiating Receive Tasks now register durable external-message waits,
+  with optional per-message BPMN correlation keys and task-level payload
+  variables. Models with one executable receiver and a black-box sender import
+  as single-process definitions. The tenant-scoped message maintenance command
+  also upgrades compatible legacy Receive Task snapshots using the BPMN version
+  recorded on the instance and reports skipped legacy waits when the historical
+  BPMN is unavailable. It preserves workflow progress and supports called
+  processes when the original child BPMN is supplied. Import reports incomplete
+  correlation and rejects unsupported Receive Task start and collaboration
+  configurations.
+
 - Reject parallel and instantiating event-based gateways during BPMN import
   and initialization with a `ValidationError` naming the gateway.
 

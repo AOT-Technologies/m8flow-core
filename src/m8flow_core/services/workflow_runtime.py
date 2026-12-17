@@ -1158,6 +1158,7 @@ def _prepare_process_instance_from_definition(
         for tag in (
             "signalEventDefinition",
             "messageEventDefinition",
+            "receiveTask",
             "dataStore",
             "callActivity",
         )
