@@ -63,9 +63,11 @@ Service Task or Script Task can set its own value in the pinned BPMN model:
 Declare the readable `m8flow` prefix for
 `urn:m8flow:bpmn:extensions`. Values must be non-negative integers; zero
 disables manual retry. Each loop or multi-instance execution has a separate
-task-run ID and allowance. Rejected requests do not consume an attempt. Once
-core accepts a request, it reserves an attempt before restoring and running the
-checkpoint, including when that work fails before the task is re-run.
+task-run ID and allowance. Rejected requests do not consume an attempt. A
+missing, malformed, unsupported, or task-mismatched checkpoint is rejected
+before reservation. Once core accepts a request, it reserves an attempt before
+the runtime restore and task execution, including when that work fails before
+the task is re-run.
 Each accepted attempt also records the `process_instance_retried` lifecycle
 event; a failed retry is followed by the task and process failure events.
 

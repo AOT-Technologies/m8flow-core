@@ -50,6 +50,9 @@ and what each version part means.
 
 ### Fixed
 
+- Reject missing, malformed, unsupported, or mismatched manual retry checkpoints
+  before reserving an attempt, so these requests do not consume retry allowance.
+
 - Keep isolated failed Script Task instances in `error` when
   `RetryProcessInstanceCommand` cannot restart them; callers can use
   `RetryFailedTaskCommand` with the failed task-run ID.

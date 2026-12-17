@@ -634,7 +634,7 @@ def test_failed_compensation_script_task_can_retry_from_its_checkpoint(
     checkpoint = failed_task.internal_data.get("m8f_manual_retry_checkpoint")
     assert isinstance(checkpoint, str)
     checkpoint_payload = json.loads(checkpoint)
-    assert checkpoint_payload["m8f_task_retry_checkpoint_version"] == 1
+    assert checkpoint_payload["m8f_task_retry_checkpoint_version"] == 2
     assert "task_tree" not in checkpoint_payload
     events = api.execute_query(
         session,

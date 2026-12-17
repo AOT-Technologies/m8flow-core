@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -54,6 +55,8 @@ def test_retry_policy_is_parsed_once_for_a_pinned_bpmn_source(monkeypatch) -> No
 
 def test_task_retry_checkpoint_round_trips_only_task_state() -> None:
     task = SimpleNamespace(
+        id="run-1",
+        task_spec=SimpleNamespace(bpmn_id="script"),
         data={"attempt_values": [1, 2]},
         internal_data={"execution": {"offset": 3}},
     )
@@ -63,10 +66,84 @@ def test_task_retry_checkpoint_round_trips_only_task_state() -> None:
     task.data["attempt_values"].append(4)
     task.internal_data["execution"]["offset"] = 5
 
-    assert workflow_state._restore_task_retry_checkpoint(task, checkpoint)
+    workflow_state._restore_task_retry_checkpoint(task, checkpoint)
     assert task.data == {"attempt_values": [1, 2]}
     assert task.internal_data == {"execution": {"offset": 3}}
-    assert not workflow_state._restore_task_retry_checkpoint(task, '{"old": true}')
+    with pytest.raises(
+        workflow_state.TaskRetryCheckpointError,
+        match="Unsupported task retry checkpoint format",
+    ):
+        workflow_state._restore_task_retry_checkpoint(task, '{"old": true}')
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "expected_message"),
+    [
+        ("{", "not valid serialized data"),
+        (
+            json.dumps(
+                {
+                    "m8f_task_retry_checkpoint_version": 999,
+                    "task_run_id": "run-1",
+                    "bpmn_task_id": "script",
+                    "data": {},
+                    "internal_data": {},
+                }
+            ),
+            "Unsupported task retry checkpoint format",
+        ),
+        (
+            json.dumps(
+                {
+                    "m8f_task_retry_checkpoint_version": 2,
+                    "task_run_id": "run-1",
+                    "bpmn_task_id": "script",
+                    "data": [],
+                    "internal_data": {},
+                }
+            ),
+            "invalid task state",
+        ),
+        (
+            json.dumps(
+                {
+                    "m8f_task_retry_checkpoint_version": 2,
+                    "task_run_id": "different-run",
+                    "bpmn_task_id": "script",
+                    "data": {},
+                    "internal_data": {},
+                }
+            ),
+            "does not match the selected task run",
+        ),
+        (
+            json.dumps(
+                {
+                    "m8f_task_retry_checkpoint_version": 2,
+                    "task_run_id": "run-1",
+                    "bpmn_task_id": "different-task",
+                    "data": {},
+                    "internal_data": {},
+                }
+            ),
+            "does not match the selected task run",
+        ),
+    ],
+)
+def test_task_retry_checkpoint_rejects_invalid_or_mismatched_payloads(
+    checkpoint: str, expected_message: str
+) -> None:
+    task = SimpleNamespace(
+        id="run-1",
+        task_spec=SimpleNamespace(bpmn_id="script"),
+        data={"original": True},
+        internal_data={"original": True},
+    )
+
+    with pytest.raises(workflow_state.TaskRetryCheckpointError, match=expected_message):
+        workflow_state._restore_task_retry_checkpoint(task, checkpoint)
+    assert task.data == {"original": True}
+    assert task.internal_data == {"original": True}
 
 
 def test_checkpoint_is_attached_to_the_task_selected_for_execution(

@@ -646,9 +646,10 @@ in the pinned BPMN definition with
 non-negative integer. The command returns the same `ProcessInstanceModel` after
 it reaches the next wait or completion. A failed attempt leaves the instance
 in `error` and stores its failure in `task_retry_attempt`; accepted attempts
-consume allowance and record `process_instance_retried` even if restoring or
-running the checkpoint fails. The caller owns the transaction and must commit
-to retain attempt history.
+consume allowance and record `process_instance_retried` even if the runtime
+restore or task execution fails. A missing, malformed, unsupported, or
+task-mismatched checkpoint is rejected before an attempt is reserved. The
+caller owns the transaction and must commit to retain attempt history.
 
 Typed rejections are `RetryInstanceStateError`, `NonRetryableTaskError`,
 `UnknownTaskRunError`, and `TaskRetryLimitExceededError`. The operation also
@@ -1007,7 +1008,7 @@ The following table shows when each error is raised:
 | `InvalidStateError` | The entity's state doesn't allow the operation, such as claiming a completed work item or suspending a terminated instance | Task and lifecycle commands |
 | `AuthorizationError` | The user isn't in the tenant, lacks the command permission, isn't a potential owner, or doesn't own the claim | Any call that takes a `user_id` |
 | `NotFoundError` | The entity doesn't exist in the tenant | Any call that loads a user, work item, instance, or definition |
-| `UnknownTaskRunError` | The supplied task-run ID is unknown, stale, or has no retry checkpoint | `RetryFailedTaskCommand` |
+| `UnknownTaskRunError` | The supplied task-run ID is unknown or stale, or its checkpoint is missing, malformed, unsupported, or belongs to another task | `RetryFailedTaskCommand` |
 | `RetryInstanceStateError` | The instance isn't in `error` | `RetryFailedTaskCommand` |
 | `NonRetryableTaskError` | The selected run isn't the sole current failed Service Task or Script Task | `RetryFailedTaskCommand` |
 | `TaskRetryLimitExceededError` | The run used all configured manual retries | `RetryFailedTaskCommand` |

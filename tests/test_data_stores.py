@@ -586,6 +586,455 @@ def test_conflict_errors_instance_and_explicit_retry_rereads(session):
         assert provider.values[tenant.id, "ds"].value == {"count": 100}
 
 
+def test_manual_task_retry_refreshes_data_store_snapshot_and_recovers_from_read_error(
+    session,
+):
+    from sqlalchemy import select
+
+    from m8flow_core.models.process_instance import ProcessInstanceModel
+    from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
+    from test_service_task_runtime import _seed_tenant_and_admin
+
+    class RacingProvider(Provider):
+        def __init__(self):
+            super().__init__()
+            self.race = True
+            self.expected_versions = []
+            self.concurrent_write_seen = False
+            self.fail_refresh_read = True
+
+        def read(self, context):
+            if self.concurrent_write_seen and self.fail_refresh_read:
+                self.fail_refresh_read = False
+                raise api.DataStoreExecutionError("temporary provider read failure")
+            return super().read(context)
+
+        def write(self, context, value, expected_version):
+            self.expected_versions.append(expected_version)
+            if self.race:
+                self.race = False
+                self.concurrent_write_seen = True
+                self.values[context.tenant_id, context.store_key] = (
+                    api.DataStoreSnapshot({"count": 99}, 1)
+                )
+                raise api.DataStoreConflictError("simulated concurrent update")
+            return super().write(context, value, expected_version)
+
+    tenant, user = _seed_tenant_and_admin(session)
+    provider = RacingProvider()
+    with api.data_store_provider_scope(provider):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="data-store-manual-retry-refresh",
+                user_id=user.id,
+                source_bpmn_xml=model(),
+            ),
+        )
+        with pytest.raises(api.DataStoreConflictError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant_id=tenant.id,
+                    bpmn_process_definition_id=definition.id,
+                    process_initiator_id=user.id,
+                ),
+            )
+
+        instance = session.scalar(select(ProcessInstanceModel))
+        assert instance is not None
+        assert instance.status == api.ProcessInstanceStatus.error.value
+        events = api.execute_query(
+            session,
+            api.GetProcessInstanceEventsQuery(
+                tenant_id=tenant.id, process_instance_id=instance.id
+            ),
+        )
+        failed_events = [
+            event
+            for event in events
+            if event.event_type == api.TaskEventType.task_failed.value
+        ]
+        assert len(failed_events) == 1
+        assert failed_events[0].task_guid is not None
+
+        first_retry = api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=instance.id,
+                task_run_id=failed_events[0].task_guid,
+                user_id=user.id,
+            ),
+        )
+        assert first_retry.status == api.ProcessInstanceStatus.error.value
+        first_attempt = session.scalars(
+            select(TaskRetryAttemptModel).where(
+                TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+                TaskRetryAttemptModel.process_instance_id == instance.id,
+            )
+        ).one()
+        assert first_attempt.attempt_number == 1
+        assert first_attempt.outcome == "failed"
+        assert first_attempt.failure_type == "DataStoreExecutionError"
+        assert provider.expected_versions == [0]
+
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=instance.id,
+                task_run_id=failed_events[0].task_guid,
+                user_id=user.id,
+            ),
+        )
+        attempts = session.scalars(
+            select(TaskRetryAttemptModel)
+            .where(
+                TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+                TaskRetryAttemptModel.process_instance_id == instance.id,
+            )
+            .order_by(TaskRetryAttemptModel.attempt_number)
+        ).all()
+
+    assert instance.status == api.ProcessInstanceStatus.complete.value
+    assert [(attempt.attempt_number, attempt.outcome) for attempt in attempts] == [
+        (1, "failed"),
+        (2, "succeeded"),
+    ]
+    assert provider.values[tenant.id, "ds"].value == {"count": 100}
+    assert provider.values[tenant.id, "ds"].version == 2
+    assert provider.expected_versions == [0, 1]
+
+
+def test_manual_task_retry_refreshes_output_only_data_store_version(session):
+    from sqlalchemy import select
+
+    from m8flow_core.models.process_instance import ProcessInstanceModel
+    from test_service_task_runtime import _seed_tenant_and_admin
+
+    class RacingProvider(Provider):
+        def __init__(self):
+            super().__init__()
+            self.race = True
+            self.expected_versions = []
+
+        def write(self, context, value, expected_version):
+            self.expected_versions.append(expected_version)
+            if self.race:
+                self.race = False
+                self.values[context.tenant_id, context.store_key] = (
+                    api.DataStoreSnapshot({"count": 99}, 1)
+                )
+                raise api.DataStoreConflictError("simulated concurrent update")
+            return super().write(context, value, expected_version)
+
+    tenant, user = _seed_tenant_and_admin(session)
+    provider = RacingProvider()
+    with api.data_store_provider_scope(provider):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="data-store-output-only-manual-retry",
+                user_id=user.id,
+                source_bpmn_xml=model(output_only=True),
+            ),
+        )
+        with pytest.raises(api.DataStoreConflictError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant_id=tenant.id,
+                    bpmn_process_definition_id=definition.id,
+                    process_initiator_id=user.id,
+                ),
+            )
+
+        instance = session.scalar(select(ProcessInstanceModel))
+        assert instance is not None
+        events = api.execute_query(
+            session,
+            api.GetProcessInstanceEventsQuery(
+                tenant_id=tenant.id, process_instance_id=instance.id
+            ),
+        )
+        failed_events = [
+            event
+            for event in events
+            if event.event_type == api.TaskEventType.task_failed.value
+        ]
+        assert len(failed_events) == 1
+        assert failed_events[0].task_guid is not None
+
+        retried = api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=instance.id,
+                task_run_id=failed_events[0].task_guid,
+                user_id=user.id,
+            ),
+        )
+
+    assert retried.status == api.ProcessInstanceStatus.complete.value
+    assert provider.values[tenant.id, "ds"].value == {"count": 1}
+    assert provider.values[tenant.id, "ds"].version == 2
+    assert provider.expected_versions == [0, 1]
+
+
+def test_manual_retry_refreshes_nested_data_store_task(session):
+    from sqlalchemy import select
+
+    from m8flow_core.models.process_instance import ProcessInstanceModel
+    from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
+    from test_service_task_runtime import _seed_tenant_and_admin
+
+    source = """<bpmn:definitions
+      xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+      <bpmn:process id="nested_data_store_manual_retry" isExecutable="true">
+        <bpmn:dataStore id="ds" name="Document"/>
+        <bpmn:startEvent id="start"/>
+        <bpmn:subProcess id="nested">
+          <bpmn:startEvent id="nested_start"/>
+          <bpmn:scriptTask id="write">
+            <bpmn:dataInputAssociation id="input_association">
+              <bpmn:sourceRef>ds_ref</bpmn:sourceRef>
+              <bpmn:targetRef>input</bpmn:targetRef>
+            </bpmn:dataInputAssociation>
+            <bpmn:dataOutputAssociation id="output_association">
+              <bpmn:sourceRef>output</bpmn:sourceRef>
+              <bpmn:targetRef>ds_ref</bpmn:targetRef>
+            </bpmn:dataOutputAssociation>
+            <bpmn:script>ds = {"count": ds.get("count", 0) + 1}</bpmn:script>
+          </bpmn:scriptTask>
+          <bpmn:dataStoreReference id="ds_ref" dataStoreRef="ds"/>
+          <bpmn:endEvent id="nested_end"/>
+          <bpmn:sequenceFlow id="nested_write" sourceRef="nested_start"
+                             targetRef="write"/>
+          <bpmn:sequenceFlow id="write_end" sourceRef="write"
+                             targetRef="nested_end"/>
+        </bpmn:subProcess>
+        <bpmn:endEvent id="end"/>
+        <bpmn:sequenceFlow id="start_nested" sourceRef="start" targetRef="nested"/>
+        <bpmn:sequenceFlow id="nested_end_flow" sourceRef="nested" targetRef="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+
+    class RacingProvider(Provider):
+        def __init__(self):
+            super().__init__()
+            self.race = True
+            self.expected_versions = []
+
+        def write(self, context, value, expected_version):
+            self.expected_versions.append(expected_version)
+            if self.race:
+                self.race = False
+                self.values[context.tenant_id, context.store_key] = (
+                    api.DataStoreSnapshot({"count": 99}, 1)
+                )
+                raise api.DataStoreConflictError("simulated concurrent update")
+            return super().write(context, value, expected_version)
+
+    tenant, user = _seed_tenant_and_admin(session)
+    provider = RacingProvider()
+    with api.data_store_provider_scope(provider):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="nested-data-store-manual-retry",
+                user_id=user.id,
+                source_bpmn_xml=source,
+            ),
+        )
+        with pytest.raises(api.DataStoreConflictError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant_id=tenant.id,
+                    bpmn_process_definition_id=definition.id,
+                    process_initiator_id=user.id,
+                ),
+            )
+
+        instance = session.scalar(select(ProcessInstanceModel))
+        assert instance is not None
+        failed_workflow = _restore_workflow(instance.workflow_state_json)
+        failed_tasks = failed_workflow.get_tasks(state=TaskState.ERROR)
+        assert len(failed_tasks) == 1
+        assert failed_tasks[0].task_spec.name == "write"
+        task_run_id = str(failed_tasks[0].id)
+
+        retried = api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=instance.id,
+                task_run_id=task_run_id,
+                user_id=user.id,
+            ),
+        )
+        attempts = session.scalars(
+            select(TaskRetryAttemptModel).where(
+                TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+                TaskRetryAttemptModel.process_instance_id == instance.id,
+            )
+        ).all()
+
+    assert retried.status == api.ProcessInstanceStatus.complete.value
+    assert [
+        (attempt.task_run_id, attempt.attempt_number, attempt.outcome)
+        for attempt in attempts
+    ] == [(task_run_id, 1, "succeeded")]
+    assert provider.values[tenant.id, "ds"].value == {"count": 100}
+    assert provider.values[tenant.id, "ds"].version == 2
+    assert provider.expected_versions == [0, 1]
+
+
+def test_manual_data_store_retry_rolls_back_with_caller_transaction(
+    session, engine, database_provider
+):
+    from sqlalchemy import select
+
+    from m8flow_core.models.process_instance import ProcessInstanceModel
+    from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
+    from test_signal_publication import seed_actor
+
+    class FailFirstWriteProvider(DatabaseProvider):
+        def __init__(self, table):
+            super().__init__(table)
+            self.fail = True
+
+        def write(self, context, value, expected_version):
+            if self.fail:
+                self.fail = False
+                raise api.DataStoreConflictError("simulated first write conflict")
+            return super().write(context, value, expected_version)
+
+    tenant_id, user_id = seed_actor(session, "tenant")
+    provider = FailFirstWriteProvider(database_provider.table)
+    with api.data_store_provider_scope(provider):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant_id,
+                bpmn_identifier="data-store-retry-caller-rollback",
+                user_id=user_id,
+                source_bpmn_xml=model(),
+            ),
+        )
+        with pytest.raises(api.DataStoreConflictError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant_id=tenant_id,
+                    bpmn_process_definition_id=definition.id,
+                    process_initiator_id=user_id,
+                ),
+            )
+
+        instance = session.scalar(select(ProcessInstanceModel))
+        assert instance is not None
+        process_instance_id = instance.id
+        events = api.execute_query(
+            session,
+            api.GetProcessInstanceEventsQuery(
+                tenant_id=tenant_id, process_instance_id=process_instance_id
+            ),
+        )
+        failed_events = [
+            event
+            for event in events
+            if event.event_type == api.TaskEventType.task_failed.value
+        ]
+        assert len(failed_events) == 1
+        assert failed_events[0].task_guid is not None
+        task_run_id = failed_events[0].task_guid
+        session.commit()
+
+        retried = api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant_id,
+                process_instance_id=process_instance_id,
+                task_run_id=task_run_id,
+                user_id=user_id,
+            ),
+        )
+        assert retried.status == api.ProcessInstanceStatus.complete.value
+        assert provider.read(api.DataStoreContext(tenant_id, "ds", session)) == (
+            api.DataStoreSnapshot({"count": 1}, 2)
+        )
+        committed_attempts = session.scalars(
+            select(TaskRetryAttemptModel).where(
+                TaskRetryAttemptModel.m8f_tenant_id == tenant_id,
+                TaskRetryAttemptModel.process_instance_id == process_instance_id,
+            )
+        ).all()
+        assert len(committed_attempts) == 1
+        assert committed_attempts[0].outcome == "succeeded"
+        session.rollback()
+        session.expunge_all()
+
+    with Session(engine) as verification_session:
+        restored = api.execute_query(
+            verification_session,
+            api.GetProcessInstanceQuery(
+                tenant_id=tenant_id, process_instance_id=process_instance_id
+            ),
+        )
+        assert restored.status == api.ProcessInstanceStatus.error.value
+        assert provider.read(
+            api.DataStoreContext(tenant_id, "ds", verification_session)
+        ) == api.DataStoreSnapshot({}, 1)
+        assert (
+            verification_session.scalar(
+                select(TaskRetryAttemptModel).where(
+                    TaskRetryAttemptModel.m8f_tenant_id == tenant_id,
+                    TaskRetryAttemptModel.process_instance_id == process_instance_id,
+                )
+            )
+            is None
+        )
+
+    with api.data_store_provider_scope(provider):
+        retried = api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant_id,
+                process_instance_id=process_instance_id,
+                task_run_id=task_run_id,
+                user_id=user_id,
+            ),
+        )
+        assert retried.status == api.ProcessInstanceStatus.complete.value
+        session.commit()
+
+    with Session(engine) as verification_session:
+        committed = api.execute_query(
+            verification_session,
+            api.GetProcessInstanceQuery(
+                tenant_id=tenant_id, process_instance_id=process_instance_id
+            ),
+        )
+        assert committed.status == api.ProcessInstanceStatus.complete.value
+        assert provider.read(
+            api.DataStoreContext(tenant_id, "ds", verification_session)
+        ) == api.DataStoreSnapshot({"count": 1}, 2)
+        committed_attempts = verification_session.scalars(
+            select(TaskRetryAttemptModel).where(
+                TaskRetryAttemptModel.m8f_tenant_id == tenant_id,
+                TaskRetryAttemptModel.process_instance_id == process_instance_id,
+            )
+        ).all()
+        assert len(committed_attempts) == 1
+        assert committed_attempts[0].attempt_number == 1
+        assert committed_attempts[0].outcome == "succeeded"
+
+
 def test_data_store_task_failure_rollback_restores_manual_task(session):
     from test_service_task_runtime import _seed_tenant_and_admin
 

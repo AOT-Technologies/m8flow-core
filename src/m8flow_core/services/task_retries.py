@@ -138,7 +138,11 @@ def retry_failed_task(
     canonical_task_run_id = str(task_run_uuid)
 
     from m8flow_core.services.workflow_runtime import runtime_task, runtime_tasks
-    from m8flow_core.services.workflow_state import _restore_task_retry_checkpoint
+    from m8flow_core.services.workflow_state import (
+        TaskRetryCheckpointError,
+        _apply_task_retry_checkpoint,
+        _decode_task_retry_checkpoint,
+    )
 
     current_workflow = _restore_workflow(process_instance.workflow_state_json)
     try:
@@ -186,6 +190,15 @@ def retry_failed_task(
     checkpoint = failed_task.internal_data.get(MANUAL_RETRY_CHECKPOINT_KEY)
     if not isinstance(checkpoint, str):
         raise UnknownTaskRunError("The task run has no pre-execution retry checkpoint")
+    try:
+        # Decode once before reserving an attempt. The read-side workflow is
+        # not mutated; execution applies this state to a contextual restore.
+        checkpoint_state = _decode_task_retry_checkpoint(failed_task, checkpoint)
+    except TaskRetryCheckpointError as exc:
+        raise UnknownTaskRunError(
+            f"Task run {canonical_task_run_id!r} has an invalid or unsupported "
+            "pre-execution retry checkpoint"
+        ) from exc
 
     timestamp = _resolve_timestamp(retried_at).astimezone(UTC)
     attempt = TaskRetryAttemptModel(
@@ -255,9 +268,7 @@ def retry_failed_task(
         )
         retried_task = runtime_task(candidate_workflow, task_run_uuid)
         try:
-            has_task_checkpoint = _restore_task_retry_checkpoint(
-                retried_task, checkpoint
-            )
+            _apply_task_retry_checkpoint(retried_task, checkpoint_state)
         except SQLAlchemyError:
             raise
         except Exception as exc:
@@ -265,57 +276,33 @@ def retry_failed_task(
             # workflow snapshot decoding.
             failure = exc
         else:
-            if has_task_checkpoint:
-                _apply_metadata_to_workflow(candidate_workflow, metadata)
-                from m8flow_core.services.compensation_runtime import coordinator
+            _apply_metadata_to_workflow(candidate_workflow, metadata)
+            from m8flow_core.services.compensation_runtime import coordinator
+            from m8flow_core.services.data_stores import refresh_data_store_task
 
-                comp = coordinator(candidate_workflow)
-                try:
-                    if comp is not None and any(
-                        task_run_uuid in scope.tasks
-                        for handler in comp.handlers.values()
-                        for scope in [handler, *handler.subprocesses.values()]
-                    ):
-                        retried_task.data.update(metadata)
-                        comp.retry(metadata)
-                        if retried_task.state == TaskState.ERROR:
-                            from m8flow_core.services.data_stores import (
-                                refresh_data_store_task,
-                            )
-
-                            retried_task._set_state(TaskState.READY)
-                            refresh_data_store_task(retried_task)
-                    else:
+            comp = coordinator(candidate_workflow)
+            try:
+                if comp is not None and any(
+                    task_run_uuid in scope.tasks
+                    for handler in comp.handlers.values()
+                    for scope in [handler, *handler.subprocesses.values()]
+                ):
+                    retried_task.data.update(metadata)
+                    comp.retry(metadata)
+                    if retried_task.state == TaskState.ERROR:
                         retried_task._set_state(TaskState.READY)
-                    workflow = candidate_workflow
-                except (
-                    ServiceTaskExecutionError,
-                    CompensationExecutionError,
-                    DataStoreConflictError,
-                    DataStoreExecutionError,
-                ) as exc:
-                    failure = exc
-            else:
-                # Existing failed instances may still contain the former full-
-                # workflow checkpoint format. Keep those retries working.
-                try:
-                    workflow = _restore_workflow(
-                        checkpoint,
-                        data_store_session=session,
-                        service_task_context=_service_task_execution_context(
-                            tenant_id=tenant_id,
-                            process_instance_id=process_instance_id,
-                            process_definition_id=(
-                                process_instance.bpmn_process_definition_id
-                            ),
-                        ),
-                    )
-                except SQLAlchemyError:
-                    raise
-                except Exception as exc:
-                    failure = exc
+                        refresh_data_store_task(retried_task)
                 else:
-                    _apply_metadata_to_workflow(workflow, metadata)
+                    retried_task._set_state(TaskState.READY)
+                    refresh_data_store_task(retried_task)
+                workflow = candidate_workflow
+            except (
+                ServiceTaskExecutionError,
+                CompensationExecutionError,
+                DataStoreConflictError,
+                DataStoreExecutionError,
+            ) as exc:
+                failure = exc
 
     if workflow is not None:
         try:

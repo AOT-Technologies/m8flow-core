@@ -21,7 +21,11 @@ from sqlalchemy.orm import Session
 from m8flow_core import api
 from m8flow_core.db import session_scope
 from m8flow_core.models.group import GroupModel
-from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.json_data import JsonDataModel
+from m8flow_core.models.process_instance import (
+    WORKFLOW_STATE_JSON_DATA_KEY,
+    ProcessInstanceModel,
+)
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.task_definition import TaskDefinitionModel
 from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
@@ -1299,7 +1303,7 @@ def test_retry_process_instance_reruns_failed_service_task(
 
 
 def test_retry_failed_task_uses_same_instance_and_records_attempt(
-    session: Session,
+    session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tenant, user = _seed_tenant_and_admin(session)
     connector = DemoServiceTaskConnector(fail_operation_id="demo/PrepareReview")
@@ -1394,6 +1398,19 @@ def test_retry_failed_task_uses_same_instance_and_records_attempt(
     assert newer_definition.id != definition.id
     connector.fail_operation_id = None
 
+    from m8flow_core.services import workflow_state
+
+    decode_checkpoint = workflow_state._decode_task_retry_checkpoint
+    checkpoint_decode_count = 0
+
+    def count_checkpoint_decodes(task, checkpoint):
+        nonlocal checkpoint_decode_count
+        checkpoint_decode_count += 1
+        return decode_checkpoint(task, checkpoint)
+
+    monkeypatch.setattr(
+        workflow_state, "_decode_task_retry_checkpoint", count_checkpoint_decodes
+    )
     with api.service_task_registry_scope(registry):
         retried = api.execute_command(
             session,
@@ -1437,6 +1454,7 @@ def test_retry_failed_task_uses_same_instance_and_records_attempt(
     assert attempts[0].request_metadata == {"request_id": "retry-1"}
     assert attempts[0].finished_at == datetime.fromtimestamp(30, UTC)
     assert attempts[0].started_at == attempts[0].finished_at
+    assert checkpoint_decode_count == 1
     retried_events = [
         event
         for event in events
@@ -1447,6 +1465,111 @@ def test_retry_failed_task_uses_same_instance_and_records_attempt(
     assert retried_events[0].user_id == user.id
     assert retried_events[0].occurred_at == datetime.fromtimestamp(30, UTC)
     assert "manualRetries" in definition.source_bpmn_xml
+
+
+def test_unsupported_task_retry_checkpoint_fails_without_workflow_fallback(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_tenant_and_admin(session)
+    source = """<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:m8flow="urn:m8flow:bpmn:extensions">
+      <bpmn:process id="script_retry" isExecutable="true">
+        <bpmn:startEvent id="start"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="script"/>
+        <bpmn:scriptTask id="script"><bpmn:extensionElements>
+          <m8flow:manualRetries>2</m8flow:manualRetries>
+        </bpmn:extensionElements>
+          <bpmn:script>raise RuntimeError('script failed')</bpmn:script>
+        </bpmn:scriptTask>
+        <bpmn:sequenceFlow id="f2" sourceRef="script" targetRef="end"/>
+        <bpmn:endEvent id="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="unsupported-checkpoint-retry",
+            user_id=user.id,
+            source_bpmn_xml=source,
+        ),
+    )
+    with pytest.raises(Exception, match="script failed"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+            ),
+        )
+
+    process_instance = api.execute_query(
+        session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+    )[0]
+    workflow = _restore_workflow(process_instance.workflow_state_json)
+    failed_task = workflow.get_tasks(state=TaskState.ERROR)[0]
+    failed_task.internal_data["m8f_manual_retry_checkpoint"] = '{"old": true}'
+    assert process_instance.bpmn_process is not None
+    json_data = JsonDataModel.get_for_tenant(
+        session,
+        tenant.id,
+        process_instance.bpmn_process.json_data_hash,
+    )
+    assert json_data is not None
+    state_payload = dict(json_data.data)
+    state_payload[WORKFLOW_STATE_JSON_DATA_KEY] = _serialize_runtime_workflow(workflow)
+    process_instance.bpmn_process.json_data_hash = (
+        JsonDataModel.create_or_update_from_payload(session, tenant.id, state_payload)
+    )
+    session.flush()
+
+    import m8flow_core.services.task_retries as task_retry_service
+
+    restore_workflow = task_retry_service._restore_workflow
+    restore_calls = 0
+
+    def count_workflow_restores(serialized_state: str, **kwargs):
+        nonlocal restore_calls
+        restore_calls += 1
+        return restore_workflow(serialized_state, **kwargs)
+
+    monkeypatch.setattr(
+        task_retry_service, "_restore_workflow", count_workflow_restores
+    )
+    with pytest.raises(api.UnknownTaskRunError, match="invalid or unsupported"):
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(failed_task.id),
+                user_id=user.id,
+            ),
+        )
+
+    attempts = session.scalars(
+        select(TaskRetryAttemptModel).where(
+            TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+            TaskRetryAttemptModel.task_run_id == str(failed_task.id),
+        )
+    ).all()
+    # The failed task is resolved once for the preflight validation. No retry
+    # attempt is reserved, and the checkpoint is never restored as a workflow.
+    assert restore_calls == 1
+    assert attempts == []
+    assert process_instance.status == api.ProcessInstanceStatus.error
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    assert not any(
+        event.event_type == api.ProcessLifecycleEventType.process_instance_retried.value
+        for event in events
+    )
 
 
 def test_failed_manual_retry_consumes_attempt_and_preserves_failure_events(

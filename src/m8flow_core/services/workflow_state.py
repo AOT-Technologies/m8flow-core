@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
@@ -30,14 +31,35 @@ from m8flow_core.services.workflow_engine import (
 )
 
 _TASK_RETRY_CHECKPOINT_VERSION_KEY = "m8f_task_retry_checkpoint_version"
-_TASK_RETRY_CHECKPOINT_VERSION = 1
+_TASK_RETRY_CHECKPOINT_VERSION = 2
+
+
+class TaskRetryCheckpointError(ValueError):
+    """A stored manual-retry checkpoint is malformed or unsupported."""
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskRetryCheckpointState:
+    task_run_id: str
+    bpmn_task_id: str
+    data: dict[str, Any]
+    internal_data: dict[str, Any]
 
 
 def _serialize_task_retry_checkpoint(task: Any) -> str:
     """Save only a task run's pre-execution data instead of its whole workflow."""
+    task_run_id = getattr(task, "id", None)
+    task_spec = getattr(task, "task_spec", None)
+    bpmn_task_id = getattr(task_spec, "bpmn_id", None)
+    if task_run_id is None or not isinstance(bpmn_task_id, str) or not bpmn_task_id:
+        raise TaskRetryCheckpointError(
+            "Task retry checkpoint requires task-run and BPMN task IDs"
+        )
     serialized: str = _WORKFLOW_SERIALIZER.serialize_json(
         {
             _TASK_RETRY_CHECKPOINT_VERSION_KEY: _TASK_RETRY_CHECKPOINT_VERSION,
+            "task_run_id": str(task_run_id),
+            "bpmn_task_id": bpmn_task_id,
             "data": deepcopy(task.data),
             "internal_data": deepcopy(task.internal_data),
         }
@@ -45,28 +67,78 @@ def _serialize_task_retry_checkpoint(task: Any) -> str:
     return serialized
 
 
-def _restore_task_retry_checkpoint(task: Any, checkpoint: str) -> bool:
-    """Restore task-local retry data; return False for legacy workflow snapshots."""
-    payload = json.loads(
-        checkpoint,
-        cls=_WORKFLOW_SERIALIZER.json_decoder_cls,
-    )
+def _decode_task_retry_checkpoint(
+    task: Any, checkpoint: str
+) -> _TaskRetryCheckpointState:
+    """Decode and validate task-local retry data without mutating the task."""
+    try:
+        payload = json.loads(
+            checkpoint,
+            cls=_WORKFLOW_SERIALIZER.json_decoder_cls,
+        )
+    except (TypeError, ValueError) as exc:
+        raise TaskRetryCheckpointError(
+            "Task retry checkpoint is not valid serialized data"
+        ) from exc
     if (
         not isinstance(payload, dict)
         or payload.get(_TASK_RETRY_CHECKPOINT_VERSION_KEY)
         != _TASK_RETRY_CHECKPOINT_VERSION
     ):
-        return False
-    restored = _WORKFLOW_SERIALIZER.from_dict(payload)
+        raise TaskRetryCheckpointError("Unsupported task retry checkpoint format")
+    task_run_id = getattr(task, "id", None)
+    task_spec = getattr(task, "task_spec", None)
+    bpmn_task_id = getattr(task_spec, "bpmn_id", None)
+    if (
+        task_run_id is None
+        or payload.get("task_run_id") != str(task_run_id)
+        or not isinstance(bpmn_task_id, str)
+        or payload.get("bpmn_task_id") != bpmn_task_id
+    ):
+        raise TaskRetryCheckpointError(
+            "Task retry checkpoint does not match the selected task run"
+        )
+    try:
+        restored = _WORKFLOW_SERIALIZER.from_dict(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise TaskRetryCheckpointError(
+            "Task retry checkpoint has invalid serialized state"
+        ) from exc
     if (
         not isinstance(restored, dict)
         or not isinstance(restored.get("data"), dict)
         or not isinstance(restored.get("internal_data"), dict)
     ):
-        raise ValueError("Task retry checkpoint has invalid task state")
-    task.data = restored["data"]
-    task.internal_data = restored["internal_data"]
-    return True
+        raise TaskRetryCheckpointError("Task retry checkpoint has invalid task state")
+    return _TaskRetryCheckpointState(
+        task_run_id=str(task_run_id),
+        bpmn_task_id=bpmn_task_id,
+        data=restored["data"],
+        internal_data=restored["internal_data"],
+    )
+
+
+def _apply_task_retry_checkpoint(task: Any, state: _TaskRetryCheckpointState) -> None:
+    """Apply previously decoded task state to its matching task run."""
+    task_run_id = getattr(task, "id", None)
+    task_spec = getattr(task, "task_spec", None)
+    bpmn_task_id = getattr(task_spec, "bpmn_id", None)
+    if (
+        task_run_id is None
+        or str(task_run_id) != state.task_run_id
+        or bpmn_task_id != state.bpmn_task_id
+    ):
+        raise TaskRetryCheckpointError(
+            "Task retry checkpoint does not match the selected task run"
+        )
+    task.data = state.data
+    task.internal_data = state.internal_data
+
+
+def _restore_task_retry_checkpoint(task: Any, checkpoint: str) -> None:
+    """Decode and restore task-local data from a versioned retry checkpoint."""
+    state = _decode_task_retry_checkpoint(task, checkpoint)
+    _apply_task_retry_checkpoint(task, state)
 
 
 def _persist_workflow_recovery_state(
