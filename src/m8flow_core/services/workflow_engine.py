@@ -95,6 +95,7 @@ from m8flow_core.services.message_model import MessageCatch, read_message_catche
 from m8flow_core.services.message_runtime import (
     MessageBoundaryParser,
     MessageCatchParser,
+    MessageReceiveTaskParser,
     MessageStartParser,
     RuntimeMessageConverter,
     RuntimeMessageDefinition,
@@ -169,6 +170,10 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
             MessageStartParser,
             CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[full_tag("startEvent")][1],
         ),
+        full_tag("receiveTask"): (
+            MessageReceiveTaskParser,
+            CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[full_tag("receiveTask")][1],
+        ),
         full_tag("callActivity"): (
             MappedCallActivityParser,
             MappedCallActivity,
@@ -190,7 +195,9 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
         validate_event_gateway_source(bpmn_str)
         bpmn_str = resolve_signal_event_references(bpmn_str)
-        if self._manage_external_messages and b"messageEventDefinition" in bpmn_str:
+        if self._manage_external_messages and (
+            b"messageEventDefinition" in bpmn_str or b"receiveTask" in bpmn_str
+        ):
             try:
                 self.message_catches.update(read_message_catches(bpmn_str))
             except ValidationError:

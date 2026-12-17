@@ -69,7 +69,18 @@ with the same arguments, such as `api.claim_task(...)` or
 ### CorrelateMessageCommand
 
 External message correlation serves existing catches in single-process and
-collaboration definitions.
+collaboration definitions. Single-process definitions also support
+non-instantiating Receive Tasks. A Receive Task references a named BPMN message
+through `messageRef` and can declare a correlation key using the same bindings
+and retrieval paths as message events. A Receive Task with no retrieval paths
+for its message matches by exact name within the tenant and can coexist with
+correlated waits for other messages in the same process. The task-level
+`spiffworkflow:messageVariable` receives the complete payload. Instantiating
+Receive Tasks and Receive Tasks after event-based gateways are rejected.
+
+`process_definition_id` limits matching to one definition and
+`process_instance_id` limits matching to one instance. Callers can supply both
+filters. Delivery requires exactly one eligible task after filtering.
 
 | Field | Type | Required |
 |---|---|---|
@@ -117,6 +128,15 @@ Multiple matches raise `AmbiguousMessageCorrelationError`. In either case,
 the command leaves the waits and delivery ID available for a retry. The group
 selector participates in delivery-ID conflict detection. Requests without it
 retain their historical request digest.
+
+The maintenance function `m8flow_core.message_upgrade.reindex_message_subscriptions`
+accepts a caller-owned session and tenant ID. For single-process definitions, it
+uses the BPMN snapshot identified by the instance's `bpmn_version_id` and skips
+instances without a matching snapshot in the tenant. It logs a warning with the
+tenant, instance ID, and recorded version ID for each skipped instance with an
+active legacy message wait. For Call Activities, pass `call_activity_resolver=`
+with the historical child definitions for each parent instance. The function
+returns the number of snapshots upgraded in the caller's transaction.
 
 ### Signal publication and delivery
 
