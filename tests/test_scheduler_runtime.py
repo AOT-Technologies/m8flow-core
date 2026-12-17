@@ -13,6 +13,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
+from m8flow_core.db import session_scope
 from m8flow_core.models.bpmn_process import BpmnProcessModel
 from m8flow_core.models.bpmn_process_definition import (
     BpmnProcessDefinitionModel,
@@ -67,6 +68,19 @@ INTERMEDIATE_TIMER_BPMN = (
   </bpmn:process>
 </bpmn:definitions>
 """
+)
+
+INTERMEDIATE_TIMER_FAILING_SCRIPT_BPMN = INTERMEDIATE_TIMER_BPMN.replace(
+    'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"',
+    'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"\n'
+    '  xmlns:m8flow="urn:m8flow:bpmn:extensions"',
+).replace(
+    '<bpmn:userTask id="Task_1" name="Review Request" />',
+    """<bpmn:scriptTask id="Task_1" name="Fail after timer">
+      <bpmn:extensionElements><m8flow:manualRetries>1</m8flow:manualRetries>
+      </bpmn:extensionElements>
+      <bpmn:script>script_succeeded = True</bpmn:script>
+    </bpmn:scriptTask>""",
 )
 
 TIMER_START_BPMN = (
@@ -411,6 +425,324 @@ def test_run_due_scheduler_jobs_advances_past_due_intermediate_timer(
     assert len(pending_tasks) == 1
     assert pending_tasks[0].task_name == "Task_1"
     assert scheduler_jobs == []
+
+
+def test_intermediate_timer_script_failure_records_retryable_task_run(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    definition = _import_process_definition(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        bpmn_identifier="intermediate-timer-script-failure",
+        bpmn_name="Intermediate Timer Script Failure",
+        source_bpmn_xml=INTERMEDIATE_TIMER_FAILING_SCRIPT_BPMN,
+    )
+    process_instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            started_at=datetime.fromtimestamp(20, UTC),
+        ),
+    )
+    timer_task = next(
+        task
+        for task in process_instance.tasks
+        if task.task_definition.bpmn_identifier == "TimerCatch_1"
+    )
+    _set_waiting_timer_event_value(
+        session,
+        process_instance=process_instance,
+        task_guid=timer_task.guid,
+        event_value="1970-01-01T00:00:00+00:00",
+    )
+    scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
+    scheduler_job.run_at = datetime.fromtimestamp(0, UTC)
+    session.flush()
+
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    calls = 0
+
+    def fail_once(script_engine, task, script, external_context=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise script_engine.create_task_exec_exception(
+                task, script, RuntimeError("timer script failed")
+            )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_once)
+
+    with pytest.raises(api.BpmnCoreError, match="Scheduled job"):
+        api.run_due_scheduler_jobs(
+            session,
+            now=datetime.fromtimestamp(0, UTC),
+            tenant_id=tenant.id,
+        )
+
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    failed_events = [
+        event
+        for event in events
+        if event.event_type == api.TaskEventType.task_failed.value
+    ]
+    assert process_instance.status == api.ProcessInstanceStatus.error.value
+    assert len(failed_events) == 1
+    assert failed_events[0].task_guid is not None
+    assert (
+        session.scalar(
+            select(SchedulerJobModel.id).where(
+                SchedulerJobModel.m8f_tenant_id == tenant.id,
+                SchedulerJobModel.job_type == SchedulerJobType.intermediate_timer,
+            )
+        )
+        is None
+    )
+    assert (
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=failed_events[0].task_guid,
+                user_id=user.id,
+            ),
+        ).status
+        == api.ProcessInstanceStatus.complete.value
+    )
+    assert calls == 2
+
+
+def test_intermediate_timer_script_failure_survives_session_rollback(
+    engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if engine.dialect.name == "sqlite":
+        pytest.xfail(
+            "SQLite cannot reliably validate autonomous failure-state "
+            "persistence while the scheduler transaction is still open."
+        )
+
+    with session_scope(engine) as setup_session:
+        tenant, user = _seed_timer_actor(setup_session)
+        definition = _import_process_definition(
+            setup_session,
+            tenant_id=tenant.id,
+            user_id=user.id,
+            bpmn_identifier="intermediate-timer-script-rollback",
+            bpmn_name="Intermediate Timer Script Rollback",
+            source_bpmn_xml=INTERMEDIATE_TIMER_FAILING_SCRIPT_BPMN,
+        )
+        process_instance = api.execute_command(
+            setup_session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                started_at=datetime.fromtimestamp(20, UTC),
+            ),
+        )
+        timer_task = next(
+            task
+            for task in process_instance.tasks
+            if task.task_definition.bpmn_identifier == "TimerCatch_1"
+        )
+        _set_waiting_timer_event_value(
+            setup_session,
+            process_instance=process_instance,
+            task_guid=timer_task.guid,
+            event_value="1970-01-01T00:00:00+00:00",
+        )
+        scheduler_job = _load_scheduler_job(setup_session, tenant_id=tenant.id)
+        scheduler_job.run_at = datetime.fromtimestamp(1000, UTC)
+        tenant_id = tenant.id
+        user_id = user.id
+        process_instance_id = process_instance.id
+
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    calls = 0
+
+    def fail_once(script_engine, task, script, external_context=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise script_engine.create_task_exec_exception(
+                task, script, RuntimeError("timer script failed")
+            )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_once)
+    with pytest.raises(api.BpmnCoreError, match="Scheduled job"):
+        with session_scope(engine) as runtime_session:
+            api.run_due_scheduler_jobs(
+                runtime_session,
+                now=datetime.fromtimestamp(1000, UTC),
+                tenant_id=tenant_id,
+            )
+
+    with session_scope(engine) as verification_session:
+        failed_instance = api.execute_query(
+            verification_session,
+            api.GetProcessInstanceQuery(
+                tenant_id=tenant_id,
+                process_instance_id=process_instance_id,
+            ),
+        )
+        events = api.execute_query(
+            verification_session,
+            api.GetProcessInstanceEventsQuery(
+                tenant_id=tenant_id,
+                process_instance_id=process_instance_id,
+            ),
+        )
+        failed_events = [
+            event
+            for event in events
+            if event.event_type == api.TaskEventType.task_failed.value
+        ]
+        assert failed_instance.status == api.ProcessInstanceStatus.error
+        assert len(failed_events) == 1
+        assert failed_events[0].task_guid is not None
+        assert (
+            api.run_due_scheduler_jobs(
+                verification_session,
+                now=datetime.fromtimestamp(1010, UTC),
+                tenant_id=tenant_id,
+            )
+            == 1
+        )
+        assert calls == 1
+
+        retried = api.execute_command(
+            verification_session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant_id,
+                process_instance_id=process_instance_id,
+                task_run_id=failed_events[0].task_guid,
+                user_id=user_id,
+                retried_at=datetime.fromtimestamp(1010, UTC),
+            ),
+        )
+        assert retried.status == api.ProcessInstanceStatus.complete
+        assert calls == 2
+
+
+def test_signal_workflow_timer_failure_remains_caller_transactional(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = INTERMEDIATE_TIMER_FAILING_SCRIPT_BPMN.replace(
+        '<bpmn:process id="Process_timer_runtime" isExecutable="true">',
+        '<bpmn:signal id="unused_signal" name="Unused signal"/>\n'
+        '<bpmn:process id="Process_timer_runtime" isExecutable="true">',
+    ).replace(
+        '<bpmn:startEvent id="StartEvent_1" />',
+        '<bpmn:startEvent id="StartEvent_1" />\n'
+        '<bpmn:startEvent id="SignalStart">'
+        '<bpmn:signalEventDefinition signalRef="unused_signal"/>'
+        "</bpmn:startEvent>\n"
+        '<bpmn:sequenceFlow id="signal_flow" sourceRef="SignalStart" '
+        'targetRef="SignalEnd"/>\n'
+        '<bpmn:endEvent id="SignalEnd"/>',
+    )
+    tenant, user = _seed_timer_actor(session)
+    definition = _import_process_definition(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        bpmn_identifier="signal-timer-script-rollback",
+        bpmn_name="Signal Timer Script Rollback",
+        source_bpmn_xml=source,
+    )
+    process_instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            started_at=datetime.fromtimestamp(20, UTC),
+        ),
+    )
+    timer_task = next(
+        task
+        for task in process_instance.tasks
+        if task.task_definition.bpmn_identifier == "TimerCatch_1"
+    )
+    _set_waiting_timer_event_value(
+        session,
+        process_instance=process_instance,
+        task_guid=timer_task.guid,
+        event_value="1970-01-01T00:00:00+00:00",
+    )
+    _load_scheduler_job(session, tenant_id=tenant.id).run_at = datetime.fromtimestamp(
+        1000, UTC
+    )
+    session.commit()
+
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    calls = 0
+
+    def fail_once(script_engine, task, script, external_context=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise script_engine.create_task_exec_exception(
+                task, script, RuntimeError("timer script failed")
+            )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_once)
+    with pytest.raises(api.BpmnCoreError, match="Scheduled job"):
+        api.run_due_scheduler_jobs(
+            session,
+            now=datetime.fromtimestamp(1000, UTC),
+            tenant_id=tenant.id,
+        )
+    assert process_instance.status == api.ProcessInstanceStatus.error.value
+    session.rollback()
+    session.expire_all()
+
+    restored = api.execute_query(
+        session,
+        api.GetProcessInstanceQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    assert restored.status == api.ProcessInstanceStatus.waiting.value
+    assert not any(
+        event.event_type == api.TaskEventType.task_failed.value for event in events
+    )
+    assert _load_scheduler_job(session, tenant_id=tenant.id).locked_by is None
+
+    assert (
+        api.run_due_scheduler_jobs(
+            session,
+            now=datetime.fromtimestamp(1010, UTC),
+            tenant_id=tenant.id,
+        )
+        == 1
+    )
+    assert calls == 2
+    assert restored.status == api.ProcessInstanceStatus.complete.value
 
 
 def test_run_due_scheduler_jobs_executes_interrupting_boundary_timer(

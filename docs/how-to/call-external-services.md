@@ -124,8 +124,16 @@ When a service task fails while a process starts, while a timer wakes it, or
 during a retry, the library does the following:
 
 1. It raises `ServiceTaskExecutionError` to your caller.
-2. It still saves the instance in `error`, with the failed task and a
-   `task_failed` event, even if your code then rolls back its transaction.
+2. For workflows eligible for independent recovery, it saves the instance in
+   `error`, with the failed task and a `task_failed` event, even if your code
+   then rolls back its transaction.
+
+Some workflows keep the failure state in your transaction. Catch the
+exception and commit if you want to retain the error state and retry
+checkpoint. Rolling back restores the earlier workflow state and can make the
+triggering event eligible to run again. See
+[the failure transaction rule](../explanation/service-task-execution.md#the-failure-transaction-rule)
+for the eligibility rules and behavior.
 
 To run the failed service task again, retry the instance with
 `RetryProcessInstanceCommand`, or schedule a retry as described in

@@ -586,6 +586,289 @@ def test_conflict_errors_instance_and_explicit_retry_rereads(session):
         assert provider.values[tenant.id, "ds"].value == {"count": 100}
 
 
+def test_data_store_task_failure_rollback_restores_manual_task(session):
+    from test_service_task_runtime import _seed_tenant_and_admin
+
+    tenant, user = _seed_tenant_and_admin(session)
+    source = """<bpmn:definitions
+      xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+      xmlns:m8flow="urn:m8flow:bpmn:extensions">
+      <bpmn:process id="data_store_retry_rollback" isExecutable="true">
+        <bpmn:laneSet><bpmn:lane id="review_lane" name="Review">
+          <bpmn:flowNodeRef>review</bpmn:flowNodeRef>
+        </bpmn:lane></bpmn:laneSet>
+        <bpmn:dataStore id="ds" name="Document"/>
+        <bpmn:dataStoreReference id="ds_ref" dataStoreRef="ds"/>
+        <bpmn:startEvent id="start"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review"/>
+        <bpmn:userTask id="review" name="Review"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="write"/>
+        <bpmn:scriptTask id="write"><bpmn:extensionElements>
+          <m8flow:manualRetries>1</m8flow:manualRetries>
+        </bpmn:extensionElements>
+          <bpmn:dataOutputAssociation id="out">
+            <bpmn:sourceRef>output</bpmn:sourceRef>
+            <bpmn:targetRef>ds_ref</bpmn:targetRef>
+          </bpmn:dataOutputAssociation>
+          <bpmn:script>ds = {"count": 1}</bpmn:script>
+        </bpmn:scriptTask>
+        <bpmn:sequenceFlow id="f3" sourceRef="write" targetRef="end"/>
+        <bpmn:endEvent id="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+
+    class FailOnceProvider(Provider):
+        fail = True
+
+        def write(self, context, value, expected_version):
+            if self.fail:
+                self.fail = False
+                raise api.DataStoreConflictError("simulated concurrent update")
+            return super().write(context, value, expected_version)
+
+    provider = FailOnceProvider()
+    with api.data_store_provider_scope(provider):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="data-store-task-failure-rollback",
+                user_id=user.id,
+                source_bpmn_xml=source,
+                properties_json={"lane_owners": {"Review": [user.username]}},
+            ),
+        )
+    with api.data_store_provider_scope(provider):
+        process_instance = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+            ),
+        )
+        pending = api.execute_query(
+            session, api.GetPendingTasksQuery(tenant_id=tenant.id, user_id=user.id)
+        )
+        assert len(pending) == 1
+        api.execute_command(
+            session,
+            api.ClaimTaskCommand(
+                tenant_id=tenant.id,
+                work_item_id=pending[0].id,
+                user_id=user.id,
+            ),
+        )
+        session.commit()
+
+        with pytest.raises(api.DataStoreConflictError):
+            api.execute_command(
+                session,
+                api.CompleteTaskCommand(
+                    tenant_id=tenant.id,
+                    work_item_id=pending[0].id,
+                    user_id=user.id,
+                ),
+            )
+        assert process_instance.status == api.ProcessInstanceStatus.error.value
+        assert provider.values == {}
+        session.rollback()
+        session.expire_all()
+
+        restored = api.execute_query(
+            session,
+            api.GetProcessInstanceQuery(
+                tenant_id=tenant.id, process_instance_id=process_instance.id
+            ),
+        )
+        events = api.execute_query(
+            session,
+            api.GetProcessInstanceEventsQuery(
+                tenant_id=tenant.id, process_instance_id=process_instance.id
+            ),
+        )
+        assert restored.status == api.ProcessInstanceStatus.user_input_required.value
+        assert not any(
+            event.event_type == api.TaskEventType.task_failed.value for event in events
+        )
+
+        api.execute_command(
+            session,
+            api.CompleteTaskCommand(
+                tenant_id=tenant.id,
+                work_item_id=pending[0].id,
+                user_id=user.id,
+            ),
+        )
+        assert restored.status == api.ProcessInstanceStatus.complete.value
+        assert provider.values[tenant.id, "ds"].value == {"count": 1}
+
+
+@pytest.mark.parametrize("commit_failure", [False, True], ids=["rollback", "commit"])
+def test_nested_data_store_failure_after_restore_respects_caller_transaction(
+    session, commit_failure
+):
+    from test_service_task_runtime import _seed_tenant_and_admin
+
+    tenant, user = _seed_tenant_and_admin(session)
+    source = """<bpmn:definitions
+      xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+      <bpmn:process id="nested_data_store_rollback" isExecutable="true">
+        <bpmn:laneSet><bpmn:lane id="review_lane" name="Review">
+          <bpmn:flowNodeRef>review</bpmn:flowNodeRef>
+        </bpmn:lane></bpmn:laneSet>
+        <bpmn:dataStore id="ds" name="Document"/>
+        <bpmn:startEvent id="start"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review"/>
+        <bpmn:userTask id="review" name="Review"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="nested"/>
+        <bpmn:subProcess id="nested">
+          <bpmn:startEvent id="nested_start"/>
+          <bpmn:scriptTask id="write">
+            <bpmn:dataOutputAssociation id="out">
+              <bpmn:sourceRef>output</bpmn:sourceRef>
+              <bpmn:targetRef>ds_ref</bpmn:targetRef>
+            </bpmn:dataOutputAssociation>
+            <bpmn:script>ds = {"count": 1}</bpmn:script>
+          </bpmn:scriptTask>
+          <bpmn:dataStoreReference id="ds_ref" dataStoreRef="ds"/>
+          <bpmn:endEvent id="nested_end"/>
+          <bpmn:sequenceFlow id="f3" sourceRef="nested_start" targetRef="write"/>
+          <bpmn:sequenceFlow id="f4" sourceRef="write" targetRef="nested_end"/>
+        </bpmn:subProcess>
+        <bpmn:sequenceFlow id="f5" sourceRef="nested" targetRef="end"/>
+        <bpmn:endEvent id="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+
+    class FailOnceProvider(Provider):
+        fail = True
+
+        def write(self, context, value, expected_version):
+            if self.fail:
+                self.fail = False
+                raise api.DataStoreConflictError("simulated concurrent update")
+            return super().write(context, value, expected_version)
+
+    provider = FailOnceProvider()
+    with api.data_store_provider_scope(provider):
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="nested-data-store-failure-rollback",
+                user_id=user.id,
+                source_bpmn_xml=source,
+                properties_json={"lane_owners": {"Review": [user.username]}},
+            ),
+        )
+        process_instance = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+            ),
+        )
+        pending = api.execute_query(
+            session, api.GetPendingTasksQuery(tenant_id=tenant.id, user_id=user.id)
+        )
+        assert len(pending) == 1
+        api.execute_command(
+            session,
+            api.ClaimTaskCommand(
+                tenant_id=tenant.id,
+                work_item_id=pending[0].id,
+                user_id=user.id,
+            ),
+        )
+        # The completion below restores the persisted workflow before entering
+        # the nested subprocess and reaching its failing Data Store task.
+        session.commit()
+        session.expire_all()
+
+        with pytest.raises(api.DataStoreConflictError):
+            api.execute_command(
+                session,
+                api.CompleteTaskCommand(
+                    tenant_id=tenant.id,
+                    work_item_id=pending[0].id,
+                    user_id=user.id,
+                ),
+            )
+        assert process_instance.status == api.ProcessInstanceStatus.error.value
+        assert provider.values == {}
+        process_instance_id = process_instance.id
+        if commit_failure:
+            session.commit()
+            session.expire_all()
+            restored = api.execute_query(
+                session,
+                api.GetProcessInstanceQuery(
+                    tenant_id=tenant.id, process_instance_id=process_instance_id
+                ),
+            )
+            events = api.execute_query(
+                session,
+                api.GetProcessInstanceEventsQuery(
+                    tenant_id=tenant.id, process_instance_id=process_instance_id
+                ),
+            )
+            failed_workflow = _restore_workflow(restored.workflow_state_json)
+            failed_tasks = failed_workflow.get_tasks(state=TaskState.ERROR)
+            assert restored.status == api.ProcessInstanceStatus.error.value
+            assert [task.task_spec.name for task in failed_tasks] == ["write"]
+            assert any(
+                event.event_type == api.TaskEventType.task_failed.value
+                and event.task_guid == str(failed_tasks[0].id)
+                for event in events
+            )
+
+            api.execute_command(
+                session,
+                api.RetryProcessInstanceCommand(
+                    tenant_id=tenant.id,
+                    process_instance_id=process_instance_id,
+                    user_id=user.id,
+                ),
+            )
+            assert restored.status == api.ProcessInstanceStatus.complete.value
+        else:
+            session.rollback()
+            session.expire_all()
+
+            restored = api.execute_query(
+                session,
+                api.GetProcessInstanceQuery(
+                    tenant_id=tenant.id, process_instance_id=process_instance_id
+                ),
+            )
+            events = api.execute_query(
+                session,
+                api.GetProcessInstanceEventsQuery(
+                    tenant_id=tenant.id, process_instance_id=process_instance_id
+                ),
+            )
+            assert (
+                restored.status == api.ProcessInstanceStatus.user_input_required.value
+            )
+            assert not any(
+                event.event_type == api.TaskEventType.task_failed.value
+                for event in events
+            )
+
+            api.execute_command(
+                session,
+                api.CompleteTaskCommand(
+                    tenant_id=tenant.id,
+                    work_item_id=pending[0].id,
+                    user_id=user.id,
+                ),
+            )
+            assert restored.status == api.ProcessInstanceStatus.complete.value
+        assert provider.values[tenant.id, "ds"].value == {"count": 1}
+
+
 def test_due_timer_start_discovery_never_reads_or_writes_stores():
     from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
     from m8flow_core.services.workflow_runtime import (

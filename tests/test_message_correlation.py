@@ -13,6 +13,7 @@ from threading import Barrier
 
 import pytest
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
+from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
@@ -245,6 +246,19 @@ def test_downstream_script_failure_keeps_receipt_and_can_retry(session, actor):
     request = message(actor, "script-failure", 17)
     assert api.execute_command(session, request).outcome == "workflow_error"
     assert instance.status == "error"
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=actor[0], process_instance_id=instance.id
+        ),
+    )
+    failed_events = [
+        event
+        for event in events
+        if event.event_type == api.TaskEventType.task_failed.value
+    ]
+    assert len(failed_events) == 1
+    assert failed_events[0].task_guid is not None
     assert api.execute_command(session, request).outcome == "workflow_error"
     api.execute_command(
         session,
@@ -262,6 +276,245 @@ def test_downstream_script_failure_keeps_receipt_and_can_retry(session, actor):
         session, api.RetryProcessInstanceCommand(actor[0], instance.id, actor[1])
     )
     assert instance.status == "complete"
+
+
+def test_message_script_failure_rollback_restores_wait_and_receipt(session, actor):
+    xml = BPMN.replace(
+        '<sequenceFlow id="from_payment" sourceRef="payment_catch" targetRef="end"/>',
+        '<scriptTask id="verify"><script>assert approved</script></scriptTask>'
+        '<sequenceFlow id="from_payment" sourceRef="payment_catch" targetRef="verify"/>'
+        '<sequenceFlow id="from_verify" sourceRef="verify" targetRef="end"/>',
+    )
+    instance = start(session, actor, deploy(session, actor, xml), 17)
+    instance_id = instance.id
+    session.commit()
+    request = message(actor, "rollback-script-failure", 17)
+
+    assert api.execute_command(session, request).outcome == "workflow_error"
+    assert instance.status == "error"
+    session.rollback()
+    session.expire_all()
+
+    restored = api.execute_query(
+        session,
+        api.GetProcessInstanceQuery(
+            tenant_id=actor[0], process_instance_id=instance_id
+        ),
+    )
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=actor[0], process_instance_id=instance_id
+        ),
+    )
+    assert restored.status == "waiting"
+    assert not any(
+        event.event_type == api.TaskEventType.task_failed.value for event in events
+    )
+    assert (
+        session.scalar(
+            select(MessageSubscriptionModel.task_guid).where(
+                MessageSubscriptionModel.process_instance_id == instance_id
+            )
+        )
+        is not None
+    )
+    assert session.scalar(select(MessageDeliveryReceiptModel.delivery_id)) is None
+
+    assert api.execute_command(session, request).outcome == "workflow_error"
+    assert restored.status == "error"
+    assert session.scalar(select(MessageDeliveryReceiptModel.delivery_id)) == (
+        "rollback-script-failure"
+    )
+
+
+@pytest.mark.parametrize("commit_failure", [False, True], ids=["rollback", "commit"])
+def test_nested_message_start_failure_respects_caller_transaction(
+    engine, session, actor, commit_failure, monkeypatch: pytest.MonkeyPatch
+):
+    original_flow = """    <startEvent id="start"/>
+    <intermediateCatchEvent id="payment_catch">
+      <messageEventDefinition messageRef="tns:payment_message"/>
+    </intermediateCatchEvent>
+    <endEvent id="end"/>
+    <sequenceFlow id="to_payment" sourceRef="start" targetRef="payment_catch"/>
+    <sequenceFlow id="from_payment" sourceRef="payment_catch" targetRef="end"/>"""
+    replacement = """    <startEvent id="start"/>
+    <intermediateCatchEvent id="wait">
+      <timerEventDefinition><timeDate>'2099-01-01T00:00:00Z'</timeDate>
+      </timerEventDefinition>
+    </intermediateCatchEvent>
+    <endEvent id="end"/>
+    <sequenceFlow id="to_wait" sourceRef="start" targetRef="wait"/>
+    <sequenceFlow id="from_wait" sourceRef="wait" targetRef="end"/>
+    <subProcess id="message_handler" triggeredByEvent="true">
+      <startEvent id="payment_catch" isInterrupting="true">
+        <messageEventDefinition messageRef="tns:payment_message"/>
+      </startEvent>
+      <scriptTask id="verify"><script>verified = True</script></scriptTask>
+      <endEvent id="handler_end"/>
+      <sequenceFlow id="handler_verify" sourceRef="payment_catch"
+                    targetRef="verify"/>
+      <sequenceFlow id="verify_end" sourceRef="verify" targetRef="handler_end"/>
+    </subProcess>"""
+    xml = BPMN.replace(original_flow, replacement)
+    assert xml != BPMN
+
+    instance = start(session, actor, deploy(session, actor, xml), 17)
+    instance_id = instance.id
+    session.commit()
+
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    fail_once = True
+    verify_calls = 0
+
+    def fail_first_nested_script(script_engine, task, script, external_context=None):
+        nonlocal fail_once, verify_calls
+        if task.task_spec.name == "verify":
+            verify_calls += 1
+            if fail_once:
+                fail_once = False
+                raise script_engine.create_task_exec_exception(
+                    task, script, RuntimeError("nested message handler failed")
+                )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_first_nested_script)
+    request = message(actor, "nested-message-failure", 17)
+    receipt = api.execute_command(session, request)
+    assert receipt.outcome == "workflow_error"
+    assert instance.status == "error"
+
+    if commit_failure:
+        session.commit()
+        session.expire_all()
+        restored = api.execute_query(
+            session,
+            api.GetProcessInstanceQuery(
+                tenant_id=actor[0], process_instance_id=instance_id
+            ),
+        )
+        events = api.execute_query(
+            session,
+            api.GetProcessInstanceEventsQuery(
+                tenant_id=actor[0], process_instance_id=instance_id
+            ),
+        )
+        failed_workflow = _restore_workflow(restored.workflow_state_json)
+        failed_tasks = failed_workflow.get_tasks(state=TaskState.ERROR)
+        committed_receipt = session.scalar(
+            select(MessageDeliveryReceiptModel).where(
+                MessageDeliveryReceiptModel.delivery_id == request.delivery_id
+            )
+        )
+        assert restored.status == "error"
+        assert [task.task_spec.name for task in failed_tasks] == ["verify"]
+        assert committed_receipt is not None
+        assert committed_receipt.outcome == "workflow_error"
+        failed_event_guids = [
+            event.task_guid
+            for event in events
+            if event.event_type == api.TaskEventType.task_failed.value
+        ]
+        assert failed_event_guids == [str(failed_tasks[0].id)]
+        assert any(
+            event.event_type == api.TaskEventType.task_failed.value
+            and event.task_guid == str(failed_tasks[0].id)
+            for event in events
+        )
+        session.rollback()
+        with Session(engine) as restarted:
+            replay = api.execute_command(restarted, request)
+            assert replay.delivery_id == committed_receipt.delivery_id
+            assert replay.outcome == "workflow_error"
+            assert verify_calls == 1
+            replay_events = api.execute_query(
+                restarted,
+                api.GetProcessInstanceEventsQuery(
+                    tenant_id=actor[0], process_instance_id=instance_id
+                ),
+            )
+            assert [
+                event.task_guid
+                for event in replay_events
+                if event.event_type == api.TaskEventType.task_failed.value
+            ] == failed_event_guids
+            api.execute_command(
+                restarted,
+                api.RetryProcessInstanceCommand(actor[0], instance_id, actor[1]),
+            )
+            assert (
+                api.execute_query(
+                    restarted,
+                    api.GetProcessInstanceQuery(
+                        tenant_id=actor[0], process_instance_id=instance_id
+                    ),
+                ).status
+                == "complete"
+            )
+            retried_events = api.execute_query(
+                restarted,
+                api.GetProcessInstanceEventsQuery(
+                    tenant_id=actor[0], process_instance_id=instance_id
+                ),
+            )
+            assert [
+                event.task_guid
+                for event in retried_events
+                if event.event_type == api.TaskEventType.task_failed.value
+            ] == failed_event_guids
+            restarted.commit()
+        assert verify_calls == 2
+        session.expire_all()
+        assert (
+            api.execute_query(
+                session,
+                api.GetProcessInstanceQuery(
+                    tenant_id=actor[0], process_instance_id=instance_id
+                ),
+            ).status
+            == "complete"
+        )
+    else:
+        session.rollback()
+        session.expire_all()
+        restored = api.execute_query(
+            session,
+            api.GetProcessInstanceQuery(
+                tenant_id=actor[0], process_instance_id=instance_id
+            ),
+        )
+        events = api.execute_query(
+            session,
+            api.GetProcessInstanceEventsQuery(
+                tenant_id=actor[0], process_instance_id=instance_id
+            ),
+        )
+        assert restored.status == "waiting"
+        assert not any(
+            event.event_type == api.TaskEventType.task_failed.value for event in events
+        )
+        assert (
+            session.scalar(
+                select(MessageDeliveryReceiptModel).where(
+                    MessageDeliveryReceiptModel.delivery_id == request.delivery_id
+                )
+            )
+            is None
+        )
+        assert (
+            session.scalar(
+                select(MessageSubscriptionModel.task_guid).where(
+                    MessageSubscriptionModel.process_instance_id == instance_id
+                )
+            )
+            is not None
+        )
+        receipt = api.execute_command(session, request)
+        assert receipt.outcome == "delivered"
+        assert restored.status == "complete"
 
 
 def test_embedded_catch_receives_the_optional_message_variable(session, actor):

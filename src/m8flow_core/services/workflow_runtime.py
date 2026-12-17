@@ -281,31 +281,14 @@ def initialize_process_instance_workflow(
             autonomous_failure_state_persistence=True,
         )
     except WorkflowTaskException as exc:
-        # A failing script left the new instance with no workflow state, so no
-        # record of where it failed. Save that snapshot, as a service-task
-        # failure does, but leave the status to the host, which handles script
-        # failures itself.
-        if _failure_state_may_use_independent_session(process_instance, workflow):
-            _persist_service_task_failure_state_in_independent_session(
-                session,
-                tenant_id=tenant_id,
-                process_instance_id=process_instance.id,
-                workflow=workflow,
-                occurred_at=occurred_at,
-                transition_to_error=False,
-            )
-        _persist_workflow_recovery_state(session, process_instance, workflow)
-        failed_task = _failed_task(workflow, exc)
-        if failed_task is not None and failed_task.state == TaskState.ERROR:
-            record_process_instance_event(
-                session,
-                tenant_id=tenant_id,
-                process_instance_id=process_instance.id,
-                event_type=TaskEventType.task_failed,
-                occurred_at=occurred_at,
-                task_guid=str(failed_task.id),
-            )
-        session.flush()
+        _transition_failed_workflow_task_if_needed(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            exc=exc,
+        )
         raise
 
     return _finalize_initialized_process_instance_workflow(
@@ -556,14 +539,13 @@ def _initialize_process_instance_from_timer_start_definition(
                         autonomous_failure_state_persistence=False,
                     )
     except WorkflowTaskException as exc:
-        failed_task = _failed_task(workflow, exc)
-        _transition_process_instance_to_error_for_failed_workflow_task(
+        _transition_failed_workflow_task_if_needed(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
-            failed_task_guid=(str(failed_task.id) if failed_task is not None else None),
+            exc=exc,
         )
         return process_instance
     return _finalize_initialized_process_instance_workflow(
@@ -685,14 +667,13 @@ def _start_collaboration_participant(
     except WorkflowTaskException as exc:
         if not timer_start and conditional_data is None:
             raise
-        failed_task = _failed_task(workflow, exc)
-        _transition_process_instance_to_error_for_failed_workflow_task(
+        _transition_failed_workflow_task_if_needed(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
-            failed_task_guid=(str(failed_task.id) if failed_task is not None else None),
+            exc=exc,
         )
         return process_instance
     return _finalize_initialized_process_instance_workflow(
@@ -1007,14 +988,13 @@ def _initialize_process_instance_from_conditional_start(
             occurred_at=occurred_at,
         )
     except WorkflowTaskException as exc:
-        failed_task = _failed_task(workflow, exc)
-        _transition_process_instance_to_error_for_failed_workflow_task(
+        _transition_failed_workflow_task_if_needed(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
-            failed_task_guid=(str(failed_task.id) if failed_task is not None else None),
+            exc=exc,
         )
         return process_instance
     except (ServiceTaskExecutionError, CompensationExecutionError):
@@ -1133,18 +1113,14 @@ def advance_process_instance_workflow(
         # Unlike initialization, a normal task advance has no outer recovery
         # handler. Persist script failures here so the failed run and its retry
         # checkpoint survive the exception returned to the caller.
-        if process_instance.status != ProcessInstanceStatus.error.value:
-            failed_task = _failed_task(workflow, exc)
-            _transition_process_instance_to_error_for_failed_workflow_task(
-                session,
-                tenant_id=tenant_id,
-                process_instance=process_instance,
-                workflow=workflow,
-                occurred_at=occurred_at,
-                failed_task_guid=(
-                    str(failed_task.id) if failed_task is not None else None
-                ),
-            )
+        _transition_failed_workflow_task_if_needed(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            exc=exc,
+        )
         raise
 
     _persist_workflow_state(
@@ -1808,7 +1784,7 @@ def _run_workflow_with_service_task_failure_handling(
         if (
             autonomous_failure_state_persistence
             and _failure_state_may_use_independent_session(process_instance, workflow)
-            and _persist_service_task_failure_state_in_independent_session(
+            and _persist_workflow_task_failure_state_in_independent_session(
                 session,
                 tenant_id=tenant_id,
                 process_instance_id=process_instance.id,
@@ -1831,15 +1807,33 @@ def _run_workflow_with_service_task_failure_handling(
             exc.compensation_recovery_flushed = True
         raise
     except WorkflowTaskException as exc:
-        if has_managed_messages(workflow) or has_data_stores(workflow):
-            _transition_process_instance_to_error_for_failed_workflow_task(
+        failed_task = _failed_task(workflow, exc)
+        failed_task_guid = (
+            str(failed_task.id)
+            if failed_task is not None and failed_task.state == TaskState.ERROR
+            else None
+        )
+        if (
+            autonomous_failure_state_persistence
+            and _failure_state_may_use_independent_session(process_instance, workflow)
+            and _persist_workflow_task_failure_state_in_independent_session(
                 session,
                 tenant_id=tenant_id,
-                process_instance=process_instance,
+                process_instance_id=process_instance.id,
                 workflow=workflow,
                 occurred_at=occurred_at,
-                failed_task_guid=str(exc.task.id),
+                failed_task_guid=failed_task_guid,
             )
+        ):
+            raise
+        _transition_process_instance_to_error_for_failed_workflow_task(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            failed_task_guid=failed_task_guid,
+        )
         raise
 
 
@@ -1993,14 +1987,14 @@ def _nearest_error_catcher(failed: Any, code: str) -> Any:
     return None
 
 
-def _persist_service_task_failure_state_in_independent_session(
+def _persist_workflow_task_failure_state_in_independent_session(
     session: Session,
     *,
     tenant_id: str,
     process_instance_id: int,
     workflow: BpmnWorkflow,
     occurred_at: datetime,
-    transition_to_error: bool = True,
+    failed_task_guid: str | None = None,
 ) -> bool:
     engine = _session_engine(session)
     if engine is None:
@@ -2022,19 +2016,15 @@ def _persist_service_task_failure_state_in_independent_session(
             autonomous_session.rollback()
             return False
 
-        if transition_to_error:
-            _transition_process_instance_to_error_for_failed_workflow_task(
-                autonomous_session,
-                tenant_id=tenant_id,
-                process_instance=process_instance,
-                workflow=workflow,
-                occurred_at=occurred_at,
-                recovery_only=True,
-            )
-        else:
-            _persist_workflow_recovery_state(
-                autonomous_session, process_instance, workflow
-            )
+        _transition_process_instance_to_error_for_failed_workflow_task(
+            autonomous_session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            failed_task_guid=failed_task_guid,
+            recovery_only=True,
+        )
         autonomous_session.commit()
         return True
     except Exception:
@@ -2125,6 +2115,33 @@ def _errored_service_tasks(workflow: BpmnWorkflow) -> list[Task]:
         for task in runtime_tasks(workflow, state=TaskState.ERROR)
         if type(getattr(task, "task_spec", object())).__name__ == "ServiceTask"
     ]
+
+
+def _transition_failed_workflow_task_if_needed(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance: ProcessInstanceModel,
+    workflow: BpmnWorkflow,
+    occurred_at: datetime,
+    exc: WorkflowTaskException,
+) -> None:
+    if process_instance.status == ProcessInstanceStatus.error.value:
+        return
+    failed_task = _failed_task(workflow, exc)
+    failed_task_guid = (
+        str(failed_task.id)
+        if failed_task is not None and failed_task.state == TaskState.ERROR
+        else None
+    )
+    _transition_process_instance_to_error_for_failed_workflow_task(
+        session,
+        tenant_id=tenant_id,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+        failed_task_guid=failed_task_guid,
+    )
 
 
 def _require_source_bpmn_xml(process_definition: BpmnProcessDefinitionModel) -> str:

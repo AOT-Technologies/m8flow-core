@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Lock
+from typing import Any
 
 import pytest
 from SpiffWorkflow.util.task import TaskState
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 from m8flow_core import api
 from m8flow_core.db import session_scope
 from m8flow_core.models.group import GroupModel
+from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.task_definition import TaskDefinitionModel
 from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
@@ -30,15 +32,194 @@ from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.lane_assignment import find_or_create_lane_group
 from m8flow_core.services.workflow_runtime import (
     _build_workflow,
-    _persist_service_task_failure_state_in_independent_session,
+    _failure_state_may_use_independent_session,
+    _persist_workflow_task_failure_state_in_independent_session,
     _prepare_process_instance_from_definition_in_session,
     _restore_workflow,
+    _serialize_runtime_workflow,
     _service_task_execution_context,
 )
 
 SERVICE_TASK_RUNTIME_BPMN_PATH = (
     Path(__file__).with_name("fixtures") / "service_task_runtime_poc.bpmn"
 )
+
+RECOVERY_POLICY_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  id="definitions" targetNamespace="https://example.test/bpmn">
+  <bpmn:signal id="signal" name="Signal"/>
+  <bpmn:process id="policy" isExecutable="true">
+    <bpmn:startEvent id="start"/>
+    <bpmn:sequenceFlow id="start_to_subprocess" sourceRef="start" targetRef="nested"/>
+    <bpmn:subProcess id="nested">
+      <bpmn:startEvent id="nested_start"/>
+      <bpmn:sequenceFlow id="nested_start_to_signal" sourceRef="nested_start"
+                         targetRef="signal_catch"/>
+      <bpmn:intermediateCatchEvent id="signal_catch">
+        <bpmn:signalEventDefinition signalRef="signal"/>
+      </bpmn:intermediateCatchEvent>
+      <bpmn:sequenceFlow id="signal_to_end" sourceRef="signal_catch"
+                         targetRef="nested_end"/>
+      <bpmn:endEvent id="nested_end"/>
+    </bpmn:subProcess>
+    <bpmn:sequenceFlow id="subprocess_to_end" sourceRef="nested" targetRef="end"/>
+    <bpmn:endEvent id="end"/>
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
+RECOVERY_POLICY_PLAIN_BPMN = """<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    targetNamespace="https://example.test/bpmn">
+  <bpmn:process id="policy" isExecutable="true">
+    <bpmn:startEvent id="start"/><bpmn:endEvent id="end"/>
+    <bpmn:sequenceFlow id="flow" sourceRef="start" targetRef="end"/>
+  </bpmn:process>
+</bpmn:definitions>"""
+
+RECOVERY_POLICY_DATA_STORE_BPMN = """<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    targetNamespace="https://example.test/bpmn">
+  <bpmn:process id="policy" isExecutable="true">
+    <bpmn:dataStore id="store" name="Store"/>
+    <bpmn:startEvent id="start"/>
+    <bpmn:scriptTask id="write"><bpmn:script>value = {}</bpmn:script>
+      <bpmn:dataOutputAssociation id="write_output">
+        <bpmn:sourceRef>output</bpmn:sourceRef>
+        <bpmn:targetRef>store_reference</bpmn:targetRef>
+      </bpmn:dataOutputAssociation>
+    </bpmn:scriptTask>
+    <bpmn:dataStoreReference id="store_reference" dataStoreRef="store"/>
+    <bpmn:endEvent id="end"/>
+    <bpmn:sequenceFlow id="to_write" sourceRef="start" targetRef="write"/>
+    <bpmn:sequenceFlow id="to_end" sourceRef="write" targetRef="end"/>
+  </bpmn:process>
+</bpmn:definitions>"""
+
+RECOVERY_POLICY_NESTED_DATA_STORE_BPMN = """<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    targetNamespace="https://example.test/bpmn">
+  <bpmn:process id="policy" isExecutable="true">
+    <bpmn:dataStore id="store" name="Store"/>
+    <bpmn:startEvent id="start"/>
+    <bpmn:subProcess id="nested">
+      <bpmn:startEvent id="nested_start"/>
+      <bpmn:scriptTask id="write"><bpmn:script>value = {}</bpmn:script>
+        <bpmn:dataOutputAssociation id="write_output">
+          <bpmn:sourceRef>output</bpmn:sourceRef>
+          <bpmn:targetRef>store_reference</bpmn:targetRef>
+        </bpmn:dataOutputAssociation>
+      </bpmn:scriptTask>
+      <bpmn:dataStoreReference id="store_reference" dataStoreRef="store"/>
+      <bpmn:endEvent id="nested_end"/>
+      <bpmn:sequenceFlow id="nested_to_write" sourceRef="nested_start"
+                         targetRef="write"/>
+      <bpmn:sequenceFlow id="write_to_end" sourceRef="write" targetRef="nested_end"/>
+    </bpmn:subProcess>
+    <bpmn:endEvent id="end"/>
+    <bpmn:sequenceFlow id="start_to_nested" sourceRef="start" targetRef="nested"/>
+    <bpmn:sequenceFlow id="nested_to_end" sourceRef="nested" targetRef="end"/>
+  </bpmn:process>
+</bpmn:definitions>"""
+
+RECOVERY_POLICY_COMPENSATION_BPMN = """<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    targetNamespace="https://example.test/bpmn">
+  <bpmn:process id="policy" isExecutable="true">
+    <bpmn:startEvent id="start"/>
+    <bpmn:scriptTask id="charge">
+      <bpmn:script>charged = True</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:boundaryEvent id="undo_boundary" attachedToRef="charge"
+                        cancelActivity="false">
+      <bpmn:compensateEventDefinition/>
+    </bpmn:boundaryEvent>
+    <bpmn:association id="undo_association" sourceRef="undo_boundary"
+                      targetRef="undo_charge"/>
+    <bpmn:scriptTask id="undo_charge" isForCompensation="true">
+      <bpmn:script>undone = True</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:intermediateThrowEvent id="compensate">
+      <bpmn:compensateEventDefinition waitForCompletion="true"/>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:userTask id="after"/><bpmn:endEvent id="end"/>
+    <bpmn:sequenceFlow id="start_charge" sourceRef="start" targetRef="charge"/>
+    <bpmn:sequenceFlow id="charge_compensate" sourceRef="charge"
+                       targetRef="compensate"/>
+    <bpmn:sequenceFlow id="compensate_after" sourceRef="compensate" targetRef="after"/>
+    <bpmn:sequenceFlow id="after_end" sourceRef="after" targetRef="end"/>
+  </bpmn:process>
+</bpmn:definitions>"""
+
+RECOVERY_POLICY_NESTED_COMPENSATION_BPMN = """<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    targetNamespace="https://example.test/bpmn">
+  <bpmn:process id="policy" isExecutable="true">
+    <bpmn:startEvent id="start"/>
+    <bpmn:subProcess id="nested">
+      <bpmn:startEvent id="nested_start"/>
+      <bpmn:scriptTask id="charge">
+        <bpmn:script>charged = True</bpmn:script>
+      </bpmn:scriptTask>
+      <bpmn:boundaryEvent id="undo_boundary" attachedToRef="charge"
+                          cancelActivity="false">
+        <bpmn:compensateEventDefinition/>
+      </bpmn:boundaryEvent>
+      <bpmn:association id="undo_association" sourceRef="undo_boundary"
+                        targetRef="undo_charge"/>
+      <bpmn:userTask id="undo_charge" isForCompensation="true"/>
+      <bpmn:endEvent id="nested_end"/>
+      <bpmn:sequenceFlow id="nested_charge" sourceRef="nested_start"
+                         targetRef="charge"/>
+      <bpmn:sequenceFlow id="charge_end" sourceRef="charge" targetRef="nested_end"/>
+    </bpmn:subProcess>
+    <bpmn:endEvent id="compensate"><bpmn:compensateEventDefinition/></bpmn:endEvent>
+    <bpmn:sequenceFlow id="start_nested" sourceRef="start" targetRef="nested"/>
+    <bpmn:sequenceFlow id="nested_compensate" sourceRef="nested"
+                       targetRef="compensate"/>
+  </bpmn:process>
+</bpmn:definitions>"""
+
+RECOVERY_POLICY_MANAGED_MESSAGE_BPMN = (
+    Path(__file__)
+    .parent.joinpath("fixtures", "message_waiting.bpmn")
+    .read_text(encoding="utf-8")
+)
+
+RECOVERY_POLICY_NESTED_MANAGED_MESSAGE_BPMN = """<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    xmlns:tns="https://example.test/bpmn"
+    targetNamespace="https://example.test/bpmn">
+  <bpmn:message id="notice" name="Notice"/>
+  <bpmn:correlationProperty id="case_number">
+    <bpmn:correlationPropertyRetrievalExpression messageRef="tns:notice">
+      <bpmn:messagePath>caseNumber</bpmn:messagePath>
+    </bpmn:correlationPropertyRetrievalExpression>
+  </bpmn:correlationProperty>
+  <bpmn:collaboration id="collaboration">
+    <bpmn:participant id="receiver" processRef="tns:policy"/>
+    <bpmn:correlationKey id="case_key" name="Case">
+      <bpmn:correlationPropertyRef>tns:case_number</bpmn:correlationPropertyRef>
+    </bpmn:correlationKey>
+  </bpmn:collaboration>
+  <bpmn:process id="policy" isExecutable="true">
+    <bpmn:startEvent id="start"/><bpmn:endEvent id="end"/>
+    <bpmn:sequenceFlow id="flow" sourceRef="start" targetRef="end"/>
+    <bpmn:correlationSubscription correlationKeyRef="tns:case_key">
+      <bpmn:correlationPropertyBinding correlationPropertyRef="tns:case_number">
+        <bpmn:dataPath>case_number</bpmn:dataPath>
+      </bpmn:correlationPropertyBinding>
+    </bpmn:correlationSubscription>
+    <bpmn:subProcess id="message_handler" triggeredByEvent="true">
+      <bpmn:startEvent id="message_start" isInterrupting="true">
+        <bpmn:messageEventDefinition messageRef="tns:notice"/>
+      </bpmn:startEvent>
+      <bpmn:endEvent id="handler_end"/>
+      <bpmn:sequenceFlow id="handler_flow" sourceRef="message_start"
+                         targetRef="handler_end"/>
+    </bpmn:subProcess>
+  </bpmn:process>
+</bpmn:definitions>"""
 
 
 @dataclass
@@ -51,6 +232,16 @@ class RecordedServiceTaskRequest:
     task_guid: str | None
     task_name: str | None
     task_type: str | None
+
+
+class RecoveryPolicyDataStoreProvider:
+    def read(self, context: Any) -> api.DataStoreSnapshot:
+        return api.DataStoreSnapshot({}, 0)
+
+    def write(
+        self, context: Any, value: Any, expected_version: int
+    ) -> api.DataStoreSnapshot:
+        return api.DataStoreSnapshot(value, expected_version + 1)
 
 
 @dataclass
@@ -905,7 +1096,7 @@ def test_autonomous_failure_persistence_skips_task_definition_sync(
         with pytest.raises(api.ServiceTaskExecutionError):
             workflow.run_all(halt_on_manual=True)
 
-    persisted = _persist_service_task_failure_state_in_independent_session(
+    persisted = _persist_workflow_task_failure_state_in_independent_session(
         session,
         tenant_id=tenant.id,
         process_instance_id=process_instance.id,
@@ -945,6 +1136,75 @@ def test_autonomous_failure_persistence_skips_task_definition_sync(
         api.ProcessLifecycleEventType.process_instance_error.value,
     ]
     assert task_definitions == []
+
+
+@pytest.mark.parametrize(
+    ("excluded_feature", "expected"),
+    [
+        (None, True),
+        ("collaboration", False),
+        ("compensation", False),
+        ("nested_compensation", False),
+        ("persistent_data_store", False),
+        ("nested_data_store", False),
+        ("managed_message", False),
+        ("nested_managed_message", False),
+        ("nested_signal", False),
+    ],
+    ids=[
+        "eligible-workflow",
+        "collaboration-instance",
+        "compensation-workflow",
+        "compensation-in-subprocess",
+        "persistent-data-store",
+        "persistent-data-store-in-subprocess",
+        "managed-message",
+        "managed-message-in-event-subprocess",
+        "signal-in-nested-subprocess",
+    ],
+)
+@pytest.mark.parametrize("restored", [False, True], ids=["fresh", "restored"])
+def test_independent_failure_recovery_eligibility_matrix(
+    excluded_feature: str | None,
+    expected: bool,
+    restored: bool,
+) -> None:
+    bpmn_xml = {
+        "compensation": RECOVERY_POLICY_COMPENSATION_BPMN,
+        "nested_compensation": RECOVERY_POLICY_NESTED_COMPENSATION_BPMN,
+        "persistent_data_store": RECOVERY_POLICY_DATA_STORE_BPMN,
+        "nested_data_store": RECOVERY_POLICY_NESTED_DATA_STORE_BPMN,
+        "managed_message": RECOVERY_POLICY_MANAGED_MESSAGE_BPMN,
+        "nested_managed_message": RECOVERY_POLICY_NESTED_MANAGED_MESSAGE_BPMN,
+        "nested_signal": RECOVERY_POLICY_BPMN,
+    }.get(excluded_feature, RECOVERY_POLICY_PLAIN_BPMN)
+    process_id = (
+        "wait_for_payment" if excluded_feature == "managed_message" else "policy"
+    )
+    if excluded_feature in {"persistent_data_store", "nested_data_store"}:
+        with api.data_store_provider_scope(RecoveryPolicyDataStoreProvider()):
+            workflow = _build_workflow(
+                bpmn_xml=bpmn_xml,
+                dmn_xml=None,
+                bpmn_process_id=process_id,
+            )
+    else:
+        workflow = _build_workflow(
+            bpmn_xml=bpmn_xml,
+            dmn_xml=None,
+            bpmn_process_id=process_id,
+        )
+    if restored:
+        workflow = _restore_workflow(_serialize_runtime_workflow(workflow))
+    process_instance = ProcessInstanceModel(
+        collaboration_correlation_key=(
+            "correlation" if excluded_feature == "collaboration" else None
+        )
+    )
+    assert (
+        _failure_state_may_use_independent_session(process_instance, workflow)
+        is expected
+    )
 
 
 def test_retry_process_instance_reruns_failed_service_task(

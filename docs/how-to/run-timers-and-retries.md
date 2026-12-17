@@ -110,6 +110,14 @@ Because your application owns the transaction, decide whether to commit the
 jobs that succeeded or roll back the whole batch. With `engine.begin()`, as in
 the preceding example, an escaping error rolls back the batch.
 
+For eligible workflows, a failed task reached during a timer wake can save its
+error state in a separate recovery transaction. Other workflows keep that
+state in the scheduler transaction. Commit after handling the scheduler error
+to retain the failure and retire the timer job; rolling back restores the
+waiting workflow and due job, so the same occurrence can run again. See
+[the failure transaction rule](../explanation/service-task-execution.md#the-failure-transaction-rule)
+for the eligibility rules.
+
 ## Schedule a retry for a failed process instance
 
 A scheduled retry reopens the same process instance later. It doesn't create
