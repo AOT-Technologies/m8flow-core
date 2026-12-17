@@ -3,6 +3,8 @@
 
 """External receive-task delivery and maintenance of persisted legacy waits."""
 
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -476,7 +478,7 @@ def test_legacy_receive_recovery_uses_instance_bpmn_version(
 
 @pytest.mark.parametrize("foreign_version", [False, True], ids=["missing", "foreign"])
 def test_legacy_receive_recovery_requires_same_tenant_version(
-    session, actor, foreign_version
+    session, actor, caplog, foreign_version
 ):
     instance = start(session, actor, deploy(session, actor, CORRELATED), order=501)
     persist_legacy_receive(session, instance)
@@ -492,10 +494,78 @@ def test_legacy_receive_recovery_requires_same_tenant_version(
         instance.bpmn_version_id = None
 
     assert reindex_message_subscriptions(session, actor[0]) == 0
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "m8flow_core.message_upgrade"
+    ] == [
+        f"Skipped legacy message waits for tenant {actor[0]!r} and instance "
+        f"{instance.id} because historical BPMN is unavailable "
+        f"(bpmn_version_id={instance.bpmn_version_id})"
+    ]
     assert instance.workflow_state_json == before
     assert instance.status == "waiting"
+    assert not session.scalars(
+        select(MessageSubscriptionModel).where(
+            MessageSubscriptionModel.process_instance_id == instance.id
+        )
+    ).all()
     with pytest.raises(api.NotFoundError):
         api.execute_command(session, message(actor, order=501))
+
+
+def test_message_upgrade_cli_reports_skipped_waits_and_recovers_others(
+    engine, session, actor, monkeypatch
+):
+    definition = deploy(session, actor, SIMPLE)
+    skipped = start(session, actor, definition)
+    persist_legacy_receive(session, skipped)
+    skipped.bpmn_version_id = None
+    recoverable = start(session, actor, definition)
+    persist_legacy_receive(session, recoverable)
+
+    later_definition = deploy(session, actor, CORRELATED, "future-receive")
+    later = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=actor[0],
+            bpmn_process_definition_id=later_definition.id,
+            process_initiator_id=actor[1],
+        ),
+    )
+    assert later.status == "user_input_required"
+    persist_legacy_receive(session, later)
+    later.bpmn_version_id = None
+    session.commit()
+
+    monkeypatch.setenv(
+        "M8FLOW_DATABASE_URL", engine.url.render_as_string(hide_password=False)
+    )
+    monkeypatch.setenv("M8FLOW_DATABASE_ECHO", "false")
+    completed = subprocess.run(
+        [sys.executable, "-m", "m8flow_core.message_upgrade", actor[0]],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert (
+        completed.stdout.strip()
+        == "Upgraded message waits in 1 stored workflow snapshots"
+    )
+    warnings = [
+        line
+        for line in completed.stderr.splitlines()
+        if "Skipped legacy message waits" in line
+    ]
+    assert len(warnings) == 1
+    assert f"tenant {actor[0]!r} and instance {skipped.id} " in warnings[0]
+    assert "bpmn_version_id=None" in warnings[0]
+    assert session.scalars(
+        select(MessageSubscriptionModel.process_instance_id).where(
+            MessageSubscriptionModel.m8f_tenant_id == actor[0]
+        )
+    ).all() == [recoverable.id]
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["called", "nested"])

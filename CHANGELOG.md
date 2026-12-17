@@ -50,7 +50,8 @@ and what each version part means.
   variables. Models with one executable receiver and a black-box sender import
   as single-process definitions. The tenant-scoped message maintenance command
   also upgrades compatible legacy Receive Task snapshots using the BPMN version
-  recorded on the instance. It preserves workflow progress and supports called
+  recorded on the instance and reports skipped legacy waits when the historical
+  BPMN is unavailable. It preserves workflow progress and supports called
   processes when the original child BPMN is supplied. Import reports incomplete
   correlation and rejects unsupported Receive Task start and collaboration
   configurations.

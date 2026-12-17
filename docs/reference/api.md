@@ -132,10 +132,11 @@ retain their historical request digest.
 The maintenance function `m8flow_core.message_upgrade.reindex_message_subscriptions`
 accepts a caller-owned session and tenant ID. For single-process definitions, it
 uses the BPMN snapshot identified by the instance's `bpmn_version_id` and skips
-instances without a matching snapshot in the tenant. For Call Activities, pass
-`call_activity_resolver=` with the historical child definitions for each parent
-instance. The function returns the number of snapshots upgraded in the caller's
-transaction.
+instances without a matching snapshot in the tenant. It logs a warning with the
+tenant, instance ID, and recorded version ID for each skipped instance with an
+active legacy message wait. For Call Activities, pass `call_activity_resolver=`
+with the historical child definitions for each parent instance. The function
+returns the number of snapshots upgraded in the caller's transaction.
 
 ### Signal publication and delivery
 

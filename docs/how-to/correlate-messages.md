@@ -93,11 +93,21 @@ python -m m8flow_core.message_upgrade TENANT_ID
 
 The command reindexes compatible single-process waits, including legacy Receive
 Tasks, using the BPMN version recorded on each instance and its stored workflow state.
-It skips instances without a matching BPMN version in the tenant. It preserves
-task GUIDs and completed work without replaying workflow steps. The command is
-safe to rerun. Suspended instances are upgraded and become eligible after they
-resume. Terminal instances are excluded. Stop all workflow writers and run the
-command separately for each tenant after deploying the fixed core release.
+It preserves task GUIDs and completed work without replaying workflow steps.
+The command is safe to rerun. Suspended instances are upgraded and become
+eligible after they resume. Terminal instances are excluded. Stop all workflow
+writers and run the command separately for each tenant after deploying the
+fixed core release.
+
+The command prints the upgraded count to stdout and warns on stderr for each
+instance with an active legacy message wait and no matching historical BPMN
+snapshot in the tenant. Each warning includes the tenant, instance ID, and
+recorded `bpmn_version_id`. Other eligible waits are upgraded in the same run.
+For each skipped instance, recover the exact BPMN snapshot from the deployment
+archive or backup and verify its association with the instance in that tenant
+before rerunning the command. If you cannot establish the original snapshot,
+escalate the instance to the application operator for manual recovery. The
+skipped wait remains ineligible for message delivery until recovered.
 
 For waits inside externally resolved Call Activities, run the maintenance
 function from the host with the original child BPMN for each instance:

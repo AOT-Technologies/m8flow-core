@@ -19,6 +19,7 @@ from SpiffWorkflow.bpmn.specs.mixins.subworkflow_task import (
 )
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
+from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -88,7 +89,7 @@ def reindex_message_subscriptions(
     *,
     call_activity_resolver: CallActivityResolver | None = None,
 ) -> int:
-    """Update compatible waits with their original BPMN in a caller transaction."""
+    """Update compatible waits and warn about waits missing their original BPMN."""
     session.flush()
     instance_model = ProcessInstanceModel
     definition_model = BpmnProcessDefinitionModel
@@ -102,7 +103,7 @@ def reindex_message_subscriptions(
             (definition_model.id == instance_model.bpmn_process_definition_id)
             & (definition_model.m8f_tenant_id == instance_model.m8f_tenant_id),
         )
-        .join(
+        .outerjoin(
             version_model,
             (version_model.id == instance_model.bpmn_version_id)
             & (version_model.m8f_tenant_id == instance_model.m8f_tenant_id),
@@ -112,7 +113,8 @@ def reindex_message_subscriptions(
             instance_model.status.in_(
                 ("waiting", "user_input_required", "running", "suspended")
             ),
-            source_column.contains("messageEventDefinition")
+            version_model.id.is_(None)
+            | source_column.contains("messageEventDefinition")
             | source_column.contains("receiveTask")
             | source_column.contains("callActivity"),
         )
@@ -128,7 +130,23 @@ def reindex_message_subscriptions(
         if instance.bpmn_process is not None:
             session.refresh(instance.bpmn_process)
         state = instance.workflow_state_json
-        if not state or (
+        if not state:
+            continue
+        if source is None:
+            if "MessageEventDefinition" in state and any(
+                task.state == TaskState.WAITING
+                and type(task.task_spec.event_definition) is MessageEventDefinition
+                for task in _restore_workflow(state).event_manager.tasks.values()
+            ):
+                _LOGGER.warning(
+                    "Skipped legacy message waits for tenant %r and instance %s "
+                    "because historical BPMN is unavailable (bpmn_version_id=%s)",
+                    tenant_id,
+                    instance.id,
+                    instance.bpmn_version_id,
+                )
+            continue
+        if (
             "RuntimeMessageDefinition" not in state
             and "MessageEventDefinition" not in state
         ):
@@ -179,6 +197,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tenant_id", help="Stored tenant ID to reindex")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.WARNING)
     engine = build_engine()
     try:
         with Session(engine) as session, session.begin():
