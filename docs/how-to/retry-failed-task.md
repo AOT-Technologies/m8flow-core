@@ -15,6 +15,27 @@ in `error`; the failed attempt and its details are stored in
 Service Tasks and Script Tasks in compensation handlers use the same retry
 checkpoint and can be retried by their task-run UUID.
 
+When `CompleteTaskCommand` completes a human task and a downstream Script Task
+fails, both the human-task completion and the retryable failure state belong to
+the caller's transaction. If the host rolls back whenever a command raises,
+catch the `WorkflowTaskException` inside the transaction scope and commit before
+re-raising it. Otherwise the rollback also undoes the human-task completion and
+the failed task state, leaving nothing to retry:
+
+```python
+from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
+
+try:
+    api.execute_command(session, complete_task_command)
+except WorkflowTaskException:
+    session.commit()
+    raise
+```
+
+This commits all changes in that transaction. Use it only when the failed task
+state should be retained; rolling back remains appropriate when the host wants
+to discard the whole operation.
+
 Retrying a Service Task can repeat an external side effect if the connector
 completed it before reporting a failure. Make connector operations idempotent
 or deduplicate them with `request.context.task_guid`, which is stable for the

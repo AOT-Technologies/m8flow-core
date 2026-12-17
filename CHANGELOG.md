@@ -26,9 +26,12 @@ and what each version part means.
 
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
-  instance. Accepted retries record `process_instance_retried`. Added the
-  `m8flow:manualRetries` BPMN extension and `task_retry_attempt` migration for
-  durable attempt history.
+  instance, plus `GetTaskRetryAvailabilityQuery` for authorization-aware
+  availability, remaining retry counts, and safe attempt history
+  checks against the current workflow state. Accepted retries record
+  `process_instance_retried`. Added the `m8flow:manualRetries` BPMN extension,
+  the `manual_retry_limit_for_task` helper, and `task_retry_attempt` migration
+  for durable attempt history.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Top-level Multiple and Parallel Multiple Signal Starts, durable partial

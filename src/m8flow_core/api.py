@@ -45,6 +45,7 @@ from m8flow_core.application import (
     GetProcessInstanceMetadataQuery,
     GetProcessInstanceQuery,
     GetSignalPublicationQuery,
+    GetTaskRetryAvailabilityQuery,
     ImportBpmnProcessDefinitionCommand,
     InitializeProcessInstanceFromDefinitionCommand,
     InitializeProcessInstanceWorkflowCommand,
@@ -61,6 +62,9 @@ from m8flow_core.application import (
     RunSignalDeliveriesCommand,
     ScheduleProcessInstanceRetryCommand,
     SuspendProcessInstanceCommand,
+    TaskRetryAttemptSummary,
+    TaskRetryAvailability,
+    TaskRetryUnavailableReason,
     TerminateProcessInstanceCommand,
     UpsertProcessInstanceMetadataCommand,
     execute_command,
@@ -145,6 +149,7 @@ from m8flow_core.services.data_stores import (
 from m8flow_core.services.lane_assignment import resolve_lane_assignment_id
 from m8flow_core.services.manual_task_retries import (
     DEFAULT_MANUAL_RETRIES,
+    manual_retry_limit_for_task,
     validate_manual_retry_bpmn,
 )
 from m8flow_core.services.message_model import validate_message_bpmn
@@ -397,6 +402,7 @@ __all__ = [
     "MessageDeliveryConflictError",
     "MESSAGE_CORRELATE_COMMAND",
     "validate_message_bpmn",
+    "manual_retry_limit_for_task",
     "validate_manual_retry_bpmn",
     "PublishSignalCommand",
     "RunSignalDeliveriesCommand",
@@ -424,6 +430,10 @@ __all__ = [
     "get_process_instance_compensations",
     "validate_compensation_bpmn",
     "ClaimTaskCommand",
+    "GetTaskRetryAvailabilityQuery",
+    "TaskRetryAvailability",
+    "TaskRetryAttemptSummary",
+    "TaskRetryUnavailableReason",
     "CompleteTaskCommand",
     "ConnectorProxyServiceTaskConnector",
     "CreateProcessInstanceCommand",

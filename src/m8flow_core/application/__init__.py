@@ -35,11 +35,15 @@ from m8flow_core.application.queries import (
     GetProcessInstanceMetadataQuery,
     GetProcessInstanceQuery,
     GetSignalPublicationQuery,
+    GetTaskRetryAvailabilityQuery,
     ListErrorProcessInstancesQuery,
     ListProcessInstancesQuery,
     ListSignalDeliveriesQuery,
     ListSuspendedProcessInstancesQuery,
     ListTerminatedProcessInstancesQuery,
+    TaskRetryAttemptSummary,
+    TaskRetryAvailability,
+    TaskRetryUnavailableReason,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +58,10 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "GetTaskRetryAvailabilityQuery",
+    "TaskRetryAvailability",
+    "TaskRetryAttemptSummary",
+    "TaskRetryUnavailableReason",
     "CorrelateMessageCommand",
     "PublishSignalCommand",
     "RunSignalDeliveriesCommand",

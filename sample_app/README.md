@@ -118,6 +118,10 @@ To run it, follow these steps:
 8. In **Process instances**, open the instance to check its status, metadata,
    and event history.
 
+If a Script Task fails after a human task is completed, the app keeps that
+completion and the failed process state. Open the process instance and use
+**Retry failed task** to retry the failed Script Task.
+
 You can also deploy your own workflow: upload a `.bpmn` file in
 **Custom workflow from BPMN file**, or, in shared mode, enter a
 `<group>/<model>` identifier in **Import existing model from local m8flow

@@ -8,16 +8,22 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from m8flow_core.application.queries import (
+    TaskRetryAttemptSummary,
+    TaskRetryAvailability,
+    TaskRetryUnavailableReason,
+)
 from m8flow_core.errors import (
     CompensationExecutionError,
     DataStoreConflictError,
@@ -35,6 +41,7 @@ from m8flow_core.models.process_instance import (
     ProcessInstanceStatus,
 )
 from m8flow_core.models.process_instance_event import ProcessLifecycleEventType
+from m8flow_core.models.task import TaskModel
 from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
 from m8flow_core.services.authorization import (
     TASK_RETRY_COMMAND,
@@ -54,6 +61,299 @@ from m8flow_core.services.process_instances import (
 )
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_engine import _restore_workflow
+
+
+@dataclass(frozen=True, slots=True)
+class _RetryEligibility:
+    task_run_uuid: UUID
+    canonical_task_run_id: str
+    attempt_count: int
+    attempt_limit: int
+    attempts: tuple[TaskRetryAttemptSummary, ...]
+    checkpoint_state: Any
+
+
+class _RetryNotAvailableError(Exception):
+    def __init__(
+        self,
+        reason: TaskRetryUnavailableReason,
+        error: Exception,
+        *,
+        attempt_limit: int | None = None,
+        attempts: tuple[TaskRetryAttemptSummary, ...] = (),
+    ) -> None:
+        super().__init__(str(error))
+        self.reason = reason
+        self.error = error
+        self.attempt_limit = attempt_limit
+        self.attempts = attempts
+
+
+def _task_retry_usage(
+    session: Session,
+    *,
+    process_instance: ProcessInstanceModel,
+    task_run_id: str,
+) -> tuple[int, tuple[TaskRetryAttemptSummary, ...]] | None:
+    try:
+        canonical_task_run_id = str(UUID(task_run_id))
+    except (TypeError, ValueError):
+        return None
+    task = session.scalar(
+        select(TaskModel).where(
+            TaskModel.m8f_tenant_id == process_instance.m8f_tenant_id,
+            TaskModel.process_instance_id == process_instance.id,
+            TaskModel.guid == canonical_task_run_id,
+        )
+    )
+    definition = process_instance.bpmn_process_definition
+    if (
+        task is None
+        or task.task_definition.typename.lower() not in {"servicetask", "scripttask"}
+        or definition is None
+        or definition.source_bpmn_xml is None
+    ):
+        return None
+    source_task_id = task.task_definition.properties_json.get("__m8f_task_identifier")
+    if not isinstance(source_task_id, str):
+        source_task_id = task.task_definition.bpmn_identifier.rsplit("::", 1)[-1]
+    attempt_limit = manual_retry_limit_for_task(
+        definition.source_bpmn_xml,
+        source_task_id,
+    )
+    rows = session.scalars(
+        select(TaskRetryAttemptModel)
+        .where(
+            TaskRetryAttemptModel.m8f_tenant_id == process_instance.m8f_tenant_id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+            TaskRetryAttemptModel.task_run_id == canonical_task_run_id,
+        )
+        .order_by(TaskRetryAttemptModel.attempt_number)
+    )
+    attempts = tuple(
+        TaskRetryAttemptSummary(
+            attempt_number=row.attempt_number,
+            outcome=row.outcome,
+            started_at=row.started_at,
+            finished_at=row.finished_at,
+            failure_type=row.failure_type,
+        )
+        for row in rows
+    )
+    return attempt_limit, attempts
+
+
+def _availability_with_usage(
+    *,
+    available: bool,
+    reason: TaskRetryUnavailableReason | None,
+    attempt_limit: int | None,
+    attempts: tuple[TaskRetryAttemptSummary, ...],
+) -> TaskRetryAvailability:
+    attempts_used = len(attempts) if attempt_limit is not None else None
+    attempts_remaining = (
+        max(attempt_limit - len(attempts), 0) if attempt_limit is not None else None
+    )
+    return TaskRetryAvailability(
+        available=available,
+        reason=reason,
+        attempt_limit=attempt_limit,
+        attempts_used=attempts_used,
+        attempts_remaining=attempts_remaining,
+        attempts=attempts,
+    )
+
+
+def _resolve_retry_eligibility(
+    session: Session,
+    *,
+    process_instance: ProcessInstanceModel,
+    task_run_id: str,
+) -> _RetryEligibility:
+    if process_instance.status != ProcessInstanceStatus.error.value:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.process_not_in_error,
+            RetryInstanceStateError("Only errored process instances can retry a task"),
+        )
+    if process_instance.workflow_state_json is None:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.workflow_state_missing,
+            UnknownTaskRunError("The failed task run has no persisted workflow state"),
+        )
+
+    try:
+        task_run_uuid = UUID(task_run_id)
+    except (TypeError, ValueError) as exc:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.task_run_unknown,
+            UnknownTaskRunError(
+                f"Task run {task_run_id!r} is stale or missing from workflow state"
+            ),
+        ) from exc
+    canonical_task_run_id = str(task_run_uuid)
+
+    from m8flow_core.services.workflow_runtime import runtime_task, runtime_tasks
+    from m8flow_core.services.workflow_state import (
+        TaskRetryCheckpointError,
+        _decode_task_retry_checkpoint,
+    )
+
+    current_workflow = _restore_workflow(process_instance.workflow_state_json)
+    try:
+        failed_task = runtime_task(current_workflow, task_run_uuid)
+    except (KeyError, NotFoundError) as exc:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.task_run_unknown,
+            UnknownTaskRunError(
+                f"Task run {task_run_id!r} is stale or missing from workflow state"
+            ),
+        ) from exc
+    if failed_task.state != TaskState.ERROR:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.task_run_not_currently_failed,
+            NonRetryableTaskError("The selected task run is not currently failed"),
+        )
+    task_type = type(failed_task.task_spec).__name__.lower()
+    if task_type not in {"servicetask", "scripttask"}:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.unsupported_task_type,
+            NonRetryableTaskError(
+                "Only failed Service Tasks and Script Tasks can retry"
+            ),
+        )
+    definition = process_instance.bpmn_process_definition
+    if definition is None or definition.source_bpmn_xml is None:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.definition_unavailable,
+            UnknownTaskRunError("The pinned BPMN definition is unavailable"),
+        )
+    bpmn_task_id = getattr(failed_task.task_spec, "bpmn_id", None)
+    if not isinstance(bpmn_task_id, str):
+        bpmn_task_id = failed_task.task_spec.name.rsplit("::", 1)[-1]
+    maximum = manual_retry_limit_for_task(definition.source_bpmn_xml, bpmn_task_id)
+    attempt_rows = list(
+        session.scalars(
+            select(TaskRetryAttemptModel)
+            .where(
+                TaskRetryAttemptModel.m8f_tenant_id == process_instance.m8f_tenant_id,
+                TaskRetryAttemptModel.process_instance_id == process_instance.id,
+                TaskRetryAttemptModel.task_run_id == canonical_task_run_id,
+            )
+            .order_by(TaskRetryAttemptModel.attempt_number)
+        )
+    )
+    attempts = tuple(
+        TaskRetryAttemptSummary(
+            attempt_number=attempt.attempt_number,
+            outcome=attempt.outcome,
+            started_at=attempt.started_at,
+            finished_at=attempt.finished_at,
+            failure_type=attempt.failure_type,
+        )
+        for attempt in attempt_rows
+    )
+    count = len(attempts)
+    failed_runs = runtime_tasks(current_workflow, state=TaskState.ERROR)
+    if len(failed_runs) != 1:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.multiple_failed_runs,
+            NonRetryableTaskError(
+                "Manual retry requires exactly one current failed task run"
+            ),
+            attempt_limit=maximum,
+            attempts=attempts,
+        )
+    if count >= maximum:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.retry_limit_reached,
+            TaskRetryLimitExceededError(
+                f"Task run {canonical_task_run_id!r} has reached its manual retry "
+                f"limit of {maximum}"
+            ),
+            attempt_limit=maximum,
+            attempts=attempts,
+        )
+    checkpoint = failed_task.internal_data.get(MANUAL_RETRY_CHECKPOINT_KEY)
+    if not isinstance(checkpoint, str):
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.checkpoint_missing,
+            UnknownTaskRunError("The task run has no pre-execution retry checkpoint"),
+            attempt_limit=maximum,
+            attempts=attempts,
+        )
+    try:
+        checkpoint_state = _decode_task_retry_checkpoint(failed_task, checkpoint)
+    except TaskRetryCheckpointError as exc:
+        raise _RetryNotAvailableError(
+            TaskRetryUnavailableReason.checkpoint_invalid,
+            UnknownTaskRunError(
+                f"Task run {canonical_task_run_id!r} has an invalid or unsupported "
+                "pre-execution retry checkpoint"
+            ),
+            attempt_limit=maximum,
+            attempts=attempts,
+        ) from exc
+    return _RetryEligibility(
+        task_run_uuid=task_run_uuid,
+        canonical_task_run_id=canonical_task_run_id,
+        attempt_count=count,
+        attempt_limit=maximum,
+        attempts=attempts,
+        checkpoint_state=checkpoint_state,
+    )
+
+
+def can_retry_failed_task(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance_id: int,
+    task_run_id: str,
+    user_id: int,
+) -> TaskRetryAvailability:
+    """Return the current retry eligibility and a stable reason when unavailable."""
+    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    process_instance = _load_process_instance(
+        session,
+        tenant_id=tenant_id,
+        process_instance_id=process_instance_id,
+    )
+    require_command_authorization(
+        session,
+        tenant_id=tenant_id,
+        actor_user_id=user_id,
+        command_key=TASK_RETRY_COMMAND,
+        resource_type="process_instance",
+        resource_id=process_instance_id,
+    )
+    usage = _task_retry_usage(
+        session,
+        process_instance=process_instance,
+        task_run_id=task_run_id,
+    )
+    try:
+        eligibility = _resolve_retry_eligibility(
+            session,
+            process_instance=process_instance,
+            task_run_id=task_run_id,
+        )
+    except _RetryNotAvailableError as unavailable:
+        attempt_limit = unavailable.attempt_limit
+        attempts = unavailable.attempts
+        if attempt_limit is None and usage is not None:
+            attempt_limit, attempts = usage
+        return _availability_with_usage(
+            available=False,
+            reason=unavailable.reason,
+            attempt_limit=attempt_limit,
+            attempts=attempts,
+        )
+    return _availability_with_usage(
+        available=True,
+        reason=None,
+        attempt_limit=eligibility.attempt_limit,
+        attempts=eligibility.attempts,
+    )
 
 
 def retry_failed_task(
@@ -121,84 +421,28 @@ def retry_failed_task(
         process_instance_id=process_instance_id,
         lock=True,
     )
-    if process_instance.status != ProcessInstanceStatus.error.value:
-        raise RetryInstanceStateError("Only errored process instances can retry a task")
-
-    if process_instance.workflow_state_json is None:
-        raise UnknownTaskRunError("The failed task run has no persisted workflow state")
-
-    try:
-        task_run_uuid = UUID(task_run_id)
-    except ValueError as exc:
-        raise UnknownTaskRunError(
-            f"Task run {task_run_id!r} is stale or missing from workflow state"
-        ) from exc
     # UUID accepts multiple textual representations. Persist and query using
     # its canonical form so those representations cannot split the retry budget.
-    canonical_task_run_id = str(task_run_uuid)
+    try:
+        eligibility = _resolve_retry_eligibility(
+            session,
+            process_instance=process_instance,
+            task_run_id=task_run_id,
+        )
+    except _RetryNotAvailableError as unavailable:
+        raise unavailable.error from None
+    task_run_uuid = eligibility.task_run_uuid
+    canonical_task_run_id = eligibility.canonical_task_run_id
+    count = eligibility.attempt_count
+    checkpoint_state = eligibility.checkpoint_state
+    workflow_state_json = process_instance.workflow_state_json
+    if workflow_state_json is None:
+        raise UnknownTaskRunError("The failed task run has no persisted workflow state")
 
-    from m8flow_core.services.workflow_runtime import runtime_task, runtime_tasks
+    from m8flow_core.services.workflow_runtime import runtime_task
     from m8flow_core.services.workflow_state import (
-        TaskRetryCheckpointError,
         _apply_task_retry_checkpoint,
-        _decode_task_retry_checkpoint,
     )
-
-    current_workflow = _restore_workflow(process_instance.workflow_state_json)
-    try:
-        failed_task = runtime_task(current_workflow, task_run_uuid)
-    except (KeyError, NotFoundError) as exc:
-        raise UnknownTaskRunError(
-            f"Task run {task_run_id!r} is stale or missing from workflow state"
-        ) from exc
-    if failed_task.state != TaskState.ERROR:
-        raise NonRetryableTaskError("The selected task run is not currently failed")
-    failed_runs = runtime_tasks(current_workflow, state=TaskState.ERROR)
-    if len(failed_runs) != 1:
-        raise NonRetryableTaskError(
-            "Manual retry requires exactly one current failed task run"
-        )
-    task_type = type(failed_task.task_spec).__name__.lower()
-    if task_type not in {"servicetask", "scripttask"}:
-        raise NonRetryableTaskError(
-            "Only failed Service Tasks and Script Tasks can retry"
-        )
-    definition = process_instance.bpmn_process_definition
-    if definition is None or definition.source_bpmn_xml is None:
-        raise UnknownTaskRunError("The pinned BPMN definition is unavailable")
-    bpmn_task_id = getattr(failed_task.task_spec, "bpmn_id", None)
-    if not isinstance(bpmn_task_id, str):
-        bpmn_task_id = failed_task.task_spec.name.rsplit("::", 1)[-1]
-    maximum = manual_retry_limit_for_task(definition.source_bpmn_xml, bpmn_task_id)
-    count = (
-        session.scalar(
-            select(func.count())
-            .select_from(TaskRetryAttemptModel)
-            .where(
-                TaskRetryAttemptModel.m8f_tenant_id == tenant_id,
-                TaskRetryAttemptModel.process_instance_id == process_instance_id,
-                TaskRetryAttemptModel.task_run_id == canonical_task_run_id,
-            )
-        )
-        or 0
-    )
-    if count >= maximum:
-        raise TaskRetryLimitExceededError(
-            f"Task run {canonical_task_run_id!r} has reached its manual retry limit "
-            f"of {maximum}"
-        )
-    checkpoint = failed_task.internal_data.get(MANUAL_RETRY_CHECKPOINT_KEY)
-    if not isinstance(checkpoint, str):
-        raise UnknownTaskRunError("The task run has no pre-execution retry checkpoint")
-    try:
-        # Decode once before reserving an attempt. The read-side workflow is
-        # not mutated; execution applies this state to a contextual restore.
-        checkpoint_state = _decode_task_retry_checkpoint(failed_task, checkpoint)
-    except TaskRetryCheckpointError as exc:
-        raise UnknownTaskRunError(
-            f"Task run {canonical_task_run_id!r} has an invalid or unsupported "
-            "pre-execution retry checkpoint"
-        ) from exc
 
     timestamp = _resolve_timestamp(retried_at).astimezone(UTC)
     attempt = TaskRetryAttemptModel(
@@ -247,7 +491,7 @@ def retry_failed_task(
 
     try:
         candidate_workflow = _restore_workflow(
-            process_instance.workflow_state_json,
+            workflow_state_json,
             data_store_session=session,
             service_task_context=_service_task_execution_context(
                 tenant_id=tenant_id,

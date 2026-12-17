@@ -651,6 +651,21 @@ restore or task execution fails. A missing, malformed, unsupported, or
 task-mismatched checkpoint is rejected before an attempt is reserved. The
 caller owns the transaction and must commit to retain attempt history.
 
+Hosts that display retry availability should use `GetTaskRetryAvailabilityQuery`.
+It checks the current workflow snapshot, including whether exactly one task run
+is currently failed, its retryable type, checkpoint validity, and remaining
+allowance. It also checks the caller's tenant membership and `task.retry`
+permission. The retry command rechecks all conditions when submitted because
+availability can change between rendering and clicking. Hosts that only need to
+display the configured count can use
+`manual_retry_limit_for_task(source_bpmn_xml, bpmn_task_id)`.
+Unavailable results carry a `TaskRetryUnavailableReason`, such as
+`multiple_failed_runs`, `unsupported_task_type`, or `retry_limit_reached`.
+When the pinned task policy can be resolved, the result also includes
+`attempt_limit`, `attempts_used`, and `attempts_remaining`, plus ordered
+`TaskRetryAttemptSummary` records with attempt number, outcome, start and finish
+times, and failure type. The summary omits request metadata and failure text.
+
 Typed rejections are `RetryInstanceStateError`, `NonRetryableTaskError`,
 `UnknownTaskRunError`, and `TaskRetryLimitExceededError`. The operation also
 raises `NotFoundError` for a missing instance or user and `AuthorizationError`
@@ -718,6 +733,7 @@ All queries are read-only. The following table lists each one:
 
 | Query | Fields | Returns | Raises |
 |---|---|---|---|
+| `GetTaskRetryAvailabilityQuery` | `tenant_id`, `process_instance_id`, `task_run_id`, `user_id` | `TaskRetryAvailability`; includes retry allowance and safe attempt history when the task policy is known | `NotFoundError` if the instance or user doesn't exist; `AuthorizationError` if the user isn't in the tenant or lacks `task.retry` |
 | `GetProcessInstanceQuery` | `tenant_id`, `process_instance_id` | `ProcessInstanceModel` | `NotFoundError` if the instance doesn't exist |
 | `GetPendingTasksQuery` | `tenant_id`, `user_id: int \| None` | `list[WorkItemModel]`, ordered by ID; only the user's work items when `user_id` is set | `NotFoundError` or `AuthorizationError` if `user_id` is set and the user doesn't exist or isn't in the tenant |
 | `GetProcessInstanceCompensationsQuery` | `tenant_id`, `process_instance_id` | `list[CompensationRecordModel]`, ordered by completion sequence | `NotFoundError` if the instance does not exist in the tenant |

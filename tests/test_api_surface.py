@@ -92,6 +92,10 @@ EXPECTED_PUBLIC_API = frozenset(
         "TerminateProcessInstanceCommand",
         "UpsertProcessInstanceMetadataCommand",
         # Queries
+        "GetTaskRetryAvailabilityQuery",
+        "TaskRetryAvailability",
+        "TaskRetryAttemptSummary",
+        "TaskRetryUnavailableReason",
         "GetPendingTasksQuery",
         "GetProcessInstanceEventsQuery",
         "GetProcessInstanceMetadataQuery",
@@ -143,6 +147,7 @@ EXPECTED_PUBLIC_API = frozenset(
         "resume_process_instance",
         "retry_process_instance",
         "retry_failed_task",
+        "manual_retry_limit_for_task",
         "validate_manual_retry_bpmn",
         "schedule_process_instance_retry",
         "service_task_registry_scope",
@@ -214,6 +219,7 @@ def test_public_api_re_exports_task_services() -> None:
     assert callable(api.list_suspended_process_instances)
     assert callable(api.list_terminated_process_instances)
     assert callable(api.retry_process_instance)
+    assert callable(api.manual_retry_limit_for_task)
     assert callable(api.run_due_scheduler_jobs)
     assert callable(api.schedule_process_instance_retry)
     assert callable(api.execute_command)
