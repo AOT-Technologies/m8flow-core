@@ -12,8 +12,6 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 from flask.testing import FlaskClient
-from sqlalchemy import select
-
 from m8flow_core.models.bpmn_process_definition import (
     BpmnProcessDefinitionModel,
 )
@@ -24,6 +22,8 @@ from m8flow_core.utils.keycloak import (
     ProvisionedKeycloakSharedRealmContext,
     ProvisionedKeycloakUser,
 )
+from sqlalchemy import select
+
 from m8flow_sample_app.app import create_app
 from m8flow_sample_app.auth import (
     SESSION_PENDING_SHARED_LOGIN_KEY,

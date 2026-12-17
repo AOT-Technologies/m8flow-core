@@ -11,10 +11,9 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from m8flow_core.db import build_engine as build_core_engine
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
-
-from m8flow_core.db import build_engine as build_core_engine
 
 from m8flow_sample_app.settings import get_settings
 

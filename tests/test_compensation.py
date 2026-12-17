@@ -678,7 +678,9 @@ def test_runtime_tasks_does_not_revisit_subprocesses_for_active_filters() -> Non
 
         @property
         def subprocesses(self):
-            raise AssertionError("active task traversal already descends into subprocesses")
+            raise AssertionError(
+                "active task traversal already descends into subprocesses"
+            )
 
     assert runtime_tasks(Workflow(), state=TaskState.READY) == []
 

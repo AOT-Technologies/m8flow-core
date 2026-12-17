@@ -17,16 +17,16 @@ from m8flow_sample_app.auth import (
     get_pending_shared_login,
     list_tenants,
     list_users_for_tenant,
-    set_pending_shared_login,
     set_active_identity,
+    set_pending_shared_login,
 )
 from m8flow_sample_app.db import session_scope
 from m8flow_sample_app.keycloak_login import (
     SHARED_KEYCLOAK_CALLBACK_PATH,
+    KeycloakLoginError,
     build_shared_realm_authorization_url,
     create_pkce_code_verifier,
     exchange_shared_realm_authorization_code,
-    KeycloakLoginError,
     pkce_code_challenge_for,
 )
 from m8flow_sample_app.settings import get_settings
