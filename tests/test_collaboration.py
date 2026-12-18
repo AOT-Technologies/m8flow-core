@@ -949,6 +949,82 @@ def test_final_cron_occurrence_starts_collaboration_participant(session, monkeyp
     assert {item.task_name for item in work_items} == {"TimerReview"}
 
 
+def test_recurring_cron_timer_start_starts_collaboration_participant_once(
+    session, monkeypatch
+):
+    user_id = _tenant(session)
+    clock = [NOW]
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: clock[0])
+    next_cron_datetime = cron_timers.next_cron_datetime
+
+    def reject_epoch_catch_up(expression: str, after: datetime) -> datetime | None:
+        assert after >= NOW - timedelta(days=1), "cron timer replayed from the epoch"
+        return next_cron_datetime(expression, after)
+
+    monkeypatch.setattr(cron_timers, "next_cron_datetime", reject_epoch_catch_up)
+    source = SOURCE.replace(
+        '<bpmn:startEvent id="OrderStart"/>',
+        """<bpmn:startEvent id="OrderStart"/>
+        <bpmn:startEvent id="OrderTimer">
+          <bpmn:timerEventDefinition>
+            <bpmn:timeCycle>0 0/1 * * * ?</bpmn:timeCycle>
+          </bpmn:timerEventDefinition>
+        </bpmn:startEvent>
+        <bpmn:sequenceFlow id="OrderTimerFlow" sourceRef="OrderTimer"
+                           targetRef="TimerReview"/>
+        <bpmn:userTask id="TimerReview" name="Timer review"/>
+        <bpmn:sequenceFlow id="TimerReviewEndFlow" sourceRef="TimerReview"
+                           targetRef="OrderEnd"/>""",
+    )
+    _deploy(session, user_id, source=source)
+
+    first_fire = NOW + timedelta(minutes=1)
+    clock[0] = first_fire
+    assert api.run_due_scheduler_jobs(session, now=first_fire) == 1
+    clock[0] = first_fire + timedelta(seconds=1)
+    assert api.run_due_scheduler_jobs(session, now=clock[0]) == 1
+
+    instances = _instances(session)
+    assert len(instances) == 1
+    assert instances[0].status == api.ProcessInstanceStatus.user_input_required
+    work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id,
+                WorkItemModel.completed.is_(False),
+            )
+        )
+    )
+    assert {item.task_name for item in work_items} == {"TimerReview"}
+
+    second_fire = first_fire + timedelta(minutes=1)
+    clock[0] = second_fire
+    assert api.run_due_scheduler_jobs(session, now=second_fire) == 1
+    clock[0] = second_fire + timedelta(seconds=1)
+    assert api.run_due_scheduler_jobs(session, now=clock[0]) == 1
+
+    instances = _instances(session)
+    assert len(instances) == 2
+    assert all(
+        instance.status == api.ProcessInstanceStatus.user_input_required
+        for instance in instances
+    )
+    work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id.in_(
+                    [instance.id for instance in instances]
+                ),
+                WorkItemModel.completed.is_(False),
+            )
+        )
+    )
+    assert len(work_items) == 2
+    assert {item.task_name for item in work_items} == {"TimerReview"}
+    cadence_job = next(job for job in _jobs(session) if job.job_type == "timer_start")
+    assert cadence_job.run_at == second_fire + timedelta(minutes=1)
+
+
 def test_failed_collaboration_timer_start_preserves_errored_instance(session):
     user_id = _tenant(session)
     source = SOURCE.replace(

@@ -18,6 +18,12 @@ and what each version part means.
 
 ### Changed
 
+- **Behavior change:** Overdue recurring cron timers inside a running process
+  (intermediate catches, boundary timers, and event-subprocess timer starts)
+  fire once, then calculate the next boundary from the current time. Missed
+  boundaries are skipped instead of replayed in one scheduler job. Top-level
+  cron timer starts still catch up each missed occurrence.
+
 - Documented cron timer-start catch-up behavior: every missed scheduled fire
   creates its own occurrence and process instance, so a long scheduler outage
   can leave a backlog.
@@ -44,6 +50,10 @@ and what each version part means.
   [Start processes when a condition becomes true](docs/how-to/start-processes-on-conditions.md).
 
 ### Fixed
+
+- Cron timer-start occurrences now fire their selected start event once instead
+  of advancing repeatedly from the forced 1970 due marker. The recurring
+  scheduler remains responsible for the next cron boundary.
 
 - Non-instantiating Receive Tasks now register durable external-message waits,
   with optional per-message BPMN correlation keys and task-level payload
