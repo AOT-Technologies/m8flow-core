@@ -14,7 +14,10 @@ from calendar import monthrange
 from datetime import UTC, datetime, timedelta
 
 from croniter import CroniterBadDateError, CroniterError, croniter  # type: ignore[import-untyped]
-from SpiffWorkflow.bpmn.specs.event_definitions.timer import CycleTimerEventDefinition
+from SpiffWorkflow.bpmn.specs.event_definitions.timer import (
+    CycleTimerEventDefinition,
+    TimerEventDefinition,
+)
 
 from m8flow_core.errors import ValidationError
 
@@ -68,6 +71,56 @@ def normalize_cron_expression(expression: str) -> str:
     if len(fields) == 7:
         _parse_years(fields[6])
     return " ".join(fields)
+
+
+def validate_timer_start_cycle_expression(expression: str) -> None:
+    """Validate a static timer-start cycle using the supported cycle formats."""
+    value = expression.strip()
+    try:
+        if is_cron_expression(value):
+            normalize_cron_expression(value)
+            return
+
+        try:
+            parsed = ast.parse(value, mode="eval")
+        except (SyntaxError, ValueError):
+            parsed = None
+        iso_value = value
+        if parsed is not None:
+            body = parsed.body
+            if isinstance(body, ast.Constant) and isinstance(body.value, str):
+                iso_value = body.value.strip()
+            elif isinstance(body, ast.IfExp) and isinstance(body.test, ast.Constant):
+                selected = body.body if body.test.value else body.orelse
+                if not isinstance(selected, ast.Constant) or not isinstance(
+                    selected.value, str
+                ):
+                    raise ValueError("Timer cycle expression must produce a string")
+                iso_value = selected.value.strip()
+                if is_cron_expression(iso_value):
+                    normalize_cron_expression(iso_value)
+                    return
+            elif isinstance(body, ast.Name):
+                # Treat bare names as invalid timer literals rather than a
+                # variable reference that can fail later during discovery.
+                pass
+            elif re.match(r"(?i)^(?:R\d*(?:/|$)|P(?:\d|T|$))", value):
+                # Unquoted ISO literals can parse as Python operators/names.
+                pass
+            else:
+                # A timer-start schedule is computed during import, when no
+                # process-instance data exists to resolve runtime expressions.
+                pass
+
+        _, _, duration = TimerEventDefinition.parse_iso_recurring_interval(iso_value)
+        if duration <= timedelta(0):
+            raise ValueError("Recurring timer start intervals need a positive duration")
+    except Exception as exc:
+        raise ValidationError(
+            f"Invalid timer start timeCycle {value!r}. Use an ISO 8601 repeating "
+            "interval (for example, 'R/PT5M') or a supported six- or seven-field "
+            "Camunda cron expression."
+        ) from exc
 
 
 def is_cron_expression(expression: str) -> bool:
