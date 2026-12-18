@@ -11,18 +11,18 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from m8flow_sample_app.db import build_alembic_config, build_engine, run_migrations
-from m8flow_sample_app.models import SecretModel
-from m8flow_sample_app.settings import get_settings
-from sqlalchemy import create_engine, inspect, text
-from sqlalchemy.orm import Session
-
 from m8flow_core.models import (
     Base,
     M8flowTenantModel,
     SignalPublicationModel,
     UserModel,
 )
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import Session
+
+from m8flow_sample_app.db import build_alembic_config, build_engine, run_migrations
+from m8flow_sample_app.models import SecretModel
+from m8flow_sample_app.settings import get_settings
 
 SIGNAL_TABLES = {
     "signal_registry_state",
@@ -35,7 +35,7 @@ COMPENSATION_TABLES = {"compensation_scope", "compensation_run", "compensation_r
 COLLABORATION_REVISION = "20261112_0005"
 COLLABORATION_INDEX = "ix_process_instance_collaboration_lookup"
 COLLABORATION_FK = "fk_process_instance_definition_tenant"
-HEAD_REVISION = "20261215_0009"
+HEAD_REVISION = "20261215_0010"
 PROCESS_TENANT_INDEX = "m8f_bpmn_process_tenant_id_key"
 PROCESS_TENANT_FK = "fk_process_instance_process_tenant"
 PARENT_INDEXES = {
@@ -104,6 +104,16 @@ def test_fresh_migration_creates_signal_schema_and_is_repeatable(migration_datab
     assert_signal_schema(engine)
     command.upgrade(config, "head")
     assert_signal_schema(engine)
+
+
+def test_upgrade_and_downgrade_task_search_schema(migration_database):
+    engine, config = migration_database
+    command.upgrade(config, "20261215_0009")
+    assert not inspect(engine).has_table("task_search_variable")
+    command.upgrade(config, "head")
+    assert inspect(engine).has_table("task_search_variable")
+    command.downgrade(config, "20261215_0009")
+    assert not inspect(engine).has_table("task_search_variable")
 
 
 def test_upgrade_from_message_revision_adds_signal_start_progress(migration_database):

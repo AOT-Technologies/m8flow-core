@@ -56,6 +56,10 @@ from m8flow_core.models.scheduler_job import (
 )
 from m8flow_core.models.task import TaskModel
 from m8flow_core.models.task_definition import TaskDefinitionModel
+from m8flow_core.models.task_search_variable import (
+    TaskSearchConfigurationModel,
+    TaskSearchVariableModel,
+)
 from m8flow_core.models.task_types import USER_TASK_TYPENAMES
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.tenant_scoped import M8fTenantScopedMixin, TenantScoped
@@ -109,6 +113,8 @@ __all__ = [
     "SchedulerJobType",
     "TaskModel",
     "TaskDefinitionModel",
+    "TaskSearchConfigurationModel",
+    "TaskSearchVariableModel",
     "TaskEventType",
     "USER_TASK_TYPENAMES",
     "TenantScoped",
