@@ -89,6 +89,8 @@ intermediate catches, boundary timers, and event-subprocess timer starts, so
 missed boundaries are skipped instead of replayed after a long outage.
 Top-level timer-start catch-up follows the separate cadence policy described
 above.
+ISO 8601 cycle timers (`R/...`) inside running processes do not follow this
+policy yet: each missed interval still fires in the same workflow transaction.
 
 ## Deliver collaboration messages
 

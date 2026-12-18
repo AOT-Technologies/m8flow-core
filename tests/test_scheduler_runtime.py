@@ -652,9 +652,32 @@ def test_delayed_intermediate_cron_timer_skips_missed_boundaries(
     assert connector.call_count == 1
 
 
-def test_delayed_noninterrupting_cron_boundary_skips_missed_boundaries(
+@pytest.mark.parametrize(
+    ("bpmn_identifier", "bpmn_name", "source_bpmn_xml", "timer_task_spec_name"),
+    [
+        pytest.param(
+            "noninterrupting-cron-boundary",
+            "Noninterrupting Cron Boundary",
+            NON_INTERRUPT_CRON_BOUNDARY_BPMN,
+            "BoundaryEvent_reminder",
+            id="noninterrupting-boundary",
+        ),
+        pytest.param(
+            "cron-timer-event-subprocess",
+            "Cron Timer Event Subprocess",
+            CRON_TIMER_EVENT_SUBPROCESS_BPMN,
+            "ReminderStart",
+            id="event-subprocess",
+        ),
+    ],
+)
+def test_delayed_noninterrupting_cron_timer_skips_missed_boundaries(
     session: Session,
     monkeypatch: pytest.MonkeyPatch,
+    bpmn_identifier: str,
+    bpmn_name: str,
+    source_bpmn_xml: str,
+    timer_task_spec_name: str,
 ) -> None:
     tenant, user = _seed_timer_actor(session)
     poll_time = datetime(2026, 12, 15, 12, 17, tzinfo=UTC)
@@ -667,9 +690,9 @@ def test_delayed_noninterrupting_cron_boundary_skips_missed_boundaries(
             session,
             tenant_id=tenant.id,
             user_id=user.id,
-            bpmn_identifier="noninterrupting-cron-boundary",
-            bpmn_name="Noninterrupting Cron Boundary",
-            source_bpmn_xml=NON_INTERRUPT_CRON_BOUNDARY_BPMN,
+            bpmn_identifier=bpmn_identifier,
+            bpmn_name=bpmn_name,
+            source_bpmn_xml=source_bpmn_xml,
         )
         process_instance = api.execute_command(
             session,
@@ -681,15 +704,16 @@ def test_delayed_noninterrupting_cron_boundary_skips_missed_boundaries(
             ),
         )
 
-    boundary_task = next(
-        task
-        for task in process_instance.tasks
-        if task.task_definition.bpmn_identifier == "BoundaryEvent_reminder"
+    scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
+    timer_task = next(
+        payload
+        for payload in scheduler_job.payload_json["timer_tasks"]
+        if payload["task_spec_name"] == timer_task_spec_name
     )
     _set_waiting_timer_event_value(
         session,
         process_instance=process_instance,
-        task_guid=boundary_task.guid,
+        task_guid=timer_task["task_guid"],
         event_value={
             "cycles": -1,
             "cron": "0 0/5 * * * ?",
@@ -697,7 +721,6 @@ def test_delayed_noninterrupting_cron_boundary_skips_missed_boundaries(
             "timezone": "UTC",
         },
     )
-    scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
     scheduler_job.run_at = scheduled_at
     session.flush()
 
@@ -939,78 +962,6 @@ def test_run_due_scheduler_jobs_fires_timer_event_subprocess(
         payload["task_spec_name"]
         for payload in scheduler_job.payload_json["timer_tasks"]
     ] == ["TimerCatch_1"]
-
-
-def test_delayed_cron_timer_event_subprocess_skips_missed_boundaries(
-    session: Session,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    tenant, user = _seed_timer_actor(session)
-    poll_time = datetime(2026, 12, 15, 12, 17, tzinfo=UTC)
-    scheduled_at = datetime(2026, 12, 14, 12, 5, tzinfo=UTC)
-    monkeypatch.setattr(cron_timers, "utc_now", lambda: poll_time)
-    connector = CountingTimerServiceTaskConnector()
-    registry = api.ServiceTaskRegistry(connectors=(connector,))
-    with api.service_task_registry_scope(registry):
-        definition = _import_process_definition(
-            session,
-            tenant_id=tenant.id,
-            user_id=user.id,
-            bpmn_identifier="cron-timer-event-subprocess",
-            bpmn_name="Cron Timer Event Subprocess",
-            source_bpmn_xml=CRON_TIMER_EVENT_SUBPROCESS_BPMN,
-        )
-        process_instance = api.execute_command(
-            session,
-            api.InitializeProcessInstanceFromDefinitionCommand(
-                tenant_id=tenant.id,
-                bpmn_process_definition_id=definition.id,
-                process_initiator_id=user.id,
-                started_at=scheduled_at - timedelta(minutes=5),
-            ),
-        )
-
-    scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
-    reminder_start = next(
-        payload
-        for payload in scheduler_job.payload_json["timer_tasks"]
-        if payload["task_spec_name"] == "ReminderStart"
-    )
-    _set_waiting_timer_event_value(
-        session,
-        process_instance=process_instance,
-        task_guid=reminder_start["task_guid"],
-        event_value={
-            "cycles": -1,
-            "cron": "0 0/5 * * * ?",
-            "next": scheduled_at.isoformat(),
-            "timezone": "UTC",
-        },
-    )
-    scheduler_job.run_at = scheduled_at
-    session.flush()
-
-    observed: list[tuple[int, datetime]] = []
-    with api.service_task_registry_scope(registry):
-        for _ in range(2):
-            processed = api.run_due_scheduler_jobs(
-                session,
-                now=poll_time,
-                tenant_id=tenant.id,
-            )
-            session.commit()
-            session.expire_all()
-
-            scheduler_job = _load_scheduler_job(session, tenant_id=tenant.id)
-            observed.append((processed, scheduler_job.run_at))
-
-    next_boundary = poll_time.replace(minute=20, second=0)
-    assert observed == [(1, next_boundary), (0, next_boundary)]
-
-    process_instance = session.get(ProcessInstanceModel, process_instance.id)
-    assert process_instance is not None
-    assert process_instance.status == api.ProcessInstanceStatus.user_input_required
-    assert connector.call_count == 1
 
 
 def test_run_due_scheduler_jobs_executes_scheduled_process_retry(
