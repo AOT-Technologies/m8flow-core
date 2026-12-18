@@ -21,9 +21,18 @@ and what each version part means.
 - Documented cron timer-start catch-up behavior: every missed scheduled fire
   creates its own occurrence and process instance, so a long scheduler outage
   can leave a backlog.
+- Runtime re-materialization now keeps an active claim on a task that is
+  still ready, in every process instance and not only collaborations. Before,
+  advancing one parallel branch dropped the claim on a sibling task. A closed
+  task that becomes ready again still returns to `READY` without an owner.
 
 ### Added
 
+- Track when users claim tasks and add unclaim, reassignment, and takeover
+  commands with tenant-scoped permissions and assignment history. Reassignment
+  requires `task.reassign` and `task.override`, which the basic `admin` role
+  holds. Owners release their tasks before reassignment, supervisors take over
+  before completion, and conflicting claims raise `InvalidStateError`.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Top-level Multiple and Parallel Multiple Signal Starts, durable partial

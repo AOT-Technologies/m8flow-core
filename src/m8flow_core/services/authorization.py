@@ -28,12 +28,15 @@ from m8flow_core.application.commands import (
     InitializeProcessInstanceFromDefinitionCommand,
     InitializeProcessInstanceWorkflowCommand,
     PublishSignalCommand,
+    ReassignTaskCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
     RetryProcessInstanceCommand,
     ScheduleProcessInstanceRetryCommand,
     SuspendProcessInstanceCommand,
+    TakeOverTaskCommand,
     TerminateProcessInstanceCommand,
+    UnclaimTaskCommand,
     UpsertProcessInstanceMetadataCommand,
 )
 from m8flow_core.errors import AuthorizationError, NotFoundError
@@ -57,6 +60,10 @@ SIGNAL_PUBLISH_COMMAND = "signal.publish"
 MESSAGE_CORRELATE_COMMAND = "message.correlate"
 TASK_CLAIM_COMMAND = "task.claim"
 TASK_COMPLETE_COMMAND = "task.complete"
+TASK_UNCLAIM_COMMAND = "task.unclaim"
+TASK_REASSIGN_COMMAND = "task.reassign"
+TASK_OVERRIDE_COMMAND = "task.override"
+TASK_CROSS_GROUP_COMMAND = "task.reassign_cross_group"
 PROCESS_START_COMMAND = "process.start"
 PROCESS_CREATE_COMMAND = "process.create"
 PROCESS_DEFINITION_IMPORT_COMMAND = "process_definition.import"
@@ -145,6 +152,24 @@ COMMAND_AUTHORIZATION_SPECS: dict[type[object], CommandAuthorizationSpec] = {
         resource_type=RESOURCE_TASK,
         actor_field_name="user_id",
     ),
+    UnclaimTaskCommand: CommandAuthorizationSpec(
+        command_key=TASK_UNCLAIM_COMMAND,
+        permission=PermissionAction.execute.value,
+        resource_type=RESOURCE_TASK,
+        actor_field_name="user_id",
+    ),
+    ReassignTaskCommand: CommandAuthorizationSpec(
+        command_key=TASK_REASSIGN_COMMAND,
+        permission=PermissionAction.execute.value,
+        resource_type=RESOURCE_TASK,
+        actor_field_name="user_id",
+    ),
+    TakeOverTaskCommand: CommandAuthorizationSpec(
+        command_key=TASK_OVERRIDE_COMMAND,
+        permission=PermissionAction.execute.value,
+        resource_type=RESOURCE_TENANT,
+        actor_field_name="user_id",
+    ),
     CompleteTaskCommand: CommandAuthorizationSpec(
         command_key=TASK_COMPLETE_COMMAND,
         permission=PermissionAction.execute.value,
@@ -226,18 +251,25 @@ COMMAND_AUTHORIZATION_SPECS: dict[type[object], CommandAuthorizationSpec] = {
 COMMAND_AUTHORIZATION_SPECS_BY_KEY = {
     spec.command_key: spec for spec in COMMAND_AUTHORIZATION_SPECS.values()
 }
+COMMAND_AUTHORIZATION_SPECS_BY_KEY[TASK_CROSS_GROUP_COMMAND] = CommandAuthorizationSpec(
+    command_key=TASK_CROSS_GROUP_COMMAND,
+    permission=PermissionAction.execute.value,
+    resource_type=RESOURCE_TENANT,
+)
 
 V1_BASIC_ROLE_COMMAND_KEYS: dict[str, tuple[str, ...]] = {
     ROLE_USER: (
         PROCESS_START_COMMAND,
         TASK_CLAIM_COMMAND,
         TASK_COMPLETE_COMMAND,
+        TASK_UNCLAIM_COMMAND,
     ),
     ROLE_MANAGER: (
         MESSAGE_CORRELATE_COMMAND,
         SIGNAL_PUBLISH_COMMAND,
         TASK_CLAIM_COMMAND,
         TASK_COMPLETE_COMMAND,
+        TASK_UNCLAIM_COMMAND,
     ),
     ROLE_ADMIN: (
         MESSAGE_CORRELATE_COMMAND,
@@ -245,6 +277,9 @@ V1_BASIC_ROLE_COMMAND_KEYS: dict[str, tuple[str, ...]] = {
         PROCESS_START_COMMAND,
         TASK_CLAIM_COMMAND,
         TASK_COMPLETE_COMMAND,
+        TASK_UNCLAIM_COMMAND,
+        TASK_REASSIGN_COMMAND,
+        TASK_OVERRIDE_COMMAND,
         PROCESS_DEFINITION_IMPORT_COMMAND,
         PROCESS_SUSPEND_COMMAND,
         PROCESS_RESUME_COMMAND,
@@ -785,19 +820,25 @@ def grant_command_permissions_to_group(
     grant_type: str = PermitDeny.permit.value,
     group_name: str | None = None,
 ) -> list[PermissionAssignmentModel]:
+    # Resolve the group principal once, not once per command.
+    group = find_or_create_group(session, identifier=group_identifier, name=group_name)
+    principal = find_or_create_principal_for_group(session, group_id=group.id)
     assignments: list[PermissionAssignmentModel] = []
     for command_key in command_keys:
         spec = authorization_spec_for_command_key(command_key)
+        permission_target = find_or_create_permission_target(
+            session,
+            command=spec.command_key,
+            resource_type=RESOURCE_TENANT,
+            resource_id=group_identifier.split(":", 1)[0],
+        )
         assignments.append(
-            grant_permission_to_group(
+            _find_or_create_permission_assignment(
                 session,
-                group_identifier=group_identifier,
+                principal_id=principal.id,
+                permission_target_id=permission_target.id,
                 permission=spec.permission,
-                command=spec.command_key,
-                resource_type=RESOURCE_TENANT,
-                resource_id=group_identifier.split(":", 1)[0],
                 grant_type=grant_type,
-                group_name=group_name,
             )
         )
     return assignments
@@ -887,6 +928,10 @@ __all__ = [
     "ROLE_USER",
     "TASK_CLAIM_COMMAND",
     "TASK_COMPLETE_COMMAND",
+    "TASK_UNCLAIM_COMMAND",
+    "TASK_REASSIGN_COMMAND",
+    "TASK_OVERRIDE_COMMAND",
+    "TASK_CROSS_GROUP_COMMAND",
     "V1_BASIC_ROLE_COMMAND_KEYS",
     "actor_user_id_from_command",
     "add_user_to_group",

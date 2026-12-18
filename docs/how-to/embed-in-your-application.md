@@ -146,6 +146,11 @@ shows both paths.
 ## Pass form values with the task
 
 Send the values a user enters in a form as `CompleteTaskCommand.task_payload`.
+For an inbox, run `ClaimTaskCommand` when the user starts work, then submit
+`CompleteTaskCommand` when the form is ready. Use `UnclaimTaskCommand` to
+return the task to its candidate group, or `ReassignTaskCommand` to hand it to
+another user. Read the assignee and `claimed_at` from the work item, and read
+assignment changes from `GetProcessInstanceEventsQuery`.
 The library stores each key as a process metadata row. Values are stored as
 strings, so convert numbers and booleans when you read them back. A task inside
 a multi-instance iteration is the exception: its payload is applied to that

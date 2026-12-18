@@ -29,9 +29,9 @@ The library covers the following:
 ## Authorization
 
 The library checks tenant membership and command permissions for
-`process_definition.import`, `process.start`, `task.claim`, `task.complete`,
-`process.suspend`, `process.resume`, `process.retry`, and
-`process.terminate`. Grants target exact resources, such as one process model,
+`process_definition.import`, `process.start`, task assignment and completion,
+`process.suspend`, `process.resume`, `process.retry`, and `process.terminate`.
+Grants target exact resources, such as one process model,
 or a whole resource type or tenant.
 
 Missing:

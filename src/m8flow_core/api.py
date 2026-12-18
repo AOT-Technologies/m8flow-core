@@ -11,6 +11,10 @@ Stability: every name re-exported here is part of the public contract.
 See ``docs/reference/api.md`` for the full reference, including per-command input
 fields, return types, and the error classes each operation may raise.
 
+Task completion requires the current owner. Reassignment requires administrator
+permissions and is unavailable to the current owner. Conflicting claims raise
+``InvalidStateError``.
+
 Import BPMN collaborations with ``ImportBpmnProcessDefinitionCommand``,
 select a participant when starting an instance, and poll modeled messages
 with ``run_due_scheduler_jobs``. An explicit ``process_xml_digest`` identifies
@@ -54,13 +58,16 @@ from m8flow_core.application import (
     ListSuspendedProcessInstancesQuery,
     ListTerminatedProcessInstancesQuery,
     PublishSignalCommand,
+    ReassignTaskCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
     RetryProcessInstanceCommand,
     RunSignalDeliveriesCommand,
     ScheduleProcessInstanceRetryCommand,
     SuspendProcessInstanceCommand,
+    TakeOverTaskCommand,
     TerminateProcessInstanceCommand,
+    UnclaimTaskCommand,
     UpsertProcessInstanceMetadataCommand,
     execute_command,
     execute_query,
@@ -102,6 +109,10 @@ from m8flow_core.services.authorization import (
     SIGNAL_PUBLISH_COMMAND,
     TASK_CLAIM_COMMAND,
     TASK_COMPLETE_COMMAND,
+    TASK_CROSS_GROUP_COMMAND,
+    TASK_OVERRIDE_COMMAND,
+    TASK_REASSIGN_COMMAND,
+    TASK_UNCLAIM_COMMAND,
     AuthorizationDecision,
     AuthorizationPolicy,
     AuthorizationPolicyFactory,
@@ -195,7 +206,11 @@ from m8flow_core.services.tasks import (
     claim_task,
     complete_task,
     get_pending_tasks,
+    reassign_task,
+    take_over_task,
+    unclaim_task,
 )
+from m8flow_core.services.tenant_users import verified_tenant_members_scope
 from m8flow_core.services.workflow_runtime import (
     CONDITIONAL_START_ONLY_MESSAGE,
     advance_process_instance_workflow,
@@ -387,6 +402,9 @@ __all__ = [
     "validate_compensation_bpmn",
     "ClaimTaskCommand",
     "CompleteTaskCommand",
+    "ReassignTaskCommand",
+    "TakeOverTaskCommand",
+    "UnclaimTaskCommand",
     "ConnectorProxyServiceTaskConnector",
     "CreateProcessInstanceCommand",
     "DatabaseAuthorizationPolicy",
@@ -431,6 +449,10 @@ __all__ = [
     "SuspendProcessInstanceCommand",
     "TASK_CLAIM_COMMAND",
     "TASK_COMPLETE_COMMAND",
+    "TASK_CROSS_GROUP_COMMAND",
+    "TASK_OVERRIDE_COMMAND",
+    "TASK_REASSIGN_COMMAND",
+    "TASK_UNCLAIM_COMMAND",
     "TaskEventType",
     "TerminateProcessInstanceCommand",
     "UpsertProcessInstanceMetadataCommand",
@@ -442,6 +464,10 @@ __all__ = [
     "build_connector_proxy_service_task_registry",
     "build_service_task_operation_id",
     "claim_task",
+    "unclaim_task",
+    "reassign_task",
+    "take_over_task",
+    "verified_tenant_members_scope",
     "complete_task",
     "create_process_instance",
     "error_process_instance",

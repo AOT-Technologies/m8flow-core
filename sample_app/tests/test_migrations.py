@@ -35,7 +35,7 @@ COMPENSATION_TABLES = {"compensation_scope", "compensation_run", "compensation_r
 COLLABORATION_REVISION = "20261112_0005"
 COLLABORATION_INDEX = "ix_process_instance_collaboration_lookup"
 COLLABORATION_FK = "fk_process_instance_definition_tenant"
-HEAD_REVISION = "20261215_0009"
+HEAD_REVISION = "20261216_0010"
 PROCESS_TENANT_INDEX = "m8f_bpmn_process_tenant_id_key"
 PROCESS_TENANT_FK = "fk_process_instance_process_tenant"
 PARENT_INDEXES = {
@@ -395,3 +395,21 @@ def test_migrations_reuse_existing_secret_table_and_foreign_alembic_state(
         )
     verification_engine.dispose()
     get_settings.cache_clear()
+
+
+def test_upgrade_from_conditional_start_restores_assignment_columns(migration_database):
+    engine, config = migration_database
+    command.upgrade(config, HEAD_REVISION)
+    command.downgrade(config, "20261215_0009")
+    assert "claimed_at" not in {
+        c["name"] for c in inspect(engine).get_columns("work_item")
+    }
+    assert "assignment" not in {
+        c["name"] for c in inspect(engine).get_columns("process_instance_event")
+    }
+
+    command.upgrade(config, HEAD_REVISION)
+    assert "claimed_at" in {c["name"] for c in inspect(engine).get_columns("work_item")}
+    assert "assignment" in {
+        c["name"] for c in inspect(engine).get_columns("process_instance_event")
+    }
