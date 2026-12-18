@@ -30,8 +30,9 @@ and what each version part means.
 
 - Track when users claim tasks and add unclaim, reassignment, and takeover
   commands with tenant-scoped permissions and assignment history. Reassignment
-  requires `task.reassign`. Assigning an unclaimed task or another
-  user's claim requires `task.override`, which the basic `admin` role holds.
+  requires `task.reassign` and `task.override`, which the basic `admin` role
+  holds. Owners release their tasks before reassignment, supervisors take over
+  before completion, and conflicting claims raise `InvalidStateError`.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Top-level Multiple and Parallel Multiple Signal Starts, durable partial

@@ -137,7 +137,7 @@ def claim_task(
     if not _user_is_assigned(session, tenant_id, item.id, user_id):
         raise AuthorizationError("User is not assigned to this task")
     if item.actual_owner_id is not None:
-        raise AuthorizationError("Task is already claimed by another user")
+        raise InvalidStateError("Task is already claimed by another user")
     return _assign_task(session, item, user_id, user_id, TaskEventType.task_claimed)
 
 
@@ -165,19 +165,19 @@ def reassign_task(
 ) -> WorkItemModel:
     item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
     _authorize_task(session, item, user_id, TASK_REASSIGN_COMMAND)
-    owner_handoff = item.actual_owner_id == user_id
-    if not owner_handoff:
-        _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
+    _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
     _require_open(item)
+    if item.actual_owner_id == user_id:
+        raise AuthorizationError(
+            "Current owners must release the task before reassignment"
+        )
     if item.actual_owner_id == assignee_id:
         return item
     if assignee_id == user_id:
         raise ValidationError("Use claim or takeover to assign the task to yourself")
     if comment is not None and (not isinstance(comment, str) or len(comment) > 2000):
         raise ValidationError("Reassignment comment must be at most 2000 characters")
-    _authorize_assignee(
-        session, item, user_id, assignee_id, require_override=owner_handoff
-    )
+    _authorize_assignee(session, item, user_id, assignee_id)
     return _assign_task(
         session, item, user_id, assignee_id, TaskEventType.task_reassigned, comment
     )
@@ -200,8 +200,6 @@ def _authorize_assignee(
     item: WorkItemModel,
     actor_id: int,
     assignee_id: int,
-    *,
-    require_override: bool = False,
 ) -> None:
     ensure_user_belongs_to_tenant(
         session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
@@ -215,8 +213,6 @@ def _authorize_assignee(
         )
     )
     if not in_group:
-        if require_override:
-            _authorize_task(session, item, actor_id, TASK_OVERRIDE_COMMAND)
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
 
 
@@ -334,21 +330,16 @@ def complete_task(
     task_payload: Mapping[str, object] | None = None,
 ) -> WorkItemModel:
     item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
-    override = item.actual_owner_id not in (None, user_id)
-    if override:
-        try:
-            _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
-        except AuthorizationError as exc:
-            raise AuthorizationError(
-                "User does not own this task and lacks task override permission"
-            ) from exc
-    else:
-        _authorize_task(session, item, user_id, TASK_COMPLETE_COMMAND)
-        if item.actual_owner_id is None and not _user_is_assigned(
-            session, tenant_id, item.id, user_id
-        ):
-            raise AuthorizationError("User is not assigned to this task")
+    _authorize_task(session, item, user_id, TASK_COMPLETE_COMMAND)
+    if item.actual_owner_id is None and not _user_is_assigned(
+        session, tenant_id, item.id, user_id
+    ):
+        raise AuthorizationError("User is not assigned to this task")
     owner_id = _require_claim(item, "completion")
+    if owner_id != user_id:
+        raise AuthorizationError(
+            "User does not own this task; take over before completion"
+        )
     process_instance = item.process_instance
     if (
         process_instance is not None
@@ -384,14 +375,6 @@ def complete_task(
         task_guid=item.task_guid,
         user_id=user_id,
         occurred_at=completed_at,
-        assignment={
-            "work_item_id": item.id,
-            "from_user_id": owner_id,
-            "to_user_id": owner_id,
-            "override": True,
-        }
-        if override
-        else None,
     )
     task_model = item.task_model
     if task_model is not None:

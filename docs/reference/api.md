@@ -502,10 +502,9 @@ Raises:
 
 - `NotFoundError` if the user or work item doesn't exist.
 - `AuthorizationError` if the user is outside the tenant, lacks the
-  `task.claim` permission, isn't a potential owner of the work item, or the
-  work item is already claimed by another user.
-- `InvalidStateError` if the work item is already completed, or if another
-  claim on the same work item wins a concurrent update.
+  `task.claim` permission, or isn't a potential owner of the work item.
+- `InvalidStateError` if the work item is already completed, claimed by another
+  user, or changed by a competing claim.
 
 ### `UnclaimTaskCommand`, `ReassignTaskCommand`, and `TakeOverTaskCommand`
 
@@ -516,9 +515,9 @@ and returns the updated `WorkItemModel`.
   permission on the task. It clears ownership and `claimed_at` and returns the
   task to `READY` for its original candidates.
 - `ReassignTaskCommand` also accepts `assignee_id` and an optional `comment`
-  of at most 2,000 characters and always requires `task.reassign` on the task.
-  Assigning an unclaimed task, assigning another user's claim, or reassigning
-  outside the original lane group requires tenant-scoped `task.override`.
+  of at most 2,000 characters and always requires `task.reassign` on the task
+  and tenant-scoped `task.override`. The current owner must release the task
+  before reassignment, even when they hold both permissions.
   Reassigning outside the original lane group also requires tenant-scoped
   `task.reassign_cross_group`. The basic `admin` role includes both
   `task.reassign` and `task.override`, but not `task.reassign_cross_group`.
@@ -563,10 +562,9 @@ Returns `WorkItemModel`.
 Raises:
 
 - `NotFoundError` if the user or work item doesn't exist.
-- `AuthorizationError` if the user is outside the tenant or lacks the
-  applicable permission. The owner needs `task.complete` on the task. A
-  user completing another user's claim needs `task.override` on the
-  tenant. The completing user and the assignee are recorded separately.
+- `AuthorizationError` if the user is outside the tenant, lacks `task.complete`
+  on the task, or attempts to complete another user's claim. A supervisor must
+  take over the task before completing it as its current owner.
 - `InvalidStateError` if the work item is already completed or isn't claimed
   yet.
 - `ServiceTaskExecutionError` if the workflow advances into a service task and

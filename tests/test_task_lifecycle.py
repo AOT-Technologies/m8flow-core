@@ -121,7 +121,7 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
     )
     api.execute_command(session, claim)
     assert item.claimed_at == original_claimed_at
-    with pytest.raises(api.AuthorizationError):
+    with pytest.raises(api.InvalidStateError, match="already claimed by another user"):
         api.execute_command(
             session, api.ClaimTaskCommand(tenant.id, item.id, ids["ravi"])
         )
@@ -179,10 +179,21 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
         == []
     )
     api.execute_command(session, claim)
+    with pytest.raises(api.AuthorizationError, match="does not own this task"):
+        api.execute_command(
+            session, api.CompleteTaskCommand(tenant.id, item.id, ids["tenant_admin"])
+        )
+    session.add(
+        UserGroupAssignmentModel(group_id=group.id, user_id=ids["tenant_admin"])
+    )
+    session.flush()
+    api.execute_command(
+        session, api.TakeOverTaskCommand(tenant.id, item.id, ids["tenant_admin"])
+    )
     api.execute_command(
         session, api.CompleteTaskCommand(tenant.id, item.id, ids["tenant_admin"])
     )
-    assert item.actual_owner_id == ids["asha"]
+    assert item.actual_owner_id == ids["tenant_admin"]
     assert item.completed_by_user_id == ids["tenant_admin"]
     events = api.get_process_instance_events(
         session, tenant_id=tenant.id, process_instance_id=instance.id
@@ -193,6 +204,7 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
         "task_reassigned",
         "task_unclaimed",
         "task_claimed",
+        "task_taken_over",
         "task_completed",
     ]
     assert events[1].assignment == {
@@ -201,7 +213,13 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
         "to_user_id": ids["ravi"],
         "comment": "Coverage",
     }
-    assert events[-1].assignment["override"] is True
+    assert events[-2].assignment == {
+        "work_item_id": item.id,
+        "from_user_id": ids["asha"],
+        "to_user_id": ids["tenant_admin"],
+        "comment": None,
+    }
+    assert events[-1].assignment is None
     assert events[-1].user_id == ids["tenant_admin"]
 
 
@@ -248,7 +266,7 @@ def test_reassign_without_claim_requires_override(session) -> None:
     assert item.actual_owner_id == ids["ravi"]
 
 
-def test_cross_group_owner_handoff_requires_override_even_with_reassign_grants(
+def test_owner_cannot_reassign_even_with_all_assignment_grants(
     session,
 ) -> None:
     tenant, _, _, item, ids = _seed_assignment_queue(session)
@@ -277,6 +295,13 @@ def test_cross_group_owner_handoff_requires_override_even_with_reassign_grants(
         resource_type="tenant",
         resource_id=tenant.id,
     )
+    for recipient in (ids["ravi"], ids["auditor"]):
+        with pytest.raises(api.AuthorizationError, match="must release"):
+            api.execute_command(
+                session, api.ReassignTaskCommand(tenant.id, item.id, actor, recipient)
+            )
+    assert item.actual_owner_id == actor
+    api.execute_command(session, api.UnclaimTaskCommand(tenant.id, item.id, actor))
     api.execute_command(session, handoff)
     assert item.actual_owner_id == ids["auditor"]
 

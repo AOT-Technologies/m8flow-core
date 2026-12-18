@@ -11,6 +11,10 @@ Stability: every name re-exported here is part of the public contract.
 See ``docs/reference/api.md`` for the full reference, including per-command input
 fields, return types, and the error classes each operation may raise.
 
+Task completion requires the current owner. Reassignment requires administrator
+permissions and is unavailable to the current owner. Conflicting claims raise
+``InvalidStateError``.
+
 Import BPMN collaborations with ``ImportBpmnProcessDefinitionCommand``,
 select a participant when starting an instance, and poll modeled messages
 with ``run_due_scheduler_jobs``. An explicit ``process_xml_digest`` identifies
