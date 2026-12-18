@@ -276,9 +276,7 @@ def test_connector_error_code_without_catcher_stays_a_service_task_failure(
 def test_script_failure_at_start_saves_a_snapshot_of_the_failed_task(
     engine, session: Session
 ) -> None:
-    """Core moves an instance to Error for a service-task failure at start, but
-    a failing script left nothing behind: no workflow state, so no diagram of
-    where it failed. The snapshot is saved; the status is the host's call."""
+    """An uncaught script failure at start persists both error and task state."""
     if engine.dialect.name == "sqlite":
         pytest.xfail(
             "SQLite cannot reliably validate autonomous failure-state "
@@ -289,7 +287,7 @@ def test_script_failure_at_start_saves_a_snapshot_of_the_failed_task(
 
     session.expire_all()
     instance = session.scalars(select(ProcessInstanceModel)).one()
-    assert instance.status == api.ProcessInstanceStatus.not_started
+    assert instance.status == api.ProcessInstanceStatus.error
     assert instance.workflow_state_json is not None
     workflow = _restore_workflow(instance.workflow_state_json)
     work = [t for t in workflow.get_tasks() if t.task_spec.name == "Work"]
