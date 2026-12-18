@@ -91,6 +91,7 @@ from m8flow_core.services.event_subprocess_runtime import (
     arm_event_subprocesses,
     install_event_subprocess_handlers,
 )
+from m8flow_core.services.manual_task_retries import manual_retry_task_limits
 from m8flow_core.services.message_model import MessageCatch, read_message_catches
 from m8flow_core.services.message_runtime import (
     MessageBoundaryParser,
@@ -414,7 +415,7 @@ def _build_workflow(
     else:
         selected_process_id = bpmn_process_id
 
-    _load_called_process_definitions(
+    called_process_sources = _load_called_process_definitions(
         parser,
         root_process_id=selected_process_id,
         resolver=call_activity_resolver,
@@ -435,6 +436,12 @@ def _build_workflow(
             cause = cause.__cause__ or cause.__context__
         raise
     subprocess_specs = parser.get_subprocess_specs(selected_process_id)
+    retry_limits_by_scope: dict[str, dict[str, int]] = {}
+    for called_process_id, child_source_xml in called_process_sources.items():
+        child_retry_limits = manual_retry_task_limits(child_source_xml)
+        retry_limits_by_scope[called_process_id] = child_retry_limits
+        for scope_name in parser.get_subprocess_specs(called_process_id):
+            retry_limits_by_scope[scope_name] = child_retry_limits
     if collaboration:
         _bind_collaboration_events(
             spec,
@@ -458,6 +465,7 @@ def _build_workflow(
     adapt_multi_instance_specs(spec, subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     workflow._m8f_data_store_binding = (data_store_session, service_task_context)
+    workflow._m8f_manual_retry_limits_by_scope = retry_limits_by_scope
     install_event_subprocess_handlers(workflow)
     if parser.has_compensation:
         comp = CompensationCoordinator(workflow, _WORKFLOW_SERIALIZER)
@@ -562,10 +570,11 @@ def _load_called_process_definitions(
     root_process_id: str,
     resolver: CallActivityResolver | None,
     context: CallActivityContext | None,
-) -> None:
+) -> dict[str, str | bytes]:
     """Resolve recursive external call references into Spiff's parser."""
     pending = [root_process_id]
     inspected: set[str] = set()
+    called_process_sources: dict[str, str | bytes] = {}
     while pending:
         process_id = pending.pop()
         if process_id in inspected:
@@ -644,6 +653,7 @@ def _load_called_process_definitions(
                         f"Resolved process id {definition.process_id!r} does not "
                         f"match calledElement {called_element!r}"
                     )
+                called_process_sources[called_element] = definition.bpmn_xml
                 try:
                     parser.add_bpmn_str(
                         _coerce_xml_bytes(definition.bpmn_xml),
@@ -672,6 +682,7 @@ def _load_called_process_definitions(
                         f"{called_element!r} is invalid: {exc}"
                     ) from exc
             pending.append(called_element)
+    return called_process_sources
 
 
 def _restore_workflow(
@@ -682,8 +693,19 @@ def _restore_workflow(
 ) -> BpmnWorkflow:
     payload = json.loads(serialized_state, cls=_WORKFLOW_SERIALIZER.json_decoder_cls)
     compensation = payload.pop("m8f_compensation", None)
+    retry_limits_by_scope = payload.pop("m8f_manual_retry_limits_by_scope", None)
     _WORKFLOW_SERIALIZER.migrate(payload)
     workflow = _WORKFLOW_SERIALIZER.from_dict(payload)
+    if isinstance(retry_limits_by_scope, Mapping):
+        workflow._m8f_manual_retry_limits_by_scope = {
+            str(scope): {
+                str(task_id): int(limit)
+                for task_id, limit in limits.items()
+                if isinstance(limit, int) and not isinstance(limit, bool)
+            }
+            for scope, limits in retry_limits_by_scope.items()
+            if isinstance(limits, Mapping)
+        }
     bind_data_store_specs(
         [workflow.spec, *workflow.subprocess_specs.values()],
         data_store_session,

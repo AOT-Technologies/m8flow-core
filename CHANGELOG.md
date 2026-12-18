@@ -32,10 +32,11 @@ and what each version part means.
   retries of one failed Service Task or Script Task run in its existing process
   instance, plus `GetTaskRetryAvailabilityQuery` for authorization-aware
   availability, remaining retry counts, and safe attempt history
-  checks against the current workflow state. Accepted retries record
-  `process_instance_retried`. Added the `m8flow:manualRetries` BPMN extension,
-  the `manual_retry_limit_for_task` helper, and `task_retry_attempt` migration
-  for durable attempt history.
+  checks against the current workflow state. Called-process tasks use the retry
+  policy from their own BPMN, including when task IDs overlap with the parent.
+  Accepted retries record `process_instance_retried`. Added the
+  `m8flow:manualRetries` BPMN extension, the `manual_retry_limit_for_task`
+  helper, and `task_retry_attempt` migration for durable attempt history.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Top-level Multiple and Parallel Multiple Signal Starts, durable partial
@@ -57,26 +58,8 @@ and what each version part means.
 
 ### Fixed
 
-- Reject missing, malformed, unsupported, or mismatched manual retry checkpoints
-  before reserving an attempt, so these requests do not consume retry allowance.
-
-- Reject scheduled process retries for isolated failed Script Tasks before
-  creating a job, avoiding a scheduler failure when the unsupported retry is due.
-
-- Clear obsolete manual retry checkpoints when BPMN errors are caught or a
-  failed task is run again, preventing stale snapshots from accumulating.
-
-- Capture manual retry checkpoints for failed Service Tasks and Script Tasks
-  running inside compensation handlers.
-
-- Store manual retry checkpoints as task-local data and internal state instead
-  of serializing the full workflow before each retry-enabled task run.
-
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.
-
-- Route manual retry snapshot failures through the process error lifecycle, and
-  let unrelated setup and persistence errors propagate to the transaction owner.
 
 - Non-instantiating Receive Tasks now register durable external-message waits,
   with optional per-message BPMN correlation keys and task-level payload

@@ -66,14 +66,15 @@ def test_task_retry_checkpoint_round_trips_only_task_state() -> None:
     task.data["attempt_values"].append(4)
     task.internal_data["execution"]["offset"] = 5
 
-    workflow_state._restore_task_retry_checkpoint(task, checkpoint)
+    checkpoint_state = workflow_state._decode_task_retry_checkpoint(task, checkpoint)
+    workflow_state._apply_task_retry_checkpoint(task, checkpoint_state)
     assert task.data == {"attempt_values": [1, 2]}
     assert task.internal_data == {"execution": {"offset": 3}}
     with pytest.raises(
         workflow_state.TaskRetryCheckpointError,
         match="Unsupported task retry checkpoint format",
     ):
-        workflow_state._restore_task_retry_checkpoint(task, '{"old": true}')
+        workflow_state._decode_task_retry_checkpoint(task, '{"old": true}')
 
 
 @pytest.mark.parametrize(
@@ -141,7 +142,7 @@ def test_task_retry_checkpoint_rejects_invalid_or_mismatched_payloads(
     )
 
     with pytest.raises(workflow_state.TaskRetryCheckpointError, match=expected_message):
-        workflow_state._restore_task_retry_checkpoint(task, checkpoint)
+        workflow_state._decode_task_retry_checkpoint(task, checkpoint)
     assert task.data == {"original": True}
     assert task.internal_data == {"original": True}
 

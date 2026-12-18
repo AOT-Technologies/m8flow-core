@@ -1927,7 +1927,19 @@ def test_manual_retry_zero_and_default_limits_are_enforced(
             task_run_id=str(failed_task.id),
             user_id=user.id,
         )
+        from m8flow_core.services import task_retries
+
+        original_task_retry_usage = task_retries._task_retry_usage
+        usage_lookups = 0
+
+        def count_task_retry_usage(*args, **kwargs):
+            nonlocal usage_lookups
+            usage_lookups += 1
+            return original_task_retry_usage(*args, **kwargs)
+
+        monkeypatch.setattr(task_retries, "_task_retry_usage", count_task_retry_usage)
         availability = api.execute_query(session, availability_query)
+        assert usage_lookups == 0
         assert availability.available is (allowed_attempts > 0)
         assert availability.attempt_limit == allowed_attempts
         assert availability.attempts_used == 0

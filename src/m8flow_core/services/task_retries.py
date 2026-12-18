@@ -89,6 +89,33 @@ class _RetryNotAvailableError(Exception):
         self.attempts = attempts
 
 
+def _attempt_summaries(
+    session: Session,
+    *,
+    process_instance: ProcessInstanceModel,
+    canonical_task_run_id: str,
+) -> tuple[TaskRetryAttemptSummary, ...]:
+    rows = session.scalars(
+        select(TaskRetryAttemptModel)
+        .where(
+            TaskRetryAttemptModel.m8f_tenant_id == process_instance.m8f_tenant_id,
+            TaskRetryAttemptModel.process_instance_id == process_instance.id,
+            TaskRetryAttemptModel.task_run_id == canonical_task_run_id,
+        )
+        .order_by(TaskRetryAttemptModel.attempt_number)
+    )
+    return tuple(
+        TaskRetryAttemptSummary(
+            attempt_number=row.attempt_number,
+            outcome=row.outcome,
+            started_at=row.started_at,
+            finished_at=row.finished_at,
+            failure_type=row.failure_type,
+        )
+        for row in rows
+    )
+
+
 def _task_retry_usage(
     session: Session,
     *,
@@ -117,28 +144,27 @@ def _task_retry_usage(
     source_task_id = task.task_definition.properties_json.get("__m8f_task_identifier")
     if not isinstance(source_task_id, str):
         source_task_id = task.task_definition.bpmn_identifier.rsplit("::", 1)[-1]
-    attempt_limit = manual_retry_limit_for_task(
-        definition.source_bpmn_xml,
-        source_task_id,
-    )
-    rows = session.scalars(
-        select(TaskRetryAttemptModel)
-        .where(
-            TaskRetryAttemptModel.m8f_tenant_id == process_instance.m8f_tenant_id,
-            TaskRetryAttemptModel.process_instance_id == process_instance.id,
-            TaskRetryAttemptModel.task_run_id == canonical_task_run_id,
+    attempt_limit = None
+    scope_name = task.task_definition.properties_json.get("__m8f_retry_scope")
+    if process_instance.workflow_state_json is not None:
+        try:
+            state_payload = json.loads(process_instance.workflow_state_json)
+        except (TypeError, ValueError):
+            state_payload = {}
+        scoped_limits = state_payload.get("m8f_manual_retry_limits_by_scope")
+        if isinstance(scoped_limits, dict) and isinstance(scope_name, str):
+            scope_limits = scoped_limits.get(scope_name)
+            if isinstance(scope_limits, dict):
+                attempt_limit = scope_limits.get(source_task_id, DEFAULT_MANUAL_RETRIES)
+    if attempt_limit is None:
+        attempt_limit = manual_retry_limit_for_task(
+            definition.source_bpmn_xml,
+            source_task_id,
         )
-        .order_by(TaskRetryAttemptModel.attempt_number)
-    )
-    attempts = tuple(
-        TaskRetryAttemptSummary(
-            attempt_number=row.attempt_number,
-            outcome=row.outcome,
-            started_at=row.started_at,
-            finished_at=row.finished_at,
-            failure_type=row.failure_type,
-        )
-        for row in rows
+    attempts = _attempt_summaries(
+        session,
+        process_instance=process_instance,
+        canonical_task_run_id=canonical_task_run_id,
     )
     return attempt_limit, attempts
 
@@ -230,27 +256,34 @@ def _resolve_retry_eligibility(
     bpmn_task_id = getattr(failed_task.task_spec, "bpmn_id", None)
     if not isinstance(bpmn_task_id, str):
         bpmn_task_id = failed_task.task_spec.name.rsplit("::", 1)[-1]
-    maximum = manual_retry_limit_for_task(definition.source_bpmn_xml, bpmn_task_id)
-    attempt_rows = list(
-        session.scalars(
-            select(TaskRetryAttemptModel)
-            .where(
-                TaskRetryAttemptModel.m8f_tenant_id == process_instance.m8f_tenant_id,
-                TaskRetryAttemptModel.process_instance_id == process_instance.id,
-                TaskRetryAttemptModel.task_run_id == canonical_task_run_id,
-            )
-            .order_by(TaskRetryAttemptModel.attempt_number)
-        )
+    scoped_retry_limits = getattr(
+        current_workflow, "_m8f_manual_retry_limits_by_scope", {}
     )
-    attempts = tuple(
-        TaskRetryAttemptSummary(
-            attempt_number=attempt.attempt_number,
-            outcome=attempt.outcome,
-            started_at=attempt.started_at,
-            finished_at=attempt.finished_at,
-            failure_type=attempt.failure_type,
+    if scoped_retry_limits:
+        from m8flow_core.services.workflow_runtime import (
+            _task_definition_identifier_prefix,
         )
-        for attempt in attempt_rows
+
+        scope_name = (
+            _task_definition_identifier_prefix(
+                failed_task.workflow,
+                collaboration=process_instance.collaboration_correlation_key
+                is not None,
+            )
+            or failed_task.workflow.spec.name
+        )
+        scope_limits = scoped_retry_limits.get(scope_name)
+    else:
+        scope_limits = None
+    maximum = (
+        scope_limits.get(bpmn_task_id, DEFAULT_MANUAL_RETRIES)
+        if scope_limits is not None
+        else manual_retry_limit_for_task(definition.source_bpmn_xml, bpmn_task_id)
+    )
+    attempts = _attempt_summaries(
+        session,
+        process_instance=process_instance,
+        canonical_task_run_id=canonical_task_run_id,
     )
     count = len(attempts)
     failed_runs = runtime_tasks(current_workflow, state=TaskState.ERROR)
@@ -326,11 +359,6 @@ def can_retry_failed_task(
         resource_type="process_instance",
         resource_id=process_instance_id,
     )
-    usage = _task_retry_usage(
-        session,
-        process_instance=process_instance,
-        task_run_id=task_run_id,
-    )
     try:
         eligibility = _resolve_retry_eligibility(
             session,
@@ -340,8 +368,14 @@ def can_retry_failed_task(
     except _RetryNotAvailableError as unavailable:
         attempt_limit = unavailable.attempt_limit
         attempts = unavailable.attempts
-        if attempt_limit is None and usage is not None:
-            attempt_limit, attempts = usage
+        if attempt_limit is None:
+            usage = _task_retry_usage(
+                session,
+                process_instance=process_instance,
+                task_run_id=task_run_id,
+            )
+            if usage is not None:
+                attempt_limit, attempts = usage
         return _availability_with_usage(
             available=False,
             reason=unavailable.reason,

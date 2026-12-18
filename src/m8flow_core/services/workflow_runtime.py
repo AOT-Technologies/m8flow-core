@@ -1769,13 +1769,20 @@ def _run_workflow_with_service_task_failure_handling(
         retry_limits = (
             manual_retry_task_limits(source_bpmn) if source_bpmn is not None else {}
         )
+        retry_limits_by_scope = getattr(
+            workflow, "_m8f_manual_retry_limits_by_scope", {}
+        )
         if comp := coordinator(workflow):
             comp.run(
                 retry_limits=retry_limits,
                 checkpoint_factory=_serialize_task_retry_checkpoint,
             )
         else:
-            _run_all_catching_bpmn_errors(workflow, retry_limits)
+            _run_all_catching_bpmn_errors(
+                workflow,
+                retry_limits,
+                retry_limits_by_scope=retry_limits_by_scope,
+            )
     except (
         ServiceTaskExecutionError,
         CompensationExecutionError,
@@ -1839,7 +1846,10 @@ def _run_workflow_with_service_task_failure_handling(
 
 
 def _run_all_catching_bpmn_errors(
-    workflow: BpmnWorkflow, retry_limits: Mapping[str, int] | None = None
+    workflow: BpmnWorkflow,
+    retry_limits: Mapping[str, int] | None = None,
+    *,
+    retry_limits_by_scope: Mapping[str, Mapping[str, int]] | None = None,
 ) -> None:
     """Run the workflow, handing BPMN errors raised by task code to a catcher.
 
@@ -1870,12 +1880,23 @@ def _run_all_catching_bpmn_errors(
             # checkpoint from its earlier failure. Drop it before serializing
             # the next pre-run image to prevent recursive snapshot growth.
             task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+        scoped_limits = (
+            retry_limits_by_scope.get(task.workflow.spec.name)
+            if task is not None and retry_limits_by_scope is not None
+            else None
+        )
+        task_retry_limit = (
+            scoped_limits.get(task_bpmn_id, 0)
+            if scoped_limits is not None and isinstance(task_bpmn_id, str)
+            else retry_limits.get(task_bpmn_id, 0)
+            if retry_limits is not None and isinstance(task_bpmn_id, str)
+            else 0
+        )
         checkpoint = (
             _serialize_task_retry_checkpoint(task)
             if task is not None
-            and retry_limits is not None
             and isinstance(task_bpmn_id, str)
-            and retry_limits.get(task_bpmn_id, 0) > 0
+            and task_retry_limit > 0
             else None
         )
         if task is None:
@@ -2556,6 +2577,9 @@ def _sync_serialized_task_specs(
             )
             persisted_payload = dict(task_spec_payload)
             persisted_payload["__m8f_task_identifier"] = task_identifier
+            scope_identifier = task_identifier_prefix or serialized_spec.get("name")
+            if isinstance(scope_identifier, str):
+                persisted_payload["__m8f_retry_scope"] = scope_identifier
             _upsert_task_definition_from_payload(
                 session,
                 tenant_id=tenant_id,

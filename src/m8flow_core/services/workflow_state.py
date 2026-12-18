@@ -32,6 +32,7 @@ from m8flow_core.services.workflow_engine import (
 
 _TASK_RETRY_CHECKPOINT_VERSION_KEY = "m8f_task_retry_checkpoint_version"
 _TASK_RETRY_CHECKPOINT_VERSION = 2
+_MANUAL_RETRY_LIMITS_BY_SCOPE_KEY = "m8f_manual_retry_limits_by_scope"
 
 
 class TaskRetryCheckpointError(ValueError):
@@ -135,12 +136,6 @@ def _apply_task_retry_checkpoint(task: Any, state: _TaskRetryCheckpointState) ->
     task.internal_data = state.internal_data
 
 
-def _restore_task_retry_checkpoint(task: Any, checkpoint: str) -> None:
-    """Decode and restore task-local data from a versioned retry checkpoint."""
-    state = _decode_task_retry_checkpoint(task, checkpoint)
-    _apply_task_retry_checkpoint(task, state)
-
-
 def _persist_workflow_recovery_state(
     session: Session,
     process_instance: ProcessInstanceModel,
@@ -160,10 +155,14 @@ def _persist_workflow_recovery_state(
 def _serialize_runtime_workflow(workflow: BpmnWorkflow) -> str:
     serialized: str = _WORKFLOW_SERIALIZER.serialize_json(workflow)
     comp = coordinator(workflow)
-    if comp is None:
+    retry_limits_by_scope = getattr(workflow, "_m8f_manual_retry_limits_by_scope", None)
+    if comp is None and not retry_limits_by_scope:
         return serialized
     payload = json.loads(serialized)
-    payload["m8f_compensation"] = comp.snapshot()
+    if comp is not None:
+        payload["m8f_compensation"] = comp.snapshot()
+    if retry_limits_by_scope:
+        payload[_MANUAL_RETRY_LIMITS_BY_SCOPE_KEY] = retry_limits_by_scope
     return json.dumps(payload)
 
 
