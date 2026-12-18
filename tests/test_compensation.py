@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -584,6 +585,104 @@ def test_nonconnector_failure_retries_only_failed_handler(session) -> None:
     )
     assert [r.status for r in records(session, instance.id)] == ["completed"] * 3
     assert [r.attempts for r in records(session, instance.id)] == [1, 2, 1]
+
+
+def test_failed_compensation_script_task_can_retry_from_its_checkpoint(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+    from SpiffWorkflow.util.task import TaskState
+
+    from m8flow_core.services.compensation_runtime import runtime_tasks
+
+    xml = saga(handler_type="scriptTask", end=True)
+    xml = xml.replace(
+        '<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"',
+        '<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+        'xmlns:m8flow="urn:m8flow:bpmn:extensions"',
+    ).replace(
+        '<scriptTask id="undo_payment" isForCompensation="true">',
+        '<scriptTask id="undo_payment" isForCompensation="true">'
+        "<extensionElements><m8flow:manualRetries>1</m8flow:manualRetries>"
+        "</extensionElements>",
+    )
+    execute_script = PythonScriptEngine.execute
+    calls: dict[str, int] = {}
+
+    def fail_first_payment_undo(script_engine, task, script, external_context=None):
+        task_id = task.task_spec.bpmn_id
+        if task_id == "undo_payment":
+            calls[task_id] = calls.get(task_id, 0) + 1
+            if calls[task_id] == 1:
+                raise script_engine.create_task_exec_exception(
+                    task, script, RuntimeError("payment undo failed")
+                )
+        elif task_id in {"undo_inventory", "undo_shipment"}:
+            calls[task_id] = calls.get(task_id, 0) + 1
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_first_payment_undo)
+    with pytest.raises(api.CompensationExecutionError, match="payment undo failed"):
+        start(session, xml)
+
+    instance = api.execute_query(session, api.ListErrorProcessInstancesQuery("comp"))[0]
+    workflow = _restore_workflow(instance.workflow_state_json)
+    failed_tasks = runtime_tasks(workflow, state=TaskState.ERROR)
+    assert len(failed_tasks) == 1
+    failed_task = failed_tasks[0]
+    assert failed_task.task_spec.bpmn_id == "undo_payment"
+    checkpoint = failed_task.internal_data.get("m8f_manual_retry_checkpoint")
+    assert isinstance(checkpoint, str)
+    checkpoint_payload = json.loads(checkpoint)
+    assert checkpoint_payload["m8f_task_retry_checkpoint_version"] == 2
+    assert "task_tree" not in checkpoint_payload
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id="comp", process_instance_id=instance.id
+        ),
+    )
+    assert [
+        event.task_guid
+        for event in events
+        if event.event_type == api.TaskEventType.task_failed.value
+    ] == [str(failed_task.id)]
+
+    retried = api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id="comp",
+            process_instance_id=instance.id,
+            task_run_id=str(failed_task.id),
+            user_id=instance.process_initiator_id,
+        ),
+    )
+    retried_workflow = _restore_workflow(retried.workflow_state_json)
+    assert retried.status == api.ProcessInstanceStatus.complete
+    assert calls == {"undo_shipment": 1, "undo_payment": 2, "undo_inventory": 1}
+    assert not runtime_tasks(retried_workflow, state=TaskState.ERROR)
+    assert all(record.status == "completed" for record in records(session, instance.id))
+
+
+def test_runtime_tasks_does_not_revisit_subprocesses_for_active_filters() -> None:
+    from SpiffWorkflow.util.task import TaskState
+
+    from m8flow_core.services.compensation_runtime import runtime_tasks
+
+    class Workflow:
+        _m8f_compensation = None
+
+        def get_tasks(self, **kwargs):
+            assert kwargs == {"state": TaskState.READY}
+            return []
+
+        @property
+        def subprocesses(self):
+            raise AssertionError(
+                "active task traversal already descends into subprocesses"
+            )
+
+    assert runtime_tasks(Workflow(), state=TaskState.READY) == []
 
 
 def test_empty_and_repeated_throw() -> None:

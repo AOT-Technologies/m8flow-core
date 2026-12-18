@@ -19,6 +19,7 @@ EXPECTED_PUBLIC_API = frozenset(
         "DataStoreProviderFactory",
         "DataStoreConflictError",
         "DataStoreExecutionError",
+        "DEFAULT_MANUAL_RETRIES",
         "data_store_provider_scope",
         "set_default_data_store_provider_factory",
         "validate_data_store_bpmn",
@@ -57,6 +58,10 @@ EXPECTED_PUBLIC_API = frozenset(
         "validate_compensation_bpmn",
         "InvalidStateError",
         "NotFoundError",
+        "NonRetryableTaskError",
+        "RetryInstanceStateError",
+        "TaskRetryLimitExceededError",
+        "UnknownTaskRunError",
         "ServiceTaskExecutionError",
         "ValidationError",
         # Commands
@@ -78,13 +83,19 @@ EXPECTED_PUBLIC_API = frozenset(
         "RecordProcessInstanceEventCommand",
         "ResumeProcessInstanceCommand",
         "RetryProcessInstanceCommand",
+        "RetryFailedTaskCommand",
         "ScheduleProcessInstanceRetryCommand",
         "SuspendProcessInstanceCommand",
         "TASK_CLAIM_COMMAND",
         "TASK_COMPLETE_COMMAND",
+        "TASK_RETRY_COMMAND",
         "TerminateProcessInstanceCommand",
         "UpsertProcessInstanceMetadataCommand",
         # Queries
+        "GetTaskRetryAvailabilityQuery",
+        "TaskRetryAvailability",
+        "TaskRetryAttemptSummary",
+        "TaskRetryUnavailableReason",
         "GetPendingTasksQuery",
         "GetProcessInstanceEventsQuery",
         "GetProcessInstanceMetadataQuery",
@@ -135,6 +146,9 @@ EXPECTED_PUBLIC_API = frozenset(
         "run_due_scheduler_jobs",
         "resume_process_instance",
         "retry_process_instance",
+        "retry_failed_task",
+        "manual_retry_limit_for_task",
+        "validate_manual_retry_bpmn",
         "schedule_process_instance_retry",
         "service_task_registry_scope",
         "set_default_authorization_policy_factory",
@@ -205,6 +219,7 @@ def test_public_api_re_exports_task_services() -> None:
     assert callable(api.list_suspended_process_instances)
     assert callable(api.list_terminated_process_instances)
     assert callable(api.retry_process_instance)
+    assert callable(api.manual_retry_limit_for_task)
     assert callable(api.run_due_scheduler_jobs)
     assert callable(api.schedule_process_instance_retry)
     assert callable(api.execute_command)

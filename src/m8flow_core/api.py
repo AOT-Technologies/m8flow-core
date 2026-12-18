@@ -45,6 +45,7 @@ from m8flow_core.application import (
     GetProcessInstanceMetadataQuery,
     GetProcessInstanceQuery,
     GetSignalPublicationQuery,
+    GetTaskRetryAvailabilityQuery,
     ImportBpmnProcessDefinitionCommand,
     InitializeProcessInstanceFromDefinitionCommand,
     InitializeProcessInstanceWorkflowCommand,
@@ -56,10 +57,14 @@ from m8flow_core.application import (
     PublishSignalCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
+    RetryFailedTaskCommand,
     RetryProcessInstanceCommand,
     RunSignalDeliveriesCommand,
     ScheduleProcessInstanceRetryCommand,
     SuspendProcessInstanceCommand,
+    TaskRetryAttemptSummary,
+    TaskRetryAvailability,
+    TaskRetryUnavailableReason,
     TerminateProcessInstanceCommand,
     UpsertProcessInstanceMetadataCommand,
     execute_command,
@@ -76,14 +81,21 @@ from m8flow_core.errors import (
     DataStoreExecutionError,
     InvalidStateError,
     MessageDeliveryConflictError,
+    NonRetryableTaskError,
     NotFoundError,
+    RetryInstanceStateError,
     ServiceTaskExecutionError,
     StartConditionNotMetError,
+    TaskRetryLimitExceededError,
+    UnknownTaskRunError,
     ValidationError,
 )
 from m8flow_core.models.compensation import CompensationStatus
 from m8flow_core.models.messages import MessageDeliveryReceiptModel
-from m8flow_core.models.process_instance import ProcessInstanceStatus
+from m8flow_core.models.process_instance import (
+    ProcessInstanceModel,
+    ProcessInstanceStatus,
+)
 from m8flow_core.models.process_instance_event import (
     ProcessInstanceEventCategory,
     ProcessLifecycleEventType,
@@ -102,6 +114,7 @@ from m8flow_core.services.authorization import (
     SIGNAL_PUBLISH_COMMAND,
     TASK_CLAIM_COMMAND,
     TASK_COMPLETE_COMMAND,
+    TASK_RETRY_COMMAND,
     AuthorizationDecision,
     AuthorizationPolicy,
     AuthorizationPolicyFactory,
@@ -134,6 +147,11 @@ from m8flow_core.services.data_stores import (
     validate_data_store_bpmn,
 )
 from m8flow_core.services.lane_assignment import resolve_lane_assignment_id
+from m8flow_core.services.manual_task_retries import (
+    DEFAULT_MANUAL_RETRIES,
+    manual_retry_limit_for_task,
+    validate_manual_retry_bpmn,
+)
 from m8flow_core.services.message_model import validate_message_bpmn
 from m8flow_core.services.process_instance_reactivation import (
     resume_process_instance,
@@ -190,6 +208,7 @@ from m8flow_core.services.signals import (
 from m8flow_core.services.signals import (
     run_signal_deliveries as _run_signal_deliveries,
 )
+from m8flow_core.services.task_retries import retry_failed_task as _retry_failed_task
 from m8flow_core.services.tasks import (
     assign_pending_tasks_for_user,
     claim_task,
@@ -286,6 +305,28 @@ def list_signal_deliveries(
         )
 
 
+def retry_failed_task(
+    session_or_connection: Session | Connection,
+    *,
+    tenant_id: str,
+    process_instance_id: int,
+    task_run_id: str,
+    user_id: int,
+    retried_at: datetime | None = None,
+    request_metadata: dict[str, Any] | None = None,
+) -> ProcessInstanceModel:
+    with _session_scope(session_or_connection) as session:
+        return _retry_failed_task(
+            session,
+            tenant_id=tenant_id,
+            process_instance_id=process_instance_id,
+            task_run_id=task_run_id,
+            user_id=user_id,
+            retried_at=retried_at,
+            request_metadata=request_metadata,
+        )
+
+
 def run_due_scheduler_jobs(
     session_or_connection: Session | Connection,
     *,
@@ -336,6 +377,7 @@ prune_process_model_fact_log = _in_session(
 __all__ = [
     "DataStoreConflictError",
     "DataStoreExecutionError",
+    "DEFAULT_MANUAL_RETRIES",
     "DataStoreContext",
     "DataStoreSnapshot",
     "DataStoreProvider",
@@ -360,6 +402,8 @@ __all__ = [
     "MessageDeliveryConflictError",
     "MESSAGE_CORRELATE_COMMAND",
     "validate_message_bpmn",
+    "manual_retry_limit_for_task",
+    "validate_manual_retry_bpmn",
     "PublishSignalCommand",
     "RunSignalDeliveriesCommand",
     "GetSignalPublicationQuery",
@@ -386,6 +430,10 @@ __all__ = [
     "get_process_instance_compensations",
     "validate_compensation_bpmn",
     "ClaimTaskCommand",
+    "GetTaskRetryAvailabilityQuery",
+    "TaskRetryAvailability",
+    "TaskRetryAttemptSummary",
+    "TaskRetryUnavailableReason",
     "CompleteTaskCommand",
     "ConnectorProxyServiceTaskConnector",
     "CreateProcessInstanceCommand",
@@ -405,6 +453,10 @@ __all__ = [
     "ListSuspendedProcessInstancesQuery",
     "ListTerminatedProcessInstancesQuery",
     "NotFoundError",
+    "NonRetryableTaskError",
+    "RetryInstanceStateError",
+    "TaskRetryLimitExceededError",
+    "UnknownTaskRunError",
     "PROCESS_DEFINITION_IMPORT_COMMAND",
     "PROCESS_RESUME_COMMAND",
     "PROCESS_RETRY_COMMAND",
@@ -417,6 +469,7 @@ __all__ = [
     "RecordProcessInstanceEventCommand",
     "ResumeProcessInstanceCommand",
     "RetryProcessInstanceCommand",
+    "RetryFailedTaskCommand",
     "ScheduleProcessInstanceRetryCommand",
     "ServiceTaskCommandDefinition",
     "ServiceTaskConnector",
@@ -431,6 +484,7 @@ __all__ = [
     "SuspendProcessInstanceCommand",
     "TASK_CLAIM_COMMAND",
     "TASK_COMPLETE_COMMAND",
+    "TASK_RETRY_COMMAND",
     "TaskEventType",
     "TerminateProcessInstanceCommand",
     "UpsertProcessInstanceMetadataCommand",
@@ -461,6 +515,7 @@ __all__ = [
     "run_due_scheduler_jobs",
     "resume_process_instance",
     "retry_process_instance",
+    "retry_failed_task",
     "schedule_process_instance_retry",
     "service_task_registry_scope",
     "set_default_authorization_policy_factory",

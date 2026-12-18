@@ -27,9 +27,22 @@ and what each version part means.
 - Documented cron timer-start catch-up behavior: every missed scheduled fire
   creates its own occurrence and process instance, so a long scheduler outage
   can leave a backlog.
+- Direct and scheduled process retries now reject isolated failed Script Tasks
+  in workflows without Data Stores or managed messages. These failures require
+  a positive `m8flow:manualRetries` allowance and an available task retry; once
+  that allowance is disabled or exhausted, terminate the instance.
 
 ### Added
 
+- Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
+  retries of one failed Service Task or Script Task run in its existing process
+  instance, plus `GetTaskRetryAvailabilityQuery` for authorization-aware
+  availability, remaining retry counts, and safe attempt history
+  checks against the current workflow state. Called-process tasks use the retry
+  policy from their own BPMN, including when task IDs overlap with the parent.
+  Accepted retries record `process_instance_retried`. Added the
+  `m8flow:manualRetries` BPMN extension, the `manual_retry_limit_for_task`
+  helper, and `task_retry_attempt` migration for durable attempt history.
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Top-level Multiple and Parallel Multiple Signal Starts, durable partial
@@ -50,6 +63,9 @@ and what each version part means.
   [Start processes when a condition becomes true](docs/how-to/start-processes-on-conditions.md).
 
 ### Fixed
+
+- Persist retryable Script Task failures that happen while advancing after a
+  human task is completed, including the failed workflow state and event.
 
 - Cron timer-start occurrences now fire their selected start event once instead
   of advancing repeatedly from the forced 1970 due marker. The recurring

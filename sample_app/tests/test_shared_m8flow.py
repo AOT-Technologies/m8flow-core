@@ -10,8 +10,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select
-
 from m8flow_core.models.principal import PrincipalModel
 from m8flow_core.models.tenant import M8flowTenantModel, TenantStatus
 from m8flow_core.models.user import UserModel
@@ -21,6 +19,8 @@ from m8flow_core.utils.keycloak import (
     ProvisionedKeycloakSharedRealmContext,
     ProvisionedKeycloakUser,
 )
+from sqlalchemy import select
+
 from m8flow_sample_app.db import run_migrations, session_scope
 from m8flow_sample_app.seed import SEED_TENANTS, seed_static_reference_data
 from m8flow_sample_app.settings import get_settings

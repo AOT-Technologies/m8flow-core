@@ -322,6 +322,23 @@ def test_process_retry_requires_command_permission(session: Session) -> None:
     assert process_instance.status == "running"
 
 
+def test_task_retry_requires_command_permission(session: Session) -> None:
+    context = _seed_task_context(session)
+    context.process_instance.status = "error"
+    session.flush()
+
+    with pytest.raises(api.AuthorizationError, match="task.retry"):
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=context.tenant.id,
+                process_instance_id=context.process_instance.id,
+                task_run_id="00000000-0000-0000-0000-000000000001",
+                user_id=context.actor.id,
+            ),
+        )
+
+
 def test_process_retry_schedule_requires_command_permission(session: Session) -> None:
     context = _seed_task_context(session)
     context.process_instance.status = "error"

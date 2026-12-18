@@ -1101,6 +1101,62 @@ def test_script_failure_during_collaboration_timer_start_preserves_instance(sess
     assert _jobs(session) == []
 
 
+def test_collaboration_timer_script_failure_rolls_back_with_caller(
+    session, monkeypatch
+):
+    user_id = _tenant(session)
+    source = SOURCE.replace(
+        '<bpmn:startEvent id="OrderStart"/>',
+        """<bpmn:startEvent id="OrderStart"/>
+        <bpmn:startEvent id="OrderTimer">
+          <bpmn:timerEventDefinition>
+            <bpmn:timeDate>2031-01-01T00:00:00Z</bpmn:timeDate>
+          </bpmn:timerEventDefinition>
+        </bpmn:startEvent>
+        <bpmn:sequenceFlow id="OrderTimerFlow" sourceRef="OrderTimer"
+                           targetRef="OrderTimerFailure"/>
+        <bpmn:scriptTask id="OrderTimerFailure" name="Fail once">
+          <bpmn:script>timer_script_succeeded = True</bpmn:script>
+        </bpmn:scriptTask>
+        <bpmn:sequenceFlow id="OrderTimerEndFlow" sourceRef="OrderTimerFailure"
+                           targetRef="OrderEnd"/>""",
+    )
+    _deploy(session, user_id, source=source)
+
+    assert api.run_due_scheduler_jobs(session, now=NOW) == 1
+    session.commit()
+    assert _instances(session) == []
+
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    calls = 0
+
+    def fail_once(script_engine, task, script, external_context=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise script_engine.create_task_exec_exception(
+                task, script, RuntimeError("timer-started script failed")
+            )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_once)
+    assert api.run_due_scheduler_jobs(session, now=NOW) == 1
+    assert len(_instances(session)) == 1
+    assert _instances(session)[0].status == api.ProcessInstanceStatus.error
+    session.rollback()
+    session.expunge_all()
+
+    assert _instances(session) == []
+    assert _jobs(session)
+    assert api.run_due_scheduler_jobs(session, now=NOW + timedelta(seconds=1)) == 1
+    instances = _instances(session)
+    assert len(instances) == 1
+    assert instances[0].status == api.ProcessInstanceStatus.complete
+    assert calls == 2
+
+
 def test_compensation_failure_during_collaboration_timer_start_preserves_instance(
     session,
 ):

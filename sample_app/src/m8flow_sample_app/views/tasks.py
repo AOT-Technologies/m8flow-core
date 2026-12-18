@@ -8,8 +8,9 @@ from __future__ import annotations
 from html import escape
 
 from flask import Flask, flash, redirect, request, url_for
-
 from m8flow_core import api
+from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
+
 from m8flow_sample_app.auth import get_active_identity
 from m8flow_sample_app.db import session_scope
 from m8flow_sample_app.ui import post_button, render_page
@@ -20,7 +21,6 @@ from m8flow_sample_app.workflows.tasks import (
     get_accessible_task,
     list_pending_tasks,
 )
-
 
 TASK_JSON_EXAMPLES = {
     "Submit Reimbursement Request": """{
@@ -199,6 +199,11 @@ tenant and user.</p>
                     work_item_id=work_item_id,
                     task_payload=payload,
                 )
+            except WorkflowTaskException as exc:
+                # Handle inside session_scope so it commits the task completion
+                # and persisted retryable failure instead of rolling them back.
+                flash(str(exc), "error")
+                return redirect(url_for("task_detail", work_item_id=work_item_id))
             except (ValueError, api.BpmnCoreError) as exc:
                 flash(str(exc), "error")
                 return redirect(url_for("task_detail", work_item_id=work_item_id))

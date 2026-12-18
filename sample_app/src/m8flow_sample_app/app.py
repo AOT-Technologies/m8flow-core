@@ -15,11 +15,11 @@ from m8flow_sample_app.keycloak_login import (
 )
 from m8flow_sample_app.scheduler import SampleAppSchedulerPoller
 from m8flow_sample_app.seed import seed_static_reference_data
+from m8flow_sample_app.settings import get_settings
 from m8flow_sample_app.shared_m8flow import (
     SHARED_M8FLOW_AUDIT_CONTEXT_KEY,
     discover_shared_m8flow_audit_context,
 )
-from m8flow_sample_app.settings import get_settings
 from m8flow_sample_app.web import register_web_routes
 
 

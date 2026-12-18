@@ -111,15 +111,17 @@ error and commit. See
 
 ## A failed service task leaves no trace after rollback
 
-**Cause:** in most workflows, the library saves a service task failure in a
-separate transaction so that it survives your rollback. In these cases, the
-failure is part of your transaction instead, so a rollback removes it:
+**Cause:** for eligible workflows, the library saves a task failure in a
+separate transaction so that it survives your rollback. The failure stays in
+your transaction instead, so a rollback removes it, when:
 
-- The service task ran after `CompleteTaskCommand`.
-- The workflow uses BPMN signals.
-- The failure happened in a compensation handler.
-- The database is SQLite, whose locking can't run the separate writer
-  reliably.
+- The failed Service Task or Script Task ran after `CompleteTaskCommand`.
+- The database is SQLite, whose locking can't reliably run the separate
+  writer while the caller's transaction is open.
+
+Other workflow eligibility rules are listed in
+[About service task execution](../explanation/service-task-execution.md#the-failure-transaction-rule).
+Compensation handlers always use the caller's transaction.
 
 **Fix:** catch `ServiceTaskExecutionError` or `CompensationExecutionError`,
 commit to keep the instance in `error`, then retry it with

@@ -240,14 +240,8 @@ def complete_task(
     if process_instance is not None:
         process_instance.task_updated_at = completed_at
         if process_instance.workflow_state_json is not None:
-            process_instance = advance_process_instance_workflow(
-                session,
-                tenant_id=tenant_id,
-                process_instance_id=item.process_instance_id,
-                completed_task_guid=completed_guid or "",
-                completed_at=completed_at,
-                task_payload=task_payload,
-            )
+            # Record the human task's completion before advancing downstream
+            # work, which may fail and raise after persisting its error state.
             record_process_instance_event(
                 session,
                 tenant_id=tenant_id,
@@ -256,6 +250,14 @@ def complete_task(
                 task_guid=item.task_guid,
                 user_id=user_id,
                 occurred_at=completed_at,
+            )
+            process_instance = advance_process_instance_workflow(
+                session,
+                tenant_id=tenant_id,
+                process_instance_id=item.process_instance_id,
+                completed_task_guid=completed_guid or "",
+                completed_at=completed_at,
+                task_payload=task_payload,
             )
             if process_instance.status == ProcessInstanceStatus.complete.value:
                 record_process_instance_event(

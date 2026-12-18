@@ -8,9 +8,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from flask import session as flask_session
-from sqlalchemy import select
-from sqlalchemy.orm import Session
-
 from m8flow_core.errors import AuthorizationError
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
@@ -19,6 +16,8 @@ from m8flow_core.services.tenant_users import (
     tenant_identifiers_for,
     user_belongs_to_tenant,
 )
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 SESSION_TENANT_ID_KEY = "tenant_id"
 SESSION_USER_ID_KEY = "user_id"

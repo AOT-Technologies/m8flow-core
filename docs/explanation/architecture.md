@@ -64,12 +64,17 @@ This means a workflow call can share one transaction with your own writes.
 For example, completing a task and updating your own order table either both
 happen or neither does.
 
-There's one deliberate exception. When a service task fails while a process
-starts, while a timer fires, or during a retry, the library saves the failed
-state in a separate, narrow transaction. Without that, a caller that rolls
-back on any exception would lose the instance it needs to retry.
-[About service task execution](service-task-execution.md#the-failure-transaction-rule)
-covers the rule.
+There is a narrow failure-recovery exception. When a Service Task or Script
+Task fails while a process starts, while a timer fires, or during a retry, the
+library can save the failed state in a separate transaction for eligible
+workflows. Without that, a caller that rolls back on any exception would lose
+the retry point. See [About service task execution](service-task-execution.md#the-failure-transaction-rule)
+for the eligibility rules and supported paths.
+
+Task completion failures and workflows outside that eligibility rule keep the
+error transition in the caller's transaction so related changes remain atomic.
+Catch and commit when you want to retain such a failure for retry; rolling back
+restores the earlier state and can make the triggering event eligible again.
 
 ## Tenancy
 

@@ -7,10 +7,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy.orm import Session
-
 from m8flow_core import api
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from sqlalchemy.orm import Session
+
 from m8flow_sample_app import service_tasks as sample_app_service_tasks
 
 

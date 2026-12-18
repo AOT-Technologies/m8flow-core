@@ -620,6 +620,15 @@ matching command permission before it checks the state transition:
 | `RetryProcessInstanceCommand` | `process.retry` | `error` → `running` | Instances not in `error` |
 | `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete` and `error` instances |
 
+`RetryProcessInstanceCommand` reruns failed Service Tasks and resumes failed
+compensation. For an isolated failed Script Task in a workflow without Data
+Stores or managed messages, it raises `InvalidStateError`; use
+`RetryFailedTaskCommand` with the failed task-run ID instead.
+If that Script Task has `m8flow:manualRetries` set to `0`, or its retry
+allowance is exhausted, the task retry is rejected too and the instance cannot
+be recovered with a retry command; terminate it instead. See
+[Retry one failed task](../how-to/retry-failed-task.md) for details.
+
 All four also raise:
 
 - `NotFoundError` if the process instance or user doesn't exist.
@@ -629,7 +638,64 @@ All four also raise:
 `RetryProcessInstanceCommand` can also raise `ServiceTaskExecutionError` if
 the retry reruns a failed service task and it fails again.
 
-These commands are idempotent: suspending a suspended instance, resuming a
+For a bounded manual retry of one failed Service Task or Script Task run, use
+`RetryFailedTaskCommand` or `retry_failed_task`. It retries in the same process
+instance from the checkpoint immediately before that task run. Pass the stable
+Spiff task-run UUID from the matching `task_failed` process event as
+`task_run_id`; a BPMN task ID alone is ambiguous for loop and multi-instance
+executions.
+
+| Field | Type | Required |
+|---|---|---|
+| `tenant_id` | `str` | Yes |
+| `process_instance_id` | `int` | Yes |
+| `task_run_id` | `str` | Yes |
+| `user_id` | `int` | Yes |
+| `retried_at` | `datetime \| None` | No |
+| `request_metadata` | `dict[str, Any] \| None` | No |
+
+The command checks tenant membership and the distinct `task.retry` permission
+on the process instance. M8Flow must apply its tenant-scoped RBAC before
+dispatch; grant ordinary task retry separately from `process.retry`, which is
+used to retry the process and its compensation orchestration. This command can
+also retry an individual failed Service Task or Script Task inside a
+compensation handler. Core checks that the instance is in `error`, the
+selected current run is an errored Service Task or Script Task, and that the
+run has retry allowance left.
+
+The default is three additional attempts per task run. A task can override it
+in the pinned BPMN definition with
+`<m8flow:manualRetries>0</m8flow:manualRetries>` inside its
+`bpmn:extensionElements`; zero disables manual retry. The value must be a
+non-negative integer. The command returns the same `ProcessInstanceModel` after
+it reaches the next wait or completion. A failed attempt leaves the instance
+in `error` and stores its failure in `task_retry_attempt`; accepted attempts
+consume allowance and record `process_instance_retried` even if the runtime
+restore or task execution fails. A missing, malformed, unsupported, or
+task-mismatched checkpoint is rejected before an attempt is reserved. The
+caller owns the transaction and must commit to retain attempt history.
+
+Hosts that display retry availability should use `GetTaskRetryAvailabilityQuery`.
+It checks the current workflow snapshot, including whether exactly one task run
+is currently failed, its retryable type, checkpoint validity, and remaining
+allowance. It also checks the caller's tenant membership and `task.retry`
+permission. The retry command rechecks all conditions when submitted because
+availability can change between rendering and clicking. Hosts that only need to
+display the configured count can use
+`manual_retry_limit_for_task(source_bpmn_xml, bpmn_task_id)`.
+Unavailable results carry a `TaskRetryUnavailableReason`, such as
+`multiple_failed_runs`, `unsupported_task_type`, or `retry_limit_reached`.
+When the pinned task policy can be resolved, the result also includes
+`attempt_limit`, `attempts_used`, and `attempts_remaining`, plus ordered
+`TaskRetryAttemptSummary` records with attempt number, outcome, start and finish
+times, and failure type. The summary omits request metadata and failure text.
+
+Typed rejections are `RetryInstanceStateError`, `NonRetryableTaskError`,
+`UnknownTaskRunError`, and `TaskRetryLimitExceededError`. The operation also
+raises `NotFoundError` for a missing instance or user and `AuthorizationError`
+for tenant membership or permission failures.
+
+The four lifecycle commands above are idempotent: suspending a suspended instance, resuming a
 running one, or terminating a terminated one returns the instance unchanged.
 
 ### `ErrorProcessInstanceCommand`
@@ -677,7 +743,9 @@ Raises:
 - `NotFoundError` if the process instance or user doesn't exist.
 - `AuthorizationError` if the user is outside the tenant or lacks the
   `process.retry` permission.
-- `InvalidStateError` if the instance isn't in `error`.
+- `InvalidStateError` if the instance isn't in `error`, or if an isolated
+  failed Script Task cannot be restarted by process retry. Use
+  `RetryFailedTaskCommand` for that task run.
 
 When `run_due_scheduler_jobs` reaches the job, it runs the normal retry on the
 same instance, as described in
@@ -689,6 +757,7 @@ All queries are read-only. The following table lists each one:
 
 | Query | Fields | Returns | Raises |
 |---|---|---|---|
+| `GetTaskRetryAvailabilityQuery` | `tenant_id`, `process_instance_id`, `task_run_id`, `user_id` | `TaskRetryAvailability`; includes retry allowance and safe attempt history when the task policy is known | `NotFoundError` if the instance or user doesn't exist; `AuthorizationError` if the user isn't in the tenant or lacks `task.retry` |
 | `GetProcessInstanceQuery` | `tenant_id`, `process_instance_id` | `ProcessInstanceModel` | `NotFoundError` if the instance doesn't exist |
 | `GetPendingTasksQuery` | `tenant_id`, `user_id: int \| None` | `list[WorkItemModel]`, ordered by ID; only the user's work items when `user_id` is set | `NotFoundError` or `AuthorizationError` if `user_id` is set and the user doesn't exist or isn't in the tenant |
 | `GetProcessInstanceCompensationsQuery` | `tenant_id`, `process_instance_id` | `list[CompensationRecordModel]`, ordered by completion sequence | `NotFoundError` if the instance does not exist in the tenant |
@@ -822,6 +891,11 @@ The following names make up the service task extension point:
 | `service_task_registry_scope(registry_or_factory)` | Context manager | Installs a registry for a block of calls |
 | `set_default_service_task_registry_factory(factory)` | Function | Installs a registry factory for the whole process |
 
+`ServiceTaskContext.task_guid` identifies the runtime task run and remains
+stable when that run is retried from a saved workflow checkpoint. Connectors
+can use it as an idempotency key; retries can repeat external effects, so core
+does not provide exactly-once execution for connector calls.
+
 A connector failure reaches the caller as `ServiceTaskExecutionError`.
 Give it an `error_code`, as in
 `ServiceTaskExecutionError(message, error_code="HttpError404")`, to make the
@@ -859,6 +933,7 @@ are the following:
 | `PROCESS_TERMINATE_COMMAND` | `"process.terminate"` | `process_instance` | The instance ID |
 | `TASK_CLAIM_COMMAND` | `"task.claim"` | `task` | The task GUID |
 | `TASK_COMPLETE_COMMAND` | `"task.complete"` | `task` | The task GUID |
+| `TASK_RETRY_COMMAND` | `"task.retry"` | `process_instance` | The instance ID |
 
 For `process.start`, `task.claim`, and `task.complete`, the request also
 carries `metadata`, such as the work item's lane and owner or the process
@@ -957,9 +1032,13 @@ BpmnCoreError
 |  `- CallActivityResolutionError (also ValueError)
 |- AuthorizationError         (also PermissionError)
 |- NotFoundError              (also LookupError)
+|  `- UnknownTaskRunError     (also LookupError)
 |- CompensationExecutionError (also RuntimeError)
 `- ServiceTaskExecutionError  (also RuntimeError)
 ```
+
+`RetryInstanceStateError`, `NonRetryableTaskError`, and
+`TaskRetryLimitExceededError` are more specific `InvalidStateError` types.
 
 The following table shows when each error is raised:
 
@@ -969,6 +1048,10 @@ The following table shows when each error is raised:
 | `InvalidStateError` | The entity's state doesn't allow the operation, such as claiming a completed work item or suspending a terminated instance | Task and lifecycle commands |
 | `AuthorizationError` | The user isn't in the tenant, lacks the command permission, isn't a potential owner, or doesn't own the claim | Any call that takes a `user_id` |
 | `NotFoundError` | The entity doesn't exist in the tenant | Any call that loads a user, work item, instance, or definition |
+| `UnknownTaskRunError` | The supplied task-run ID is unknown or stale, or its checkpoint is missing, malformed, unsupported, or belongs to another task | `RetryFailedTaskCommand` |
+| `RetryInstanceStateError` | The instance isn't in `error` | `RetryFailedTaskCommand` |
+| `NonRetryableTaskError` | The selected run isn't the sole current failed Service Task or Script Task | `RetryFailedTaskCommand` |
+| `TaskRetryLimitExceededError` | The run used all configured manual retries | `RetryFailedTaskCommand` |
 | `StartConditionNotMetError` | A conditional-only process is started with data that meets none of its start conditions; no instance is created | Initialize from a definition, or initialize an existing instance's workflow |
 | `CallActivityResolutionError` | A called process is missing, ambiguous, or invalid | Initialize a workflow containing a call activity |
 | `CompensationExecutionError` | A non-connector undo handler failed | Initialize, complete-task, retry, and scheduler calls |

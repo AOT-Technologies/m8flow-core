@@ -12,6 +12,7 @@ Both are written in the caller's transaction. No callback commits a transaction.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -21,7 +22,7 @@ from SpiffWorkflow.bpmn.specs.defaults import BoundaryEvent
 from SpiffWorkflow.bpmn.specs.event_definitions.simple import CancelEventDefinition
 from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
-from SpiffWorkflow.util.task import TaskState
+from SpiffWorkflow.util.task import TaskFilter, TaskState
 
 from m8flow_core.errors import (
     CompensationExecutionError,
@@ -34,6 +35,7 @@ from m8flow_core.services.data_stores import (
     bind_data_store_specs,
     refresh_data_store_task,
 )
+from m8flow_core.services.manual_task_retries import MANUAL_RETRY_CHECKPOINT_KEY
 
 
 def coordinator(workflow: Any) -> CompensationCoordinator | None:
@@ -46,11 +48,25 @@ def execution_workflows(workflow: Any) -> list[Any]:
 
 
 def runtime_tasks(workflow: Any, **kwargs: Any) -> list[Any]:
-    return [
-        task
-        for tree in execution_workflows(workflow)
-        for task in tree.get_tasks(**kwargs)
-    ]
+    task_filter = TaskFilter(**kwargs)
+    tasks: dict[UUID, Any] = {}
+    include_finished_states = bool(task_filter.state & TaskState.FINISHED_MASK)
+    for tree in execution_workflows(workflow):
+        if not include_finished_states:
+            for task in tree.get_tasks(**kwargs):
+                tasks.setdefault(task.id, task)
+            continue
+        for scope in [tree, *tree.subprocesses.values()]:
+            pending = [scope.task_tree]
+            while pending:
+                task = pending.pop()
+                if task.id in tasks:
+                    continue
+                tasks[task.id] = task
+                # Match Spiff's depth-first iterator order for callers that
+                # select the first matching task.
+                pending.extend(reversed(task.children))
+    return [task for task in tasks.values() if task_filter.matches(task)]
 
 
 def runtime_task(workflow: Any, task_id: UUID) -> Any:
@@ -361,7 +377,12 @@ class CompensationCoordinator:
             ),
         }
 
-    def run(self) -> None:
+    def run(
+        self,
+        *,
+        retry_limits: Mapping[str, int] | None = None,
+        checkpoint_factory: Callable[[Any], str] | None = None,
+    ) -> None:
         """Advance all execution trees cooperatively, stopping at external waits."""
         if any(run["status"] == "failed" for run in self.state["runs"].values()):
             return
@@ -405,7 +426,14 @@ class CompensationCoordinator:
                     progressed = True
                 handler = self.handlers[record["source_task_guid"]]
                 try:
-                    progressed = self._step(handler) or progressed
+                    progressed = (
+                        self._step(
+                            handler,
+                            retry_limits=retry_limits,
+                            checkpoint_factory=checkpoint_factory,
+                        )
+                        or progressed
+                    )
                 except Exception as exc:
                     record["status"] = "failed"
                     record["failure_details"] = str(exc)
@@ -431,19 +459,47 @@ class CompensationCoordinator:
                         )
                     )
                     progressed = True
-            progressed = self._step(self.workflow) or progressed
+            progressed = (
+                self._step(
+                    self.workflow,
+                    retry_limits=retry_limits,
+                    checkpoint_factory=checkpoint_factory,
+                )
+                or progressed
+            )
             if self.workflow.completed:
                 self.scope(self.workflow)["completed"] = True
             if not progressed:
                 return
 
     @staticmethod
-    def _step(workflow: Any) -> bool:
+    def _step(
+        workflow: Any,
+        *,
+        retry_limits: Mapping[str, int] | None = None,
+        checkpoint_factory: Callable[[Any], str] | None = None,
+    ) -> bool:
         workflow.refresh_timers()
         tasks = workflow.get_tasks(state=TaskState.READY, manual=False)
         if not tasks:
             return False
-        tasks[0].run()
+        task = tasks[0]
+        task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+        bpmn_id = getattr(task.task_spec, "bpmn_id", None)
+        checkpoint = (
+            checkpoint_factory(task)
+            if checkpoint_factory is not None
+            and retry_limits is not None
+            and isinstance(bpmn_id, str)
+            and retry_limits.get(bpmn_id, 0) > 0
+            else None
+        )
+        try:
+            task.run()
+        except Exception:
+            if checkpoint is not None:
+                task.internal_data[MANUAL_RETRY_CHECKPOINT_KEY] = checkpoint
+            raise
         return True
 
     def retry(self, metadata: dict[str, Any] | None = None) -> bool:

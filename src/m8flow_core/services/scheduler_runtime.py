@@ -41,6 +41,9 @@ from m8flow_core.services.process_instance_reactivation import (
     retry_process_instance,
 )
 from m8flow_core.services.process_instances import get_process_instance
+from m8flow_core.services.process_retry_validation import (
+    _UnhandledScriptTaskRetryError,
+)
 from m8flow_core.services.scheduler_jobs import (
     delete_scheduler_job,
     upsert_scheduler_job,
@@ -373,16 +376,25 @@ def _execute_process_retry_job(
         )
         return
 
-    retry_process_instance(
-        session,
-        tenant_id=job.m8f_tenant_id,
-        process_instance_id=job.process_instance_id,
-        user_id=_scheduler_job_user_id(
-            job.payload_json,
-            key="requested_by_user_id",
-        ),
-        retried_at=occurred_at,
-    )
+    try:
+        retry_process_instance(
+            session,
+            tenant_id=job.m8f_tenant_id,
+            process_instance_id=job.process_instance_id,
+            user_id=_scheduler_job_user_id(
+                job.payload_json,
+                key="requested_by_user_id",
+            ),
+            retried_at=occurred_at,
+        )
+    except _UnhandledScriptTaskRetryError:
+        # Older versions allowed scheduling this unsupported retry. Remove
+        # those legacy jobs so they do not fail the scheduler on every poll.
+        delete_scheduler_job(
+            session,
+            tenant_id=job.m8f_tenant_id,
+            job_key=job.job_key,
+        )
 
 
 def _schedule_timer_start_occurrence(
