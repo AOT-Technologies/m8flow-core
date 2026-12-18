@@ -56,6 +56,53 @@ def _make_tenant(session: Session) -> tuple[M8flowTenantModel, UserModel]:
     return tenant, user
 
 
+def _timer_start_bpmn(cycle_expression: str) -> str:
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  targetNamespace="http://m8flow.example/timers">
+  <bpmn:process id="timer_start_validation" isExecutable="true">
+    <bpmn:startEvent id="TimerStart">
+      <bpmn:timerEventDefinition>
+        <bpmn:timeCycle
+          xsi:type="bpmn:tFormalExpression">{cycle_expression}</bpmn:timeCycle>
+      </bpmn:timerEventDefinition>
+    </bpmn:startEvent>
+    <bpmn:endEvent id="End" />
+    <bpmn:sequenceFlow id="flow" sourceRef="TimerStart" targetRef="End" />
+  </bpmn:process>
+</bpmn:definitions>"""
+
+
+def _collaboration_timer_start_bpmn(cycle_expression: str) -> str:
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  targetNamespace="http://m8flow.example/timers">
+  <bpmn:collaboration id="TimerCollaboration">
+    <bpmn:participant id="TimerParticipant" processRef="TimerProcess" />
+    <bpmn:participant id="OtherParticipant" processRef="OtherProcess" />
+  </bpmn:collaboration>
+  <bpmn:process id="TimerProcess" isExecutable="true">
+    <bpmn:startEvent id="TimerStart">
+      <bpmn:timerEventDefinition>
+        <bpmn:timeCycle
+          xsi:type="bpmn:tFormalExpression">{cycle_expression}</bpmn:timeCycle>
+      </bpmn:timerEventDefinition>
+    </bpmn:startEvent>
+    <bpmn:endEvent id="TimerEnd" />
+    <bpmn:sequenceFlow id="TimerFlow" sourceRef="TimerStart" targetRef="TimerEnd" />
+  </bpmn:process>
+  <bpmn:process id="OtherProcess" isExecutable="true">
+    <bpmn:startEvent id="OtherStart" />
+    <bpmn:endEvent id="OtherEnd" />
+    <bpmn:sequenceFlow id="OtherFlow" sourceRef="OtherStart" targetRef="OtherEnd" />
+  </bpmn:process>
+</bpmn:definitions>"""
+
+
 def test_import_accepts_well_formed_bpmn(session: Session) -> None:
     _tenant, user = _make_tenant(session)
     bpmn_xml = VALID_BPMN_PATH.read_text(encoding="utf-8")
@@ -72,6 +119,174 @@ def test_import_accepts_well_formed_bpmn(session: Session) -> None:
 
     assert definition.id is not None
     assert definition.source_bpmn_xml == bpmn_xml
+
+
+def test_import_accepts_timer_expression_that_evaluates_to_iso_cycle(
+    session: Session,
+) -> None:
+    _tenant, user = _make_tenant(session)
+
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=TENANT_ID,
+            bpmn_identifier="conditional-timer-cycle",
+            user_id=user.id,
+            source_bpmn_xml=_timer_start_bpmn("'R/PT5M' if True else 'R/PT10M'"),
+        ),
+    )
+
+    assert definition.id is not None
+    assert (
+        session.scalar(
+            select(SchedulerJobModel.id).where(
+                SchedulerJobModel.m8f_tenant_id == TENANT_ID,
+                SchedulerJobModel.bpmn_process_definition_id == definition.id,
+                SchedulerJobModel.job_type == "timer_start",
+            )
+        )
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "cycle_expression",
+    [
+        "not a cron expression",
+        "nonsense",
+        "R/PTX",
+        "R/PT0S",
+        "R",
+        "0 99 0 1 1 ?",
+        "'R/PTX' if True else 'R/PT5M'",
+        "'R/PT5M' if schedule_flag else 'R/PT10M'",
+    ],
+    ids=[
+        "arbitrary-text",
+        "bare-identifier",
+        "malformed-iso",
+        "non-positive-iso",
+        "incomplete-iso",
+        "invalid-cron",
+        "conditional-invalid-cycle",
+        "unresolved-runtime-expression",
+    ],
+)
+def test_import_rejects_invalid_timer_start_cycles_before_persisting(
+    session: Session,
+    cycle_expression: str,
+) -> None:
+    _tenant, user = _make_tenant(session)
+    bpmn_identifier = "invalid-timer-start-cycle"
+
+    with pytest.raises(
+        api.ValidationError, match="Invalid timer start timeCycle"
+    ) as exc:
+        api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=TENANT_ID,
+                bpmn_identifier=bpmn_identifier,
+                user_id=user.id,
+                source_bpmn_xml=_timer_start_bpmn(cycle_expression),
+            ),
+        )
+
+    assert "ISO 8601 repeating interval" in str(exc.value)
+    assert (
+        session.scalar(
+            select(BpmnProcessDefinitionModel.id).where(
+                BpmnProcessDefinitionModel.m8f_tenant_id == TENANT_ID,
+                BpmnProcessDefinitionModel.process_model_identifier == bpmn_identifier,
+            )
+        )
+        is None
+    )
+    assert (
+        session.scalar(
+            select(SchedulerJobModel.id).where(
+                SchedulerJobModel.m8f_tenant_id == TENANT_ID,
+                SchedulerJobModel.job_type == "timer_start",
+            )
+        )
+        is None
+    )
+
+
+def test_collaboration_import_rejects_invalid_timer_start_cycle_before_persisting(
+    session: Session,
+) -> None:
+    _tenant, user = _make_tenant(session)
+
+    with pytest.raises(api.ValidationError, match="Invalid timer start timeCycle"):
+        api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=TENANT_ID,
+                bpmn_identifier="invalid-collaboration-timer-cycle",
+                user_id=user.id,
+                source_bpmn_xml=_collaboration_timer_start_bpmn("R/PTX"),
+            ),
+        )
+
+    assert (
+        session.scalar(
+            select(BpmnProcessDefinitionModel.id).where(
+                BpmnProcessDefinitionModel.m8f_tenant_id == TENANT_ID,
+                BpmnProcessDefinitionModel.process_model_identifier
+                == "invalid-collaboration-timer-cycle",
+            )
+        )
+        is None
+    )
+    assert (
+        session.scalar(
+            select(SchedulerJobModel.id).where(
+                SchedulerJobModel.m8f_tenant_id == TENANT_ID,
+                SchedulerJobModel.job_type == "timer_start",
+            )
+        )
+        is None
+    )
+
+
+def test_non_timer_value_error_is_not_reported_as_timer_cycle_validation(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _tenant, user = _make_tenant(session)
+
+    from m8flow_core.services import process_definitions
+
+    def fail_for_another_bpmn_element(_definition) -> None:
+        raise ValueError("non-timer BPMN element failed")
+
+    monkeypatch.setattr(
+        process_definitions,
+        "_collect_timer_start_payloads_for_definition",
+        fail_for_another_bpmn_element,
+    )
+    with pytest.raises(ValueError, match="non-timer BPMN element") as exc:
+        api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=TENANT_ID,
+                bpmn_identifier="valid-timer-non-timer-error",
+                user_id=user.id,
+                source_bpmn_xml=_collaboration_timer_start_bpmn("0 0/5 * * * ?"),
+            ),
+        )
+    assert not isinstance(exc.value, api.ValidationError)
+    assert (
+        session.scalar(
+            select(BpmnProcessDefinitionModel.id).where(
+                BpmnProcessDefinitionModel.m8f_tenant_id == TENANT_ID,
+                BpmnProcessDefinitionModel.process_model_identifier
+                == "valid-timer-non-timer-error",
+            )
+        )
+        is None
+    )
 
 
 def test_import_rejects_malformed_xml(session: Session) -> None:

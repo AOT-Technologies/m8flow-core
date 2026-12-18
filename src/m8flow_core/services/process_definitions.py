@@ -32,6 +32,7 @@ from m8flow_core.services.collaborations import (
     lock_collaboration_definition,
     read_collaboration,
 )
+from m8flow_core.services.cron_timers import validate_timer_start_cycle_expression
 from m8flow_core.services.lane_assignment import (
     enroll_definition_lane_owners,
     validate_initiator_lanes,
@@ -82,6 +83,7 @@ def import_bpmn_process_definition(
     )
     source_bytes = source_bpmn_xml_text.encode("utf-8")
     manual_retry_limits(source_bpmn_xml_text)
+    _validate_timer_start_cycle_expressions(source_bytes)
     collaboration = read_collaboration(source_bytes)
     if (
         collaboration is not None
@@ -231,14 +233,9 @@ def import_bpmn_process_definition(
     timer_start_payloads = None
     if is_new_definition:
         if collaboration is not None:
-            try:
-                timer_start_payloads = _collect_timer_start_payloads_for_definition(
-                    definition
-                )
-            except Exception as exc:
-                raise ValidationError(
-                    f"Invalid collaboration timer start: {exc}"
-                ) from exc
+            timer_start_payloads = _collect_timer_start_payloads_for_definition(
+                definition
+            )
         session.add(definition)
     session.flush()
     snapshot_timestamp = (
@@ -290,6 +287,22 @@ def import_bpmn_process_definition(
 
 def _hash_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _validate_timer_start_cycle_expressions(source_bpmn_xml: bytes) -> None:
+    """Validate static timeCycle values on top-level BPMN start events."""
+    try:
+        root = ElementTree.fromstring(source_bpmn_xml)
+    except Exception:
+        # The normal BPMN parser reports malformed XML with its standard error.
+        return
+
+    for process in root.iter(BPMN + "process"):
+        for start_event in process.findall(BPMN + "startEvent"):
+            for timer in start_event.findall(".//" + BPMN + "timerEventDefinition"):
+                for cycle in timer.findall(BPMN + "timeCycle"):
+                    expression = "".join(cycle.itertext())
+                    validate_timer_start_cycle_expression(expression)
 
 
 def _coerce_xml_text(xml: str | bytes) -> str:
