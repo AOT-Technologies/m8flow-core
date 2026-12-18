@@ -24,6 +24,9 @@ from SpiffWorkflow.bpmn.serializer.default.task_spec import EventConverter
 from SpiffWorkflow.bpmn.serializer.helpers import BpmnDataSpecificationConverter
 from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
 from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
+from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
+    ConditionalEventDefinition,
+)
 from SpiffWorkflow.bpmn.specs.event_definitions.multiple import (
     MultipleEventDefinition,
 )
@@ -92,6 +95,7 @@ from m8flow_core.services.message_model import MessageCatch, read_message_catche
 from m8flow_core.services.message_runtime import (
     MessageBoundaryParser,
     MessageCatchParser,
+    MessageReceiveTaskParser,
     MessageStartParser,
     RuntimeMessageConverter,
     RuntimeMessageDefinition,
@@ -166,6 +170,10 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
             MessageStartParser,
             CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[full_tag("startEvent")][1],
         ),
+        full_tag("receiveTask"): (
+            MessageReceiveTaskParser,
+            CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[full_tag("receiveTask")][1],
+        ),
         full_tag("callActivity"): (
             MappedCallActivityParser,
             MappedCallActivity,
@@ -187,7 +195,9 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
         validate_event_gateway_source(bpmn_str)
         bpmn_str = resolve_signal_event_references(bpmn_str)
-        if self._manage_external_messages and b"messageEventDefinition" in bpmn_str:
+        if self._manage_external_messages and (
+            b"messageEventDefinition" in bpmn_str or b"receiveTask" in bpmn_str
+        ):
             try:
                 self.message_catches.update(read_message_catches(bpmn_str))
             except ValidationError:
@@ -436,6 +446,7 @@ def _build_workflow(
     bind_data_store_specs(
         [spec, *subprocess_specs.values()], data_store_session, service_task_context
     )
+    _strip_condition_expressions(spec, *subprocess_specs.values())
     arm_event_subprocesses(spec, subprocess_specs)
     workflow = BpmnWorkflow(
         spec,
@@ -464,6 +475,26 @@ def _build_workflow(
                 },
             }
     return workflow
+
+
+def _strip_condition_expressions(*specs: Any) -> None:
+    """Evaluate conditions without the XML's surrounding whitespace.
+
+    A condition written on its own indented line would otherwise fail with
+    IndentationError. The start-condition precheck strips the same way, so both
+    evaluate the same expression.
+    """
+    for spec in specs:
+        for task_spec in spec.task_specs.values():
+            definition = getattr(task_spec, "event_definition", None)
+            for candidate in (
+                definition,
+                *getattr(definition, "event_definitions", ()),
+            ):
+                if isinstance(candidate, ConditionalEventDefinition) and isinstance(
+                    candidate.expression, str
+                ):
+                    candidate.expression = candidate.expression.strip()
 
 
 def _bind_collaboration_events(

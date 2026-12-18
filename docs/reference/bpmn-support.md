@@ -38,11 +38,13 @@ The following elements are supported:
 | Start event (none) | |
 | End event (none) | |
 | Message Start Event | Starts a participant through a direct, modeled cross-pool Message Flow. |
+| Receive Task | External delivery to a named `messageRef` in a single-process definition, optionally with BPMN correlation keys. The task must already be waiting; `instantiate="true"` and event-based gateway targets are unsupported. |
 | Intermediate Message Catch Event | Waits for a modeled cross-pool message or [an external message](../how-to/correlate-messages.md). A modeled route can deliver to an unkeyed collaboration catch within the shared group. |
 | Intermediate Message Throw Event and Message End Event | Queue a scheduler job for each modeled route to a supported event. |
 | Signal intermediate/end throw | Publishes successfully with zero or more listeners; local delivery is immediate |
 | Signal intermediate catch | Receives matching publications while waiting |
 | Signal boundary event | Interrupting and repeatable non-interrupting handlers |
+| Conditional start event, started by hand | A process whose only start events are conditional can be started by hand from its start data (`submission_metadata`), checked before the instance is created. An unset variable counts as false; data that meets no condition raises `StartConditionNotMetError` and creates nothing. With several conditional starts it starts when any holds and the others are cancelled; when several hold it still starts and runs once; a condition that fails to evaluate raises `ValidationError`. Whitespace around the condition text is ignored. This is separate from the condition watcher, which starts instances from facts (see the conditional start event row below). |
 | Signal start event | Creates one instance per matching active start subscription and occurrence in a single-process definition |
 | Multiple and Parallel Multiple signal start events | For a single-process definition, any signal starts a Multiple Start. A Parallel Multiple Start waits for each distinct modeled signal and then resets. |
 | Signal event subprocess | Interrupting and repeatable non-interrupting starts, including nested scopes and human tasks |

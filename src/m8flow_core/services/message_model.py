@@ -139,6 +139,11 @@ def compile_message_catches(
         for node in root.iter(BPMN + name):
             parent = node.getparent()
             if parent is None or parent.tag not in {BPMN + tag for tag in allowed}:
+                if name == "correlationPropertyBinding":
+                    raise ValidationError(
+                        "A BPMN correlation property binding requires "
+                        "a correlation subscription"
+                    )
                 raise ValidationError(f"Invalid BPMN correlation placement: {name}")
     _index(
         [
@@ -148,7 +153,10 @@ def compile_message_catches(
             in {BPMN + "message", BPMN + "correlationProperty", BPMN + "correlationKey"}
         ]
     )
-    events = list(root.iter(BPMN + "messageEventDefinition"))
+    events = [
+        *root.iter(BPMN + "messageEventDefinition"),
+        *root.iter(BPMN + "receiveTask"),
+    ]
     # Collaboration throws and starts are routed by the modeled Message Flow.
     # Ordinary models keep their existing external-catch restrictions.
     from m8flow_core.services.collaborations import read_collaboration
@@ -182,6 +190,9 @@ def compile_message_catches(
                 f"BPMN correlation property {identifier!r} requires a retrieval"
             )
         properties[identifier] = paths
+    correlated_messages = {
+        message_ref for paths in properties.values() for message_ref in paths
+    }
 
     # Validate declarations even when a particular receiver never uses them.
     declaration_keys = [
@@ -213,14 +224,20 @@ def compile_message_catches(
         if flow.get("sourceRef") and _ref(flow, flow.get("sourceRef")) in gateways
     }
     for event in events:
-        catch = event.getparent()
+        is_receive = event.tag == BPMN + "receiveTask"
+        catch = event if is_receive else event.getparent()
+        if is_receive and event.get("instantiate", "false").strip().lower() not in {
+            "false",
+            "0",
+        }:
+            raise ValidationError("Instantiating Receive Tasks are not supported")
         if (
             collaboration
             and catch is not None
             and catch.tag in {BPMN + "intermediateThrowEvent", BPMN + "endEvent"}
         ):
             continue
-        if catch is None or catch.tag not in _CATCH_TAGS:
+        if catch is None or (not is_receive and catch.tag not in _CATCH_TAGS):
             raise ValidationError(
                 "Message events are supported only as Intermediate Catch Events, "
                 "Boundary Events and event subprocess Start Events"
@@ -255,6 +272,8 @@ def compile_message_catches(
                 or child.tag == BPMN + "eventDefinitionRef"
             )
         ]
+        if is_receive and catch.get("id") in gateway_targets:
+            raise ValidationError("Event-based gateways cannot target a Receive Task")
         if (
             catch.get("id") in gateway_targets
             and catch.get("id") not in modeled_catches
@@ -263,7 +282,9 @@ def compile_message_catches(
                 "Event-based gateways cannot target a Message Catch Event "
                 "without a modeled collaboration Message Flow"
             )
-        if len(event_elements) != 1:
+        if (is_receive and event_elements) or (
+            not is_receive and len(event_elements) != 1
+        ):
             raise ValidationError(
                 "A Message Catch Event must have a single event definition"
             )
@@ -283,6 +304,10 @@ def compile_message_catches(
             scope = scope.getparent()
         if scope is None or scope.tag != BPMN + "process":
             raise ValidationError("Message catches require an ordinary process scope")
+        if is_receive and scope.find(BPMN + "startEvent") is None:
+            raise ValidationError(
+                "A process with a Receive Task requires a Start Event"
+            )
         process_id, catch_id = scope.get("id"), catch.get("id")
         if not process_id or not catch_id or (process_id, catch_id) in catches:
             raise ValidationError("Message catches require unique BPMN IDs")
@@ -305,7 +330,13 @@ def compile_message_catches(
                     f"Message catch {catch_id!r} requires retrievals for all "
                     f"properties of BPMN correlation key {key_id!r}"
                 )
-        if collaboration and not keys:
+        if not keys and (is_receive or collaboration):
+            if is_receive and message_ref in correlated_messages:
+                raise ValidationError(
+                    f"Receive task {catch_id!r} requires complete "
+                    "correlation declarations, including a subscription with "
+                    "bindings for the message's correlation key"
+                )
             keys = [{}]
         if len(keys) != 1:
             raise ValidationError(
@@ -342,7 +373,7 @@ def read_message_catches(
 
 
 def validate_message_bpmn(source_bpmn_xml: str | bytes) -> None:
-    """Validate the supported BPMN Message Catch Event and correlation subset."""
+    """Validate supported Message Catch Events, Receive Tasks and correlation."""
     read_message_catches(source_bpmn_xml)
 
 

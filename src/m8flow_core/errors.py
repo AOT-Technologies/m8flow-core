@@ -81,6 +81,11 @@ class CallActivityResolutionError(ValidationError):
     """A call activity's referenced process definition cannot be resolved."""
 
 
+class StartConditionNotMetError(ValidationError):
+    """A process that only has conditional start events was started with data
+    that does not make any start condition true. No instance is created."""
+
+
 __all__ = [
     "DataStoreExecutionError",
     "DataStoreConflictError",
@@ -93,5 +98,6 @@ __all__ = [
     "MessageDeliveryConflictError",
     "NotFoundError",
     "ServiceTaskExecutionError",
+    "StartConditionNotMetError",
     "ValidationError",
 ]

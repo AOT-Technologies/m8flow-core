@@ -55,6 +55,17 @@ and what each version part means.
   of advancing repeatedly from the forced 1970 due marker. The recurring
   scheduler remains responsible for the next cron boundary.
 
+- Non-instantiating Receive Tasks now register durable external-message waits,
+  with optional per-message BPMN correlation keys and task-level payload
+  variables. Models with one executable receiver and a black-box sender import
+  as single-process definitions. The tenant-scoped message maintenance command
+  also upgrades compatible legacy Receive Task snapshots using the BPMN version
+  recorded on the instance and reports skipped legacy waits when the historical
+  BPMN is unavailable. It preserves workflow progress and supports called
+  processes when the original child BPMN is supplied. Import reports incomplete
+  correlation and rejects unsupported Receive Task start and collaboration
+  configurations.
+
 - Reject parallel and instantiating event-based gateways during BPMN import
   and initialization with a `ValidationError` naming the gateway.
 
@@ -134,7 +145,19 @@ and what each version part means.
   Internal jobs persist payloads and evaluated correlation digests across retries.
   External delivery accepts `collaboration_correlation_key` or an explicit instance.
   A process can mix keyed and unkeyed catches for different messages.
-
+- Starting a conditional-only process by hand. A process whose only start
+  events are conditional can now be started from its start data
+  (`submission_metadata`) as well as by the condition watcher. The conditions
+  are checked before the instance is created, an unset variable counts as
+  false, and data that meets no condition raises the new
+  `StartConditionNotMetError` without creating an instance. With several
+  conditional starts the process starts when any condition holds, and only
+  once when several hold; the others are cancelled, and a condition that fails
+  to evaluate raises `ValidationError`. Surrounding whitespace in a condition
+  is ignored. `InitializeProcessInstanceWorkflowCommand` applies the same check
+  to the instance's metadata. Collaboration participants whose only start
+  events are conditional are still refused with
+  `CONDITIONAL_START_ONLY_MESSAGE`.
 - Standard BPMN call-activity input and output data associations with isolated
   directional mappings, persisted across child waits. Directions without
   associations retain the transitional implicit variable behavior; migration
