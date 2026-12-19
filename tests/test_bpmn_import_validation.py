@@ -23,6 +23,7 @@ from m8flow_core import api
 from m8flow_core.models.bpmn_process import BpmnProcessModel
 from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.conditional_starts import ConditionalStartModel
+from m8flow_core.models.process_model_bpmn_version import ProcessModelBpmnVersionModel
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
@@ -204,6 +205,16 @@ def test_import_rejects_invalid_timer_start_cycles_before_persisting(
     )
     assert (
         session.scalar(
+            select(ProcessModelBpmnVersionModel.id).where(
+                ProcessModelBpmnVersionModel.m8f_tenant_id == TENANT_ID,
+                ProcessModelBpmnVersionModel.process_model_identifier
+                == bpmn_identifier,
+            )
+        )
+        is None
+    )
+    assert (
+        session.scalar(
             select(SchedulerJobModel.id).where(
                 SchedulerJobModel.m8f_tenant_id == TENANT_ID,
                 SchedulerJobModel.job_type == "timer_start",
@@ -244,6 +255,16 @@ def test_collaboration_import_rejects_invalid_timer_start_cycle_before_persistin
             select(SchedulerJobModel.id).where(
                 SchedulerJobModel.m8f_tenant_id == TENANT_ID,
                 SchedulerJobModel.job_type == "timer_start",
+            )
+        )
+        is None
+    )
+    assert (
+        session.scalar(
+            select(ProcessModelBpmnVersionModel.id).where(
+                ProcessModelBpmnVersionModel.m8f_tenant_id == TENANT_ID,
+                ProcessModelBpmnVersionModel.process_model_identifier
+                == "invalid-collaboration-timer-cycle",
             )
         )
         is None

@@ -88,29 +88,17 @@ def validate_timer_start_cycle_expression(expression: str) -> None:
         iso_value = value
         if parsed is not None:
             body = parsed.body
-            if isinstance(body, ast.Constant) and isinstance(body.value, str):
-                iso_value = body.value.strip()
-            elif isinstance(body, ast.IfExp) and isinstance(body.test, ast.Constant):
-                selected = body.body if body.test.value else body.orelse
-                if not isinstance(selected, ast.Constant) or not isinstance(
-                    selected.value, str
-                ):
-                    raise ValueError("Timer cycle expression must produce a string")
-                iso_value = selected.value.strip()
-                if is_cron_expression(iso_value):
-                    normalize_cron_expression(iso_value)
-                    return
-            elif isinstance(body, ast.Name):
-                # Treat bare names as invalid timer literals rather than a
-                # variable reference that can fail later during discovery.
-                pass
-            elif re.match(r"(?i)^(?:R\d*(?:/|$)|P(?:\d|T|$))", value):
+            if re.match(r"(?i)^(?:R\d*(?:/|$)|P(?:\d|T|$))", value):
                 # Unquoted ISO literals can parse as Python operators/names.
                 pass
             else:
-                # A timer-start schedule is computed during import, when no
-                # process-instance data exists to resolve runtime expressions.
-                pass
+                resolved = _resolve_static_timer_expression(body)
+                if not isinstance(resolved, str):
+                    raise ValueError("Timer cycle expression must produce a string")
+                iso_value = resolved.strip()
+                if is_cron_expression(iso_value):
+                    normalize_cron_expression(iso_value)
+                    return
 
         _, _, duration = TimerEventDefinition.parse_iso_recurring_interval(iso_value)
         if duration <= timedelta(0):
@@ -121,6 +109,36 @@ def validate_timer_start_cycle_expression(expression: str) -> None:
             "interval (for example, 'R/PT5M') or a supported six- or seven-field "
             "Camunda cron expression."
         ) from exc
+
+
+def _resolve_static_timer_expression(expression: ast.expr) -> object:
+    """Resolve a small, side-effect-free subset of constant BPMN expressions."""
+    if isinstance(expression, ast.Constant):
+        if isinstance(expression.value, (str, int, float, bool, type(None))):
+            return expression.value
+        raise ValueError("Unsupported timer cycle literal")
+
+    if isinstance(expression, ast.IfExp):
+        condition = _resolve_static_timer_expression(expression.test)
+        selected = expression.body if condition else expression.orelse
+        return _resolve_static_timer_expression(selected)
+
+    if isinstance(expression, ast.UnaryOp) and isinstance(expression.op, ast.Not):
+        return not _resolve_static_timer_expression(expression.operand)
+
+    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Mult):
+        left = _resolve_static_timer_expression(expression.left)
+        right = _resolve_static_timer_expression(expression.right)
+        if isinstance(left, str) and isinstance(right, int):
+            if len(left) * max(0, right) > 1024:
+                raise ValueError("Timer cycle expression result is too long")
+            return left * right
+        if isinstance(left, int) and isinstance(right, str):
+            if len(right) * max(0, left) > 1024:
+                raise ValueError("Timer cycle expression result is too long")
+            return right * left
+
+    raise ValueError("Timer cycle expression is not a supported constant expression")
 
 
 def is_cron_expression(expression: str) -> bool:
