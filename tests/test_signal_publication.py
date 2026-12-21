@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,12 +13,13 @@ from threading import Event
 
 import pytest
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import delete, event, insert, inspect, select
+from sqlalchemy import delete, event, insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
 from m8flow_core.models import (
+    BpmnProcessModel,
     M8flowTenantModel,
     ProcessInstanceModel,
     SchedulerJobModel,
@@ -1800,11 +1802,20 @@ def test_signal_start_creation_and_receipt_roll_back_together(session, actor):
     session.commit()
     [delivery] = run(session, actor[0])
     assert delivery.status == "delivered"
-    rolled_back = session.get(ProcessInstanceModel, delivery.process_instance_id)
-    assert rolled_back is not None
-    rolled_back_process = rolled_back.bpmn_process
+    # Rollback must remove rows even if the runtime objects were collected.
+    gc.collect()
+    rolled_back_process_id = session.scalar(
+        select(ProcessInstanceModel.bpmn_process_id).where(
+            ProcessInstanceModel.id == delivery.process_instance_id
+        )
+    )
+    assert rolled_back_process_id is not None
+    process_row = select(BpmnProcessModel.id).where(
+        BpmnProcessModel.id == rolled_back_process_id
+    )
+    assert session.scalar(process_row) == rolled_back_process_id
     session.rollback()
-    assert inspect(rolled_back_process).transient
+    assert session.scalar(process_row) is None
     assert len(list(session.scalars(select(ProcessInstanceModel)))) == 1
     assert (
         api.list_signal_deliveries(
