@@ -21,6 +21,7 @@ from m8flow_core.utils.keycloak.service import (
     KeycloakProvisioningError,
     get_master_admin_token,
 )
+
 from m8flow_sample_app.settings import Settings, get_settings
 
 SHARED_KEYCLOAK_CALLBACK_PATH = "/session/keycloak/callback"

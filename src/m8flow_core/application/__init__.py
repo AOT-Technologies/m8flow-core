@@ -18,13 +18,17 @@ from m8flow_core.application.commands import (
     InitializeProcessInstanceFromDefinitionCommand,
     InitializeProcessInstanceWorkflowCommand,
     PublishSignalCommand,
+    ReassignTaskCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
+    RetryFailedTaskCommand,
     RetryProcessInstanceCommand,
     RunSignalDeliveriesCommand,
     ScheduleProcessInstanceRetryCommand,
     SuspendProcessInstanceCommand,
+    TakeOverTaskCommand,
     TerminateProcessInstanceCommand,
+    UnclaimTaskCommand,
     UpsertProcessInstanceMetadataCommand,
 )
 from m8flow_core.application.queries import (
@@ -34,11 +38,15 @@ from m8flow_core.application.queries import (
     GetProcessInstanceMetadataQuery,
     GetProcessInstanceQuery,
     GetSignalPublicationQuery,
+    GetTaskRetryAvailabilityQuery,
     ListErrorProcessInstancesQuery,
     ListProcessInstancesQuery,
     ListSignalDeliveriesQuery,
     ListSuspendedProcessInstancesQuery,
     ListTerminatedProcessInstancesQuery,
+    TaskRetryAttemptSummary,
+    TaskRetryAvailability,
+    TaskRetryUnavailableReason,
 )
 
 if TYPE_CHECKING:
@@ -53,6 +61,10 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "GetTaskRetryAvailabilityQuery",
+    "TaskRetryAvailability",
+    "TaskRetryAttemptSummary",
+    "TaskRetryUnavailableReason",
     "CorrelateMessageCommand",
     "PublishSignalCommand",
     "RunSignalDeliveriesCommand",
@@ -60,6 +72,9 @@ __all__ = [
     "ListSignalDeliveriesQuery",
     "ClaimTaskCommand",
     "CompleteTaskCommand",
+    "ReassignTaskCommand",
+    "TakeOverTaskCommand",
+    "UnclaimTaskCommand",
     "CreateProcessInstanceCommand",
     "ErrorProcessInstanceCommand",
     "GetPendingTasksQuery",
@@ -77,6 +92,7 @@ __all__ = [
     "RecordProcessInstanceEventCommand",
     "ResumeProcessInstanceCommand",
     "RetryProcessInstanceCommand",
+    "RetryFailedTaskCommand",
     "ScheduleProcessInstanceRetryCommand",
     "SuspendProcessInstanceCommand",
     "TerminateProcessInstanceCommand",

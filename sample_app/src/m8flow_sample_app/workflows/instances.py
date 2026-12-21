@@ -7,8 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy.orm import Session
-
 from m8flow_core import api
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.process_instance_event import ProcessInstanceEventModel
@@ -16,6 +14,7 @@ from m8flow_core.models.process_instance_metadata import (
     ProcessInstanceMetadataModel,
 )
 from m8flow_core.models.work_item import WorkItemModel
+from sqlalchemy.orm import Session
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,3 +73,44 @@ def get_process_instance_detail(
         events=events,
         work_items=work_items,
     )
+
+
+def retry_failed_task(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance_id: int,
+    task_run_id: str,
+    user_id: int,
+) -> ProcessInstanceModel:
+    return api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id=tenant_id,
+            process_instance_id=process_instance_id,
+            task_run_id=task_run_id,
+            user_id=user_id,
+        ),
+    )
+
+
+def get_task_retry_availability(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance_id: int,
+    user_id: int,
+    task_run_id: str,
+) -> api.TaskRetryAvailability | None:
+    try:
+        return api.execute_query(
+            session,
+            api.GetTaskRetryAvailabilityQuery(
+                tenant_id=tenant_id,
+                process_instance_id=process_instance_id,
+                task_run_id=task_run_id,
+                user_id=user_id,
+            ),
+        )
+    except api.AuthorizationError:
+        return None

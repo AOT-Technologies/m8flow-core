@@ -128,7 +128,11 @@ def test_application_layer_handles_tasks_events_and_metadata(
             process_instance_id=process_instance.id,
         ),
     )
-    assert [item.id for item in events] == [event.id]
+    assert events[0].id == event.id
+    assert [item.event_type for item in events] == [
+        "process_instance_created",
+        "task_claimed",
+    ]
 
     metadata_rows = execute_query(
         session,

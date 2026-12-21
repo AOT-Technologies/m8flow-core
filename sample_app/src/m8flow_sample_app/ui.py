@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from html import escape
 
 from flask import current_app, get_flashed_messages, url_for
@@ -22,7 +22,7 @@ def format_timestamp(value: object | None) -> str:
         return ""
 
     try:
-        timestamp = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        timestamp = datetime.fromtimestamp(float(value), tz=UTC)
     except (OverflowError, TypeError, ValueError):
         return str(value)
 

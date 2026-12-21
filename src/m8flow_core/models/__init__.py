@@ -56,6 +56,7 @@ from m8flow_core.models.scheduler_job import (
 )
 from m8flow_core.models.task import TaskModel
 from m8flow_core.models.task_definition import TaskDefinitionModel
+from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
 from m8flow_core.models.task_search_variable import (
     TaskSearchConfigurationModel,
     TaskSearchVariableModel,
@@ -112,6 +113,7 @@ __all__ = [
     "SchedulerJobModel",
     "SchedulerJobType",
     "TaskModel",
+    "TaskRetryAttemptModel",
     "TaskDefinitionModel",
     "TaskSearchConfigurationModel",
     "TaskSearchVariableModel",

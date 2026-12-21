@@ -118,6 +118,10 @@ To run it, follow these steps:
 8. In **Process instances**, open the instance to check its status, metadata,
    and event history.
 
+If a Script Task fails after a human task is completed, the app keeps that
+completion and the failed process state. Open the process instance and use
+**Retry failed task** to retry the failed Script Task.
+
 You can also deploy your own workflow: upload a `.bpmn` file in
 **Custom workflow from BPMN file**, or, in shared mode, enter a
 `<group>/<model>` identifier in **Import existing model from local m8flow
@@ -207,8 +211,12 @@ collaboration key, lookup index, and same-tenant definition reference.
 Revision `20261116_0006` adds a same-tenant reference to the instance's BPMN
 process. Revision `20261117_0007` adds the external message subscription and
 receipt tables. Revision `20261210_0008` persists partial Parallel Multiple
-Signal Starts. The sample app enables foreign-key enforcement on its SQLite
-connections.
+Signal Starts. Revision `20261215_0009` adds conditional starts, and revision
+`20261215_0010` adds the manual task retry attempt table. Revision
+`20261216_0010` adds task assignment audit details. Revision `20261221_0011`
+merges the assignment and retry histories, and `20261221_0012` adds the task
+search configuration and variable index tables. The sample app
+enables foreign-key enforcement on its SQLite connections.
 Startup applies these revisions automatically.
 You can also run `uv run alembic upgrade head` from `sample_app/` before starting
 the app. Upgrading from `20260706_0002` preserves existing tenant, user, secret,

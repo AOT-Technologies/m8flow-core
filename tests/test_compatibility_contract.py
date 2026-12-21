@@ -33,6 +33,7 @@ from m8flow_core.application.queries import (
     GetProcessInstanceMetadataQuery,
     GetProcessInstanceQuery,
     GetSignalPublicationQuery,
+    GetTaskRetryAvailabilityQuery,
     ListProcessInstancesQuery,
     ListSignalDeliveriesQuery,
 )
@@ -152,6 +153,12 @@ EXPECTED_COMMAND_FIELDS = {
 }
 
 EXPECTED_QUERY_FIELDS = {
+    GetTaskRetryAvailabilityQuery: [
+        "tenant_id",
+        "process_instance_id",
+        "task_run_id",
+        "user_id",
+    ],
     GetProcessInstanceCompensationsQuery: ["tenant_id", "process_instance_id"],
     GetSignalPublicationQuery: ["tenant_id", "occurrence_id"],
     ListSignalDeliveriesQuery: ["tenant_id", "occurrence_id"],
@@ -256,6 +263,10 @@ PROCESS_EVENT_TYPES = {
     "process_instance_terminated",
 }
 TASK_EVENT_TYPES = {
+    "task_claimed",
+    "task_unclaimed",
+    "task_reassigned",
+    "task_taken_over",
     "task_completed",
     "task_failed",
     "task_cancelled",

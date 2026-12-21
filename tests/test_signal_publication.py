@@ -661,6 +661,55 @@ def test_delivery_rollback_restores_wait_and_receipt(session, actor):
     assert run(session, actor[0])[0].status == "delivered"
 
 
+def test_signal_script_failure_rollback_restores_wait_and_receipt(session, actor):
+    bad_xml = waiter("rollback_bad").replace("after_catch = True", "assert approved")
+    instance = start(session, actor, deploy(session, actor, bad_xml, "rollback-bad"))
+    publish(session, actor, "rollback-script-failure")
+    session.commit()
+
+    assert [receipt.status for receipt in run(session, actor[0])] == ["delivered"]
+    assert instance.status == "error"
+    session.rollback()
+    session.expire_all()
+
+    restored = api.execute_query(
+        session,
+        api.GetProcessInstanceQuery(
+            tenant_id=actor[0], process_instance_id=instance.id
+        ),
+    )
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=actor[0], process_instance_id=instance.id
+        ),
+    )
+    receipts = api.list_signal_deliveries(
+        session, tenant_id=actor[0], occurrence_id="rollback-script-failure"
+    )
+    assert restored.status == "waiting"
+    assert not any(
+        event.event_type == api.TaskEventType.task_failed.value for event in events
+    )
+    assert [receipt.status for receipt in receipts] == ["pending"]
+
+    assert [receipt.status for receipt in run(session, actor[0])] == ["delivered"]
+    assert restored.status == "error"
+    repeated_events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=actor[0], process_instance_id=instance.id
+        ),
+    )
+    assert (
+        sum(
+            event.event_type == api.TaskEventType.task_failed.value
+            for event in repeated_events
+        )
+        == 1
+    )
+
+
 def test_signal_binding_validates_timestamp_before_the_first_throw(session, actor):
     definition = deploy(session, actor, thrower(gated=True))
     with pytest.raises(api.ValidationError, match="timezone-aware"):
@@ -1397,6 +1446,19 @@ def test_recipient_script_failure_consumed_once_and_does_not_block_others(
     assert {r.status for r in run(session, actor[0])} == {"delivered"}
     assert bad.status == "error"
     assert good.status == "complete"
+    events = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=actor[0], process_instance_id=bad.id
+        ),
+    )
+    failed_events = [
+        event
+        for event in events
+        if event.event_type == api.TaskEventType.task_failed.value
+    ]
+    assert len(failed_events) == 1
+    assert failed_events[0].task_guid is not None
     assert run(session, actor[0]) == []
 
 

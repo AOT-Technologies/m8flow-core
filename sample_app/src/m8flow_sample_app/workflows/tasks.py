@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy import exists, select
-from sqlalchemy.orm import Session
-
 from m8flow_core import api
 from m8flow_core.errors import NotFoundError
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserModel
+from sqlalchemy import exists, select
+from sqlalchemy.orm import Session
+
 from m8flow_sample_app import service_tasks as sample_app_service_tasks
 
 

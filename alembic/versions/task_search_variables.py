@@ -8,7 +8,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "task_search_variables"
-down_revision = "conditional_start_watcher"
+down_revision = "merge_task_assignment_retry"
 branch_labels = None
 depends_on = None
 

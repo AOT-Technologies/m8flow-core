@@ -79,29 +79,33 @@ These conflict, because many host applications wrap each call in a helper,
 such as `db.session_scope(...)`, that rolls back when an exception escapes. A
 plain rollback would erase the failed state that a retry needs.
 
-The following figure shows how the library keeps both promises. The failure
-reaches you, and the failed state survives your rollback so you can retry:
+For workflows eligible for independent recovery, the following figure shows
+how the library keeps both promises. The failure reaches you, and the failed
+state survives your rollback so you can retry:
 
 <p align="center">
   <img src="../images/service-task-failure.svg" width="900"
        alt="A connector fails; the library commits the failed state separately, raises the error, and you roll back; a later retry reruns the task and continues.">
 </p>
 
-For workflows without compensation, the library saves a narrow recovery state in its own transaction, separate
-from the caller's, on these paths:
+For workflows that do not use compensation, persistent Data Stores, managed
+messages, signal events, or collaboration correlation, the library saves a
+narrow recovery state in its own transaction, separate from the caller's, on
+these paths:
 
 - starting a process instance
 - starting a process instance from a timer
 - waking a waiting workflow when its timer fires
 - rerunning a failed service task during a retry
 
-On those paths, when a service task fails, the runtime does the following:
+On those paths, when a Service Task or Script Task fails, the runtime does the
+following:
 
 1. Keeps the workflow snapshot with the failed task in `ERROR`.
 2. Saves that snapshot into the stored runtime state.
-3. Records a `task_failed` event for the service task.
+3. Records a `task_failed` event for the failed task.
 4. Moves the process instance to `error` and records `process_instance_error`.
-5. Raises `ServiceTaskExecutionError` to the caller.
+5. Raises the task execution error to the caller.
 
 That separate transaction commits only what recovery needs: the process
 instance row, the failed workflow snapshot, the task and work item states,
@@ -115,7 +119,7 @@ To start a process safely, this means a two-phase flow:
 3. If the connector fails, save the retryable error state durably, then raise.
 
 On retry, the library restores the saved workflow, resets the failed branch,
-and runs it again. If the call succeeds, the process moves on. If it fails
+and runs it again. If the task succeeds, the process moves on. If it fails
 again, the instance goes back to `error` with a new `task_failed` and
 `process_instance_error` pair. You can retry with
 `RetryProcessInstanceCommand` or schedule one with
@@ -123,10 +127,18 @@ again, the instance goes back to `error` with a new `task_failed` and
 
 ### The exception: after a task is completed
 
-Service tasks that run after `CompleteTaskCommand` don't get the separate
+Automatic tasks that run after `CompleteTaskCommand` don't get the separate
 transaction yet. Their failure state is part of the caller's transaction. If
 the caller rolls back, the task completion and the failure state roll back
 together, and the task stays uncompleted.
+
+The same caller-owned transaction rule applies to every feature listed in
+the eligibility rule above. Those features update related workflow or event
+state that must remain atomic with the caller's transaction. If one of these
+tasks fails, catch the exception and commit when you want to preserve the
+error state and retry checkpoint. Rolling back restores the earlier workflow
+state and any due timer, message, or signal delivery, so the occurrence can
+run again.
 
 ### Database support
 

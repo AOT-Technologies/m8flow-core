@@ -135,6 +135,9 @@ Retry with `RetryProcessInstanceCommand` or
 `ScheduleProcessInstanceRetryCommand`. Retry resumes the failed handler and
 then continues the remaining order; completed handlers stay completed.
 Operator metadata updates are applied to the failed task on retry.
+For an individual failed Service Task or Script Task inside a handler, you can
+also use `RetryFailedTaskCommand` with its task-run UUID and the separate
+`task.retry` permission; see [Retry one failed task](retry-failed-task.md).
 
 Compensation snapshots, journal rows, work items, and events share your
 transaction. The library does not independently commit compensation progress,

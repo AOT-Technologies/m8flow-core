@@ -8,8 +8,8 @@ from __future__ import annotations
 from html import escape
 
 from flask import Flask, flash, redirect, request, url_for
-
 from m8flow_core import api
+
 from m8flow_sample_app.auth import get_active_identity
 from m8flow_sample_app.db import session_scope
 from m8flow_sample_app.ui import format_timestamp, render_page
@@ -19,7 +19,9 @@ from m8flow_sample_app.workflows.deploy import (
 )
 from m8flow_sample_app.workflows.instances import (
     get_process_instance_detail,
+    get_task_retry_availability,
     list_process_instances,
+    retry_failed_task,
 )
 from m8flow_sample_app.workflows.start import start_process_instance
 
@@ -294,6 +296,115 @@ def register_process_instance_routes(app: Flask) -> None:
                 else "<p>No work items are attached to this instance.</p>"
             )
 
+            failed_task_events = [
+                event
+                for event in detail.events
+                if event.event_type == api.TaskEventType.task_failed.value
+            ]
+            retry_action_html = ""
+            if failed_task_events and failed_task_events[-1].task_guid is not None:
+                retry_availability = get_task_retry_availability(
+                    db_session,
+                    tenant_id=identity.tenant.id,
+                    process_instance_id=process_instance_id,
+                    user_id=identity.user.id,
+                    task_run_id=failed_task_events[-1].task_guid,
+                )
+                retry_history_html = ""
+                if retry_availability is not None and (
+                    retry_availability.attempt_limit is not None
+                    and retry_availability.attempts_used is not None
+                    and retry_availability.attempts_remaining is not None
+                ):
+                    retry_history_html = (
+                        "<p><strong>Manual retry attempts:</strong> "
+                        f"{retry_availability.attempts_used} of "
+                        f"{retry_availability.attempt_limit} used; "
+                        f"{retry_availability.attempts_remaining} remaining.</p>"
+                    )
+                    if retry_availability.attempts:
+                        retry_rows = "".join(
+                            "<tr>"
+                            f"<td>{attempt.attempt_number}</td>"
+                            f"<td>{escape(attempt.outcome)}</td>"
+                            f"<td>{format_timestamp(attempt.started_at)}</td>"
+                            f"<td>{format_timestamp(attempt.finished_at)}</td>"
+                            f"<td>{escape(attempt.failure_type or '')}</td>"
+                            "</tr>"
+                            for attempt in retry_availability.attempts
+                        )
+                        retry_history_html += f"""
+<details>
+  <summary>Retry history</summary>
+  <table>
+    <thead><tr><th>Attempt</th><th>Outcome</th><th>Started</th><th>Finished</th><th>Failure type</th></tr></thead>
+    <tbody>{retry_rows}</tbody>
+  </table>
+</details>
+"""
+                if (
+                    detail.process_instance.status
+                    == api.ProcessInstanceStatus.error.value
+                    and retry_availability is not None
+                    and retry_availability.available
+                ):
+                    retry_action_html = (
+                        retry_history_html
+                        + f"""
+<form method="post" action="{escape(url_for("retry_failed_task_action", process_instance_id=process_instance_id))}">
+  <input type="hidden" name="task_run_id" value="{escape(failed_task_events[-1].task_guid)}" />
+  <button type="submit">Retry failed task</button>
+</form>
+"""
+                    )
+                elif (
+                    detail.process_instance.status
+                    == api.ProcessInstanceStatus.error.value
+                    and retry_availability is not None
+                ):
+                    unavailable_messages = {
+                        api.TaskRetryUnavailableReason.process_not_in_error: (
+                            "The process instance is no longer in error."
+                        ),
+                        api.TaskRetryUnavailableReason.workflow_state_missing: (
+                            "The workflow snapshot is unavailable."
+                        ),
+                        api.TaskRetryUnavailableReason.task_run_unknown: (
+                            "The failed task run is no longer present."
+                        ),
+                        api.TaskRetryUnavailableReason.task_run_not_currently_failed: (
+                            "The selected task run is no longer failed."
+                        ),
+                        api.TaskRetryUnavailableReason.multiple_failed_runs: (
+                            "Retry is available only when exactly one task run is failed."
+                        ),
+                        api.TaskRetryUnavailableReason.unsupported_task_type: (
+                            "Only failed Service Tasks and Script Tasks can be retried."
+                        ),
+                        api.TaskRetryUnavailableReason.definition_unavailable: (
+                            "The pinned process definition is unavailable."
+                        ),
+                        api.TaskRetryUnavailableReason.retry_limit_reached: (
+                            "This task run has used all manual retries."
+                        ),
+                        api.TaskRetryUnavailableReason.checkpoint_missing: (
+                            "A retry checkpoint is unavailable for this task run."
+                        ),
+                        api.TaskRetryUnavailableReason.checkpoint_invalid: (
+                            "The retry checkpoint for this task run is invalid."
+                        ),
+                    }
+                    message = (
+                        unavailable_messages.get(retry_availability.reason)
+                        if retry_availability.reason is not None
+                        else None
+                    ) or "The selected task run cannot currently be retried."
+                    retry_action_html = retry_history_html + (
+                        f"<p>Manual retry unavailable: {escape(message)}</p>"
+                    )
+                else:
+                    retry_action_html = retry_history_html
+
             body = f"""
 <p><strong>Status:</strong> {escape(detail.process_instance.status)}</p>
 <p><strong>Summary:</strong> {escape(detail.process_instance.summary or "")}</p>
@@ -301,6 +412,7 @@ def register_process_instance_routes(app: Flask) -> None:
 <p><strong>Started by:</strong> {escape(detail.process_instance.process_initiator.username)}</p>
 <p><strong>Started:</strong> {format_timestamp(detail.process_instance.started_at)}</p>
 <p><strong>Ended:</strong> {format_timestamp(detail.process_instance.ended_at)}</p>
+{retry_action_html}
 <h2>Work items</h2>
 {work_items_html}
 <h2>Metadata</h2>
@@ -312,4 +424,34 @@ def register_process_instance_routes(app: Flask) -> None:
                 f"Process Instance {process_instance_id}",
                 body,
                 identity=identity,
+            )
+
+    @app.post("/process-instances/<int:process_instance_id>/retry-task")
+    def retry_failed_task_action(process_instance_id: int):
+        with session_scope() as db_session:
+            identity = get_active_identity(db_session)
+            if identity is None:
+                return redirect(url_for("select_identity"))
+
+            task_run_id = request.form.get("task_run_id", "").strip()
+            try:
+                retried = retry_failed_task(
+                    db_session,
+                    tenant_id=identity.tenant.id,
+                    process_instance_id=process_instance_id,
+                    task_run_id=task_run_id,
+                    user_id=identity.user.id,
+                )
+            except api.BpmnCoreError as exc:
+                flash(str(exc), "error")
+            else:
+                if retried.status == api.ProcessInstanceStatus.error.value:
+                    flash("The retry ran, but the process remains in error.", "error")
+                else:
+                    flash("Failed task retry completed.", "success")
+            return redirect(
+                url_for(
+                    "process_instance_detail",
+                    process_instance_id=process_instance_id,
+                )
             )

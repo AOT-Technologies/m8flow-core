@@ -54,6 +54,29 @@ class ClaimTaskCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class UnclaimTaskCommand:
+    tenant_id: str
+    work_item_id: int
+    user_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReassignTaskCommand:
+    tenant_id: str
+    work_item_id: int
+    user_id: int
+    assignee_id: int
+    comment: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TakeOverTaskCommand:
+    tenant_id: str
+    work_item_id: int
+    user_id: int
+
+
+@dataclass(frozen=True, slots=True)
 class CompleteTaskCommand:
     tenant_id: str
     work_item_id: int
@@ -168,6 +191,16 @@ class RetryProcessInstanceCommand:
     process_instance_id: int
     user_id: int
     retried_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RetryFailedTaskCommand:
+    tenant_id: str
+    process_instance_id: int
+    task_run_id: str
+    user_id: int
+    retried_at: datetime | None = None
+    request_metadata: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

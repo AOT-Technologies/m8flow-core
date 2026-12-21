@@ -21,13 +21,17 @@ from m8flow_core.application.commands import (
     InitializeProcessInstanceFromDefinitionCommand,
     InitializeProcessInstanceWorkflowCommand,
     PublishSignalCommand,
+    ReassignTaskCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
+    RetryFailedTaskCommand,
     RetryProcessInstanceCommand,
     RunSignalDeliveriesCommand,
     ScheduleProcessInstanceRetryCommand,
     SuspendProcessInstanceCommand,
+    TakeOverTaskCommand,
     TerminateProcessInstanceCommand,
+    UnclaimTaskCommand,
     UpsertProcessInstanceMetadataCommand,
 )
 from m8flow_core.application.queries import (
@@ -37,6 +41,7 @@ from m8flow_core.application.queries import (
     GetProcessInstanceMetadataQuery,
     GetProcessInstanceQuery,
     GetSignalPublicationQuery,
+    GetTaskRetryAvailabilityQuery,
     ListErrorProcessInstancesQuery,
     ListProcessInstancesQuery,
     ListSignalDeliveriesQuery,
@@ -74,10 +79,17 @@ from m8flow_core.services.signals import (
     publish_signal,
     run_signal_deliveries,
 )
+from m8flow_core.services.task_retries import (
+    can_retry_failed_task,
+    retry_failed_task,
+)
 from m8flow_core.services.tasks import (
     claim_task,
     complete_task,
     get_pending_tasks,
+    reassign_task,
+    take_over_task,
+    unclaim_task,
 )
 from m8flow_core.services.workflow_runtime import (
     initialize_process_instance_from_definition,
@@ -130,6 +142,29 @@ def execute_command(
             )
         if isinstance(command, ClaimTaskCommand):
             return claim_task(
+                session,
+                tenant_id=command.tenant_id,
+                work_item_id=command.work_item_id,
+                user_id=command.user_id,
+            )
+        if isinstance(command, UnclaimTaskCommand):
+            return unclaim_task(
+                session,
+                tenant_id=command.tenant_id,
+                work_item_id=command.work_item_id,
+                user_id=command.user_id,
+            )
+        if isinstance(command, ReassignTaskCommand):
+            return reassign_task(
+                session,
+                tenant_id=command.tenant_id,
+                work_item_id=command.work_item_id,
+                user_id=command.user_id,
+                assignee_id=command.assignee_id,
+                comment=command.comment,
+            )
+        if isinstance(command, TakeOverTaskCommand):
+            return take_over_task(
                 session,
                 tenant_id=command.tenant_id,
                 work_item_id=command.work_item_id,
@@ -254,6 +289,16 @@ def execute_command(
                 user_id=command.user_id,
                 retried_at=command.retried_at,
             )
+        if isinstance(command, RetryFailedTaskCommand):
+            return retry_failed_task(
+                session,
+                tenant_id=command.tenant_id,
+                process_instance_id=command.process_instance_id,
+                task_run_id=command.task_run_id,
+                user_id=command.user_id,
+                retried_at=command.retried_at,
+                request_metadata=command.request_metadata,
+            )
         if isinstance(command, ScheduleProcessInstanceRetryCommand):
             return schedule_process_instance_retry(
                 session,
@@ -279,6 +324,14 @@ def execute_query(
     query: object,
 ) -> object:
     with _session_scope(session_or_connection) as session:
+        if isinstance(query, GetTaskRetryAvailabilityQuery):
+            return can_retry_failed_task(
+                session,
+                tenant_id=query.tenant_id,
+                process_instance_id=query.process_instance_id,
+                task_run_id=query.task_run_id,
+                user_id=query.user_id,
+            )
         if isinstance(query, GetProcessInstanceCompensationsQuery):
             return get_process_instance_compensations(
                 session,

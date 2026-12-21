@@ -9,8 +9,8 @@
 from alembic import op
 from m8flow_core.models import TaskSearchConfigurationModel, TaskSearchVariableModel
 
-revision = "20261215_0010"
-down_revision = "20261215_0009"
+revision = "20261221_0012"
+down_revision = "20261221_0011"
 branch_labels = None
 depends_on = None
 

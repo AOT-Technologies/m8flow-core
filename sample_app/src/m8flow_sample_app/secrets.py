@@ -8,12 +8,12 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from m8flow_core.errors import NotFoundError, ValidationError
+from m8flow_core.models.user import UserModel
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from m8flow_core.errors import NotFoundError, ValidationError
-from m8flow_core.models.user import UserModel
 from m8flow_sample_app.models import SecretModel
 
 

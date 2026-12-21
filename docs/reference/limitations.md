@@ -29,9 +29,9 @@ The library covers the following:
 ## Authorization
 
 The library checks tenant membership and command permissions for
-`process_definition.import`, `process.start`, `task.claim`, `task.complete`,
-`process.suspend`, `process.resume`, `process.retry`, and
-`process.terminate`. Grants target exact resources, such as one process model,
+`process_definition.import`, `process.start`, task assignment and completion,
+`process.suspend`, `process.resume`, `process.retry`, and `process.terminate`.
+Grants target exact resources, such as one process model,
 or a whole resource type or tenant.
 
 Missing:
@@ -133,7 +133,11 @@ broker delivery are not supported. See [Publish signals](../how-to/publish-signa
 
 In single-process and collaboration definitions, supported BPMN catches
 accept synchronous external delivery by a modeled correlation key. Collaboration
-waits also require a group selector or explicit instance ID. See
+waits also require a group selector or explicit instance ID. In a single-process
+definition, a non-instantiating Receive Task can receive external delivery with
+or without a modeled key. Uncorrelated delivery requires exactly one waiting
+task. Instantiating Receive Tasks and Receive Tasks after event-based gateways
+are unsupported. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
 
 Missing:

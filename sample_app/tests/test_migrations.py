@@ -35,7 +35,7 @@ COMPENSATION_TABLES = {"compensation_scope", "compensation_run", "compensation_r
 COLLABORATION_REVISION = "20261112_0005"
 COLLABORATION_INDEX = "ix_process_instance_collaboration_lookup"
 COLLABORATION_FK = "fk_process_instance_definition_tenant"
-HEAD_REVISION = "20261215_0010"
+HEAD_REVISION = "20261221_0012"
 PROCESS_TENANT_INDEX = "m8f_bpmn_process_tenant_id_key"
 PROCESS_TENANT_FK = "fk_process_instance_process_tenant"
 PARENT_INDEXES = {
@@ -108,12 +108,17 @@ def test_fresh_migration_creates_signal_schema_and_is_repeatable(migration_datab
 
 def test_upgrade_and_downgrade_task_search_schema(migration_database):
     engine, config = migration_database
-    command.upgrade(config, "20261215_0009")
-    assert not inspect(engine).has_table("task_search_variable")
+    previous_head = "20261221_0011"
+    command.upgrade(config, previous_head)
+    search_tables = {"task_search_configuration", "task_search_variable"}
+    assert search_tables.isdisjoint(inspect(engine).get_table_names())
     command.upgrade(config, "head")
-    assert inspect(engine).has_table("task_search_variable")
-    command.downgrade(config, "20261215_0009")
-    assert not inspect(engine).has_table("task_search_variable")
+    assert search_tables <= set(inspect(engine).get_table_names())
+    command.downgrade(config, previous_head)
+    inspector = inspect(engine)
+    assert search_tables.isdisjoint(inspector.get_table_names())
+    assert inspector.has_table("task_retry_attempt")
+    assert "claimed_at" in {c["name"] for c in inspector.get_columns("work_item")}
 
 
 def test_upgrade_from_message_revision_adds_signal_start_progress(migration_database):
@@ -130,6 +135,22 @@ def test_upgrade_from_message_revision_adds_signal_start_progress(migration_data
     assert inspect(engine).has_table("signal_delivery")
     command.upgrade(config, "head")
     assert_signal_schema(engine)
+
+
+def test_upgrade_from_conditional_start_revision_adds_task_retry_attempt(
+    migration_database,
+):
+    engine, config = migration_database
+    command.upgrade(config, "20261215_0009")
+    assert not inspect(engine).has_table("task_retry_attempt")
+
+    command.upgrade(config, "head")
+    assert inspect(engine).has_table("task_retry_attempt")
+
+    command.downgrade(config, "20261215_0009")
+    assert not inspect(engine).has_table("task_retry_attempt")
+    command.upgrade(config, "head")
+    assert inspect(engine).has_table("task_retry_attempt")
 
 
 def test_upgrade_existing_sample_app_adds_collaboration_schema(migration_database):
@@ -405,3 +426,44 @@ def test_migrations_reuse_existing_secret_table_and_foreign_alembic_state(
         )
     verification_engine.dispose()
     get_settings.cache_clear()
+
+
+def test_upgrade_from_conditional_start_restores_assignment_columns(migration_database):
+    engine, config = migration_database
+    command.upgrade(config, HEAD_REVISION)
+    command.downgrade(config, "20261215_0009")
+    assert "claimed_at" not in {
+        c["name"] for c in inspect(engine).get_columns("work_item")
+    }
+    assert "assignment" not in {
+        c["name"] for c in inspect(engine).get_columns("process_instance_event")
+    }
+
+    command.upgrade(config, HEAD_REVISION)
+    assert "claimed_at" in {c["name"] for c in inspect(engine).get_columns("work_item")}
+    assert "assignment" in {
+        c["name"] for c in inspect(engine).get_columns("process_instance_event")
+    }
+
+
+@pytest.mark.parametrize("existing_revision", ("20261215_0010", "20261216_0010"))
+def test_upgrade_from_assignment_or_retry_revision(
+    migration_database, existing_revision
+):
+    engine, config = migration_database
+    command.upgrade(config, existing_revision)
+    command.upgrade(config, "head")
+
+    inspector = inspect(engine)
+    assert "claimed_at" in {c["name"] for c in inspector.get_columns("work_item")}
+    assert "assignment" in {
+        c["name"] for c in inspector.get_columns("process_instance_event")
+    }
+    assert inspector.has_table("task_retry_attempt")
+    with engine.connect() as connection:
+        assert (
+            connection.scalar(
+                text("SELECT version_num FROM m8flow_sample_app_alembic_version")
+            )
+            == HEAD_REVISION
+        )
