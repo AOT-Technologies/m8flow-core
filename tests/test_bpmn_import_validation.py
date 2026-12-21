@@ -76,7 +76,9 @@ def _timer_start_bpmn(cycle_expression: str) -> str:
 </bpmn:definitions>"""
 
 
-def _collaboration_timer_start_bpmn(cycle_expression: str) -> str:
+def _collaboration_timer_start_bpmn(
+    cycle_expression: str, timer_element: str = "timeCycle"
+) -> str:
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -89,8 +91,8 @@ def _collaboration_timer_start_bpmn(cycle_expression: str) -> str:
   <bpmn:process id="TimerProcess" isExecutable="true">
     <bpmn:startEvent id="TimerStart">
       <bpmn:timerEventDefinition>
-        <bpmn:timeCycle
-          xsi:type="bpmn:tFormalExpression">{cycle_expression}</bpmn:timeCycle>
+      <bpmn:{timer_element}
+        xsi:type="bpmn:tFormalExpression">{cycle_expression}</bpmn:{timer_element}>
       </bpmn:timerEventDefinition>
     </bpmn:startEvent>
     <bpmn:endEvent id="TimerEnd" />
@@ -151,16 +153,19 @@ def test_import_accepts_timer_expression_that_evaluates_to_iso_cycle(
 
 
 @pytest.mark.parametrize(
-    "cycle_expression",
+    ("cycle_expression", "expected_message"),
     [
-        "not a cron expression",
-        "nonsense",
-        "R/PTX",
-        "R/PT0S",
-        "R",
-        "0 99 0 1 1 ?",
-        "'R/PTX' if True else 'R/PT5M'",
-        "'R/PT5M' if schedule_flag else 'R/PT10M'",
+        ("not a cron expression", "Invalid timer start expression"),
+        ("nonsense", "Invalid timer start expression"),
+        ("R/PTX", "Invalid timer start expression"),
+        ("R/PT0S", "Invalid timer start expression"),
+        ("R", "Invalid timer start expression"),
+        ("0 99 0 1 1 ?", "Invalid or unsupported Camunda cron expression"),
+        ("'R/PTX' if True else 'R/PT5M'", "Invalid timer start expression"),
+        (
+            "'R/PT5M' if schedule_flag else 'R/PT10M'",
+            "Invalid timer start expression",
+        ),
     ],
     ids=[
         "arbitrary-text",
@@ -176,13 +181,12 @@ def test_import_accepts_timer_expression_that_evaluates_to_iso_cycle(
 def test_import_rejects_invalid_timer_start_cycles_before_persisting(
     session: Session,
     cycle_expression: str,
+    expected_message: str,
 ) -> None:
     _tenant, user = _make_tenant(session)
     bpmn_identifier = "invalid-timer-start-cycle"
 
-    with pytest.raises(
-        api.ValidationError, match="Invalid timer start timeCycle"
-    ) as exc:
+    with pytest.raises(api.ValidationError, match=expected_message) as exc:
         api.execute_command(
             session,
             api.ImportBpmnProcessDefinitionCommand(
@@ -193,7 +197,8 @@ def test_import_rejects_invalid_timer_start_cycles_before_persisting(
             ),
         )
 
-    assert "ISO 8601 repeating interval" in str(exc.value)
+    if cycle_expression != "0 99 0 1 1 ?":
+        assert "ISO 8601 repeating interval" in str(exc.value)
     assert (
         session.scalar(
             select(BpmnProcessDefinitionModel.id).where(
@@ -229,7 +234,7 @@ def test_collaboration_import_rejects_invalid_timer_start_cycle_before_persistin
 ) -> None:
     _tenant, user = _make_tenant(session)
 
-    with pytest.raises(api.ValidationError, match="Invalid timer start timeCycle"):
+    with pytest.raises(api.ValidationError, match="Invalid timer start expression"):
         api.execute_command(
             session,
             api.ImportBpmnProcessDefinitionCommand(
@@ -271,6 +276,91 @@ def test_collaboration_import_rejects_invalid_timer_start_cycle_before_persistin
     )
 
 
+@pytest.mark.parametrize(
+    ("timer_element", "expression", "expected_format"),
+    [
+        ("timeDate", "'garbage'", "ISO 8601 date/time"),
+        ("timeDuration", "'nope'", "ISO 8601 duration"),
+    ],
+)
+def test_collaboration_import_rejects_invalid_timer_start_date_and_duration(
+    session: Session,
+    timer_element: str,
+    expression: str,
+    expected_format: str,
+) -> None:
+    _tenant, user = _make_tenant(session)
+    bpmn_identifier = f"invalid-collaboration-{timer_element}"
+
+    with pytest.raises(api.ValidationError, match=expected_format):
+        api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=TENANT_ID,
+                bpmn_identifier=bpmn_identifier,
+                user_id=user.id,
+                source_bpmn_xml=_collaboration_timer_start_bpmn(
+                    expression, timer_element=timer_element
+                ),
+            ),
+        )
+
+    assert (
+        session.scalar(
+            select(BpmnProcessDefinitionModel.id).where(
+                BpmnProcessDefinitionModel.m8f_tenant_id == TENANT_ID,
+                BpmnProcessDefinitionModel.process_model_identifier == bpmn_identifier,
+            )
+        )
+        is None
+    )
+    assert (
+        session.scalar(
+            select(SchedulerJobModel.id).where(
+                SchedulerJobModel.m8f_tenant_id == TENANT_ID,
+                SchedulerJobModel.job_type == "timer_start",
+            )
+        )
+        is None
+    )
+    assert (
+        session.scalar(
+            select(ProcessModelBpmnVersionModel.id).where(
+                ProcessModelBpmnVersionModel.m8f_tenant_id == TENANT_ID,
+                ProcessModelBpmnVersionModel.process_model_identifier
+                == bpmn_identifier,
+            )
+        )
+        is None
+    )
+
+
+def test_collaboration_import_accepts_unquoted_iso_timer_start_cycle(
+    session: Session,
+) -> None:
+    _tenant, user = _make_tenant(session)
+
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=TENANT_ID,
+            bpmn_identifier="collaboration-unquoted-iso-cycle",
+            user_id=user.id,
+            source_bpmn_xml=_collaboration_timer_start_bpmn("R3/PT5M"),
+        ),
+    )
+
+    job = session.scalar(
+        select(SchedulerJobModel).where(
+            SchedulerJobModel.m8f_tenant_id == TENANT_ID,
+            SchedulerJobModel.bpmn_process_definition_id == definition.id,
+            SchedulerJobModel.job_type == "timer_start",
+        )
+    )
+    assert job is not None
+    assert job.payload_json["timer_task"]["event_value"]["duration"] == 300
+
+
 def test_non_timer_value_error_is_not_reported_as_timer_cycle_validation(
     session: Session,
     monkeypatch: pytest.MonkeyPatch,
@@ -287,7 +377,7 @@ def test_non_timer_value_error_is_not_reported_as_timer_cycle_validation(
         "_collect_timer_start_payloads_for_definition",
         fail_for_another_bpmn_element,
     )
-    with pytest.raises(ValueError, match="non-timer BPMN element") as exc:
+    with pytest.raises(api.ValidationError, match="non-timer BPMN element") as exc:
         api.execute_command(
             session,
             api.ImportBpmnProcessDefinitionCommand(
@@ -297,7 +387,8 @@ def test_non_timer_value_error_is_not_reported_as_timer_cycle_validation(
                 source_bpmn_xml=_collaboration_timer_start_bpmn("0 0/5 * * * ?"),
             ),
         )
-    assert not isinstance(exc.value, api.ValidationError)
+    assert isinstance(exc.value, api.BpmnCoreError)
+    assert "Invalid timer start expression" not in str(exc.value)
     assert (
         session.scalar(
             select(BpmnProcessDefinitionModel.id).where(

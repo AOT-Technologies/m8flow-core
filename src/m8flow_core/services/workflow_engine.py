@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -210,7 +211,7 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
     def get_spec(self, process_id: str, required: bool = True) -> Any:
         spec = super().get_spec(process_id, required=required)
         if spec is not None:
-            _adapt_cron_timer_definitions(spec)
+            _adapt_timer_cycle_literals(spec)
         return spec
 
     def get_engine(self, decision_ref: str, node: object) -> Any:
@@ -219,8 +220,8 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         return _NoopDMNEngine(decision_ref)
 
 
-def _adapt_cron_timer_definitions(spec: Any) -> None:
-    """Replace whitespace cron cycles after Spiff has parsed the BPMN structure."""
+def _adapt_timer_cycle_literals(spec: Any) -> None:
+    """Adapt cron cycles and unquoted ISO literals after parsing BPMN structure."""
 
     def adapt(event_definition: Any) -> Any:
         if isinstance(event_definition, MultipleEventDefinition):
@@ -239,6 +240,12 @@ def _adapt_cron_timer_definitions(spec: Any) -> None:
                 expression=normalized,
                 description=event_definition.description,
             )
+        if isinstance(event_definition, CycleTimerEventDefinition) and re.fullmatch(
+            r"R\d*/[^\s]+(?:/[^\s]+)?",
+            event_definition.expression.strip(),
+            flags=re.IGNORECASE,
+        ):
+            event_definition.expression = repr(event_definition.expression.strip())
         return event_definition
 
     for task_spec in spec.task_specs.values():
