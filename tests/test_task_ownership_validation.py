@@ -58,7 +58,7 @@ def test_claim_task_rejects_other_assignee_after_owner_claims(session: Session) 
         user_id=context.primary_user.id,
     )
 
-    with pytest.raises(api.AuthorizationError, match="already claimed by another user"):
+    with pytest.raises(api.InvalidStateError, match="already claimed by another user"):
         claim_task(
             session,
             tenant_id=context.tenant.id,

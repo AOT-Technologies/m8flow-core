@@ -3240,11 +3240,7 @@ def _upsert_work_item(
         session.add(work_item)
     else:
         work_item.task_guid = task_model.guid
-        if (
-            process_instance.collaboration_correlation_key is None
-            or work_item.task_status != WorkItemState.CLAIMED.value
-            or work_item.completed
-        ):
+        if work_item.task_status != WorkItemState.CLAIMED.value or work_item.completed:
             prepare_work_item_for_ready_state(work_item, occurred_at=occurred_at)
 
     process_instance.task_updated_at = occurred_at

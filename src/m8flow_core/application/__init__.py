@@ -18,6 +18,7 @@ from m8flow_core.application.commands import (
     InitializeProcessInstanceFromDefinitionCommand,
     InitializeProcessInstanceWorkflowCommand,
     PublishSignalCommand,
+    ReassignTaskCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
     RetryFailedTaskCommand,
@@ -25,7 +26,9 @@ from m8flow_core.application.commands import (
     RunSignalDeliveriesCommand,
     ScheduleProcessInstanceRetryCommand,
     SuspendProcessInstanceCommand,
+    TakeOverTaskCommand,
     TerminateProcessInstanceCommand,
+    UnclaimTaskCommand,
     UpsertProcessInstanceMetadataCommand,
 )
 from m8flow_core.application.queries import (
@@ -69,6 +72,9 @@ __all__ = [
     "ListSignalDeliveriesQuery",
     "ClaimTaskCommand",
     "CompleteTaskCommand",
+    "ReassignTaskCommand",
+    "TakeOverTaskCommand",
+    "UnclaimTaskCommand",
     "CreateProcessInstanceCommand",
     "ErrorProcessInstanceCommand",
     "GetPendingTasksQuery",

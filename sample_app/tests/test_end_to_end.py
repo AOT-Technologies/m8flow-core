@@ -223,8 +223,11 @@ def test_high_value_request_routes_through_finance_and_sends_email(
         )
         assert [event.event_type for event in events] == [
             "process_instance_created",
+            "task_claimed",
             "task_completed",
+            "task_claimed",
             "task_completed",
+            "task_claimed",
             "task_completed",
             "process_instance_completed",
         ]
@@ -351,7 +354,9 @@ def test_high_value_request_rejected_by_finance_skips_review_and_sends_email(
         )
         assert [event.event_type for event in events] == [
             "process_instance_created",
+            "task_claimed",
             "task_completed",
+            "task_claimed",
             "task_completed",
             "process_instance_completed",
         ]

@@ -298,7 +298,25 @@ def test_parallel_review_join_does_not_advance_until_both_branches_complete(
         ),
     )
 
-    # Complete only the finance branch.
+    # Claim the compliance branch, then complete only the finance branch.
+    compliance_task = api.execute_query(
+        session,
+        api.GetPendingTasksQuery(
+            tenant_id=context.tenant.id,
+            user_id=context.users["compliance_user"].id,
+        ),
+    )[0]
+    api.execute_command(
+        session,
+        api.ClaimTaskCommand(
+            tenant_id=context.tenant.id,
+            work_item_id=compliance_task.id,
+            user_id=context.users["compliance_user"].id,
+        ),
+    )
+    compliance_claimed_at = compliance_task.claimed_at
+    assert compliance_claimed_at is not None
+
     finance_task = api.execute_query(
         session,
         api.GetPendingTasksQuery(
@@ -343,6 +361,11 @@ def test_parallel_review_join_does_not_advance_until_both_branches_complete(
         ),
     )
     assert [t.task_name for t in compliance_pending] == ["Activity_compliance_review"]
+    # Re-materializing the still-ready sibling keeps its claim.
+    assert compliance_pending == [compliance_task]
+    assert compliance_task.task_status == "CLAIMED"
+    assert compliance_task.actual_owner_id == context.users["compliance_user"].id
+    assert compliance_task.claimed_at == compliance_claimed_at
 
 
 def test_runtime_materialization_keeps_one_future_task_row_per_task(

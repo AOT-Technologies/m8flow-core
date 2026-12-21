@@ -27,12 +27,24 @@ and what each version part means.
 - Documented cron timer-start catch-up behavior: every missed scheduled fire
   creates its own occurrence and process instance, so a long scheduler outage
   can leave a backlog.
+
+- Runtime re-materialization now keeps an active claim on a task that is
+  still ready, in every process instance and not only collaborations. Before,
+  advancing one parallel branch dropped the claim on a sibling task. A closed
+  task that becomes ready again still returns to `READY` without an owner.
+
 - Direct and scheduled process retries now reject isolated failed Script Tasks
   in workflows without Data Stores or managed messages. These failures require
   a positive `m8flow:manualRetries` allowance and an available task retry; once
   that allowance is disabled or exhausted, terminate the instance.
 
 ### Added
+
+- Track when users claim tasks and add unclaim, reassignment, and takeover
+  commands with tenant-scoped permissions and assignment history. Reassignment
+  requires `task.reassign` and `task.override`, which the basic `admin` role
+  holds. Owners release their tasks before reassignment, supervisors take over
+  before completion, and conflicting claims raise `InvalidStateError`.
 
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
@@ -43,6 +55,7 @@ and what each version part means.
   Accepted retries record `process_instance_retried`. Added the
   `m8flow:manualRetries` BPMN extension, the `manual_retry_limit_for_task`
   helper, and `task_retry_attempt` migration for durable attempt history.
+
 - Camunda-style cron expressions for BPMN `timeCycle` timers, with UTC schedule
   calculation and durable recurrence state.
 - Top-level Multiple and Parallel Multiple Signal Starts, durable partial

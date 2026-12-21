@@ -15,8 +15,13 @@ branch. The merge revision `m8f_merge_runtime` joins it with the collaboration
 revision `m8f_collaboration_01`. The following revisions,
 `m8f_instance_definition_tenant` and `m8f_instance_process_tenant`, enforce
 tenant ownership of an instance's definition and BPMN process. The
-`message_correlation` revision adds external message correlation; the current
-head, `task_retry_attempts`, stores accepted manual task retry attempts. See
+`message_correlation` revision adds external message correlation, and
+`signal_start_progress` records progress for Parallel Multiple Signal Starts.
+`conditional_start_watcher` adds conditional starts and `task_retry_attempts`
+stores accepted manual task retry attempts. `m8f_merge_retry_heads` joins
+these branches. The `task_assignment` revision adds claim timestamps and
+assignment audit details. The current head, `merge_task_assignment_retry`,
+joins the assignment and retry migration histories. See
 [Upgrade to 1.0](../how-to/upgrade-to-1.0.md) for existing databases.
 
 Table and column names are part of the compatibility contract, because host
@@ -55,10 +60,10 @@ The library defines the following tables:
 | `bpmn_process` | `BpmnProcessModel` | Yes | The serialized workflow of a process instance |
 | `task_definition` | `TaskDefinitionModel` | Yes | BPMN task specifications |
 | `task` | `TaskModel` | Yes | Runtime task state, using SpiffWorkflow state names such as `READY` and `COMPLETED` |
-| `work_item` | `WorkItemModel` | Yes | Claim state of a human task: lane, owner, completing user, status, and `completed` |
+| `work_item` | `WorkItemModel` | Yes | Claim state of a human task: lane, owner, nullable UTC `claimed_at`, completing user, status, and `completed` |
 | `work_item_user` | `WorkItemUserModel` | Yes | The potential owners of a work item. The library writes `added_by` as `process_initiator`, `lane_owner`, or `lane_assignment`; hosts may also write `NULL`. Other values already stored, such as `guest` or `manual`, are read back as-is |
 | `json_data` | `JsonDataModel` | Yes | Process and task data payloads, keyed by `(m8f_tenant_id, hash)` |
-| `process_instance_event` | `ProcessInstanceEventModel` | Yes | Event history: `event_type`, `category`, `occurred_at`, and the acting user. `event_type` has no database constraint, so historical values stay readable |
+| `process_instance_event` | `ProcessInstanceEventModel` | Yes | Event history: `event_type`, `category`, `occurred_at`, the acting user, and optional `assignment` JSON describing a work item, previous and new owners, and the reassignment comment |
 | `process_instance_metadata` | `ProcessInstanceMetadataModel` | Yes | Key and value pairs, including task payload values |
 | `task_retry_attempt` | `TaskRetryAttemptModel` | Yes | Accepted manual retries per task run, including actor, attempt number, timestamps, outcome, request metadata, and failure details |
 | `scheduler_job` | `SchedulerJobModel` | Yes | Due timers, retries, and collaboration messages. [About scheduling](../explanation/scheduling.md#the-scheduler-job-table) lists its columns. |

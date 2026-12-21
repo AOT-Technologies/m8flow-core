@@ -513,21 +513,59 @@ It takes the following fields:
 | `work_item_id` | `int` | Yes |
 | `user_id` | `int` | Yes |
 
-Returns `WorkItemModel`. Claiming never adds or changes potential owners; only
-an existing potential owner can claim.
+Returns `WorkItemModel`. An existing potential owner can claim an unassigned
+task. A successful transition sets `claimed_at` in UTC and records
+`task_claimed` in instance history. The current owner can retry the same claim
+without changing its time or creating another event.
 
 Raises:
 
 - `NotFoundError` if the user or work item doesn't exist.
 - `AuthorizationError` if the user is outside the tenant, lacks the
-  `task.claim` permission, isn't a potential owner of the work item, or the
-  work item is already claimed by another user.
-- `InvalidStateError` if the work item is already completed, or if another
-  claim on the same work item wins a concurrent update.
+  `task.claim` permission, or isn't a potential owner of the work item.
+- `InvalidStateError` if the work item is already completed, claimed by another
+  user, or changed by a competing claim.
+
+### `UnclaimTaskCommand`, `ReassignTaskCommand`, and `TakeOverTaskCommand`
+
+Each command accepts `tenant_id`, `work_item_id`, and the acting `user_id`,
+and returns the updated `WorkItemModel`.
+
+- `UnclaimTaskCommand` requires the current owner and the `task.unclaim`
+  permission on the task. It clears ownership and `claimed_at` and returns the
+  task to `READY` for its original candidates.
+- `ReassignTaskCommand` also accepts `assignee_id` and an optional `comment`
+  of at most 2,000 characters and always requires `task.reassign` on the task
+  and tenant-scoped `task.override`. The current owner must release the task
+  before reassignment, even when they hold both permissions.
+  Reassigning outside the original lane group also requires tenant-scoped
+  `task.reassign_cross_group`. The basic `admin` role includes both
+  `task.reassign` and `task.override`, but not `task.reassign_cross_group`.
+  Grant that permission separately for each tenant.
+- `TakeOverTaskCommand` assigns another user's claim to the caller with
+  `task.override`. Taking over from outside the lane group also requires
+  `task.reassign_cross_group`.
+
+The actor and recipient must resolve to the task's tenant. Embedders with a
+directory can scope authoritative membership using
+`verified_tenant_members_scope(tenant_id, user_ids)` around the command. The
+scope is for trusted callers only. Pass only users whose membership your
+identity provider has verified. Only the listed `(tenant_id, user_id)` pairs
+skip the stored-identity check. Other users and other tenants are still
+checked, users must still exist, and the scope grants no task permissions.
+
+Reassignment and takeover reset `claimed_at`. The original candidates and
+group remain the queue after unclaim. Each transition records an event with
+the actor, time, and previous and new owners in the caller's transaction.
+Missing records raise `NotFoundError`. Permission or tenant failures raise
+`AuthorizationError`. Tasks that are completed, unclaimed (for unclaim and
+takeover), or changed by a competing write raise `InvalidStateError` when the requested transition cannot
+proceed.
 
 ### `CompleteTaskCommand`
 
-Completes a claimed work item and advances the workflow.
+Completes a claimed work item, records `task_completed`, and advances the
+workflow when stored workflow state is available.
 
 It takes the following fields:
 
@@ -544,9 +582,9 @@ Returns `WorkItemModel`.
 Raises:
 
 - `NotFoundError` if the user or work item doesn't exist.
-- `AuthorizationError` if the user is outside the tenant, lacks the
-  `task.complete` permission, isn't a potential owner, or doesn't own the
-  claim.
+- `AuthorizationError` if the user is outside the tenant, lacks `task.complete`
+  on the task, or attempts to complete another user's claim. A supervisor must
+  take over the task before completing it as its current owner.
 - `InvalidStateError` if the work item is already completed or isn't claimed
   yet.
 - `ServiceTaskExecutionError` if the workflow advances into a service task and
@@ -933,9 +971,13 @@ are the following:
 | `PROCESS_TERMINATE_COMMAND` | `"process.terminate"` | `process_instance` | The instance ID |
 | `TASK_CLAIM_COMMAND` | `"task.claim"` | `task` | The task GUID |
 | `TASK_COMPLETE_COMMAND` | `"task.complete"` | `task` | The task GUID |
+| `TASK_UNCLAIM_COMMAND` | `"task.unclaim"` | `task` | The task GUID |
+| `TASK_REASSIGN_COMMAND` | `"task.reassign"` | `task` | The task GUID |
+| `TASK_OVERRIDE_COMMAND` | `"task.override"` | `tenant` | The tenant ID |
+| `TASK_CROSS_GROUP_COMMAND` | `"task.reassign_cross_group"` | `tenant` | The tenant ID |
 | `TASK_RETRY_COMMAND` | `"task.retry"` | `process_instance` | The instance ID |
 
-For `process.start`, `task.claim`, and `task.complete`, the request also
+For `process.start` and the task commands, the request also
 carries `metadata`, such as the work item's lane and owner or the process
 definition identifiers.
 

@@ -182,6 +182,7 @@ def record_process_instance_event(
     occurred_at: datetime | None = None,
     task_guid: str | None = None,
     user_id: int | None = None,
+    assignment: dict[str, object] | None = None,
 ) -> ProcessInstanceEventModel:
     if user_id is not None:
         ensure_user_belongs_to_tenant(
@@ -199,6 +200,7 @@ def record_process_instance_event(
         event_type=event_type,
         occurred_at=occurred_at or datetime.now(UTC),
         user_id=user_id,
+        assignment=assignment,
     )
     session.add(event)
     session.flush()

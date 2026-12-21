@@ -49,8 +49,10 @@ MESSAGE_CORRELATION_REVISION = "message_correlation"
 MESSAGE_REVISION = MESSAGE_CORRELATION_REVISION
 SIGNAL_START_REVISION = "signal_start_progress"
 CONDITIONAL_START_REVISION = "conditional_start_watcher"
+TASK_ASSIGNMENT_REVISION = "task_assignment"
 TASK_RETRY_REVISION = "task_retry_attempts"
-HEAD_REVISION = "m8f_merge_retry_heads"
+RETRY_MERGE_REVISION = "m8f_merge_retry_heads"
+HEAD_REVISION = "merge_task_assignment_retry"
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
 
@@ -137,7 +139,9 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
 
     assert all(len(revision.revision) <= 32 for revision in revisions)
     assert {revision.revision: revision.down_revision for revision in revisions} == {
-        HEAD_REVISION: (TASK_RETRY_REVISION, CONDITIONAL_START_REVISION),
+        HEAD_REVISION: (TASK_ASSIGNMENT_REVISION, RETRY_MERGE_REVISION),
+        TASK_ASSIGNMENT_REVISION: CONDITIONAL_START_REVISION,
+        RETRY_MERGE_REVISION: (TASK_RETRY_REVISION, CONDITIONAL_START_REVISION),
         CONDITIONAL_START_REVISION: SIGNAL_START_REVISION,
         TASK_RETRY_REVISION: MESSAGE_CORRELATION_REVISION,
         SIGNAL_START_REVISION: MESSAGE_REVISION,
@@ -180,6 +184,8 @@ _DATABASES = [
         DEFINITION_TENANT_REVISION,
         MESSAGE_REVISION,
         SIGNAL_START_REVISION,
+        TASK_ASSIGNMENT_REVISION,
+        RETRY_MERGE_REVISION,
     ),
 )
 def test_upgrade_from_existing_revision_matches_models_and_downgrade_removes_tables(

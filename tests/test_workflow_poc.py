@@ -308,18 +308,6 @@ def test_invoice_approval_workflow_poc_end_to_end(session: Session) -> None:
     assert updated_metadata.value == "approved"
     assert updated_metadata.created_at.timestamp() == 100
 
-    api.execute_command(
-        session,
-        api.RecordProcessInstanceEventCommand(
-            tenant_id=tenant.id,
-            process_instance_id=process_instance.id,
-            event_type=api.TaskEventType.task_completed,
-            task_guid=task.guid,
-            user_id=user.id,
-            occurred_at=datetime.fromtimestamp(152.0, UTC),
-        ),
-    )
-
     terminated_process_instance = api.execute_command(
         session,
         api.TerminateProcessInstanceCommand(
@@ -410,6 +398,8 @@ def test_invoice_approval_workflow_poc_end_to_end(session: Session) -> None:
         "process_instance_retried",
         "task_completed",
         "process_instance_terminated",
+        "task_claimed",
+        "task_claimed",
     ]
 
 
@@ -497,18 +487,6 @@ def test_invoice_approval_workflow_scenarios(
     assert completed_task.task_model.state == "COMPLETED"
     assert completed_task.task_model.ended_at == completed_at
 
-    api.execute_command(
-        session,
-        api.RecordProcessInstanceEventCommand(
-            tenant_id=tenant.id,
-            process_instance_id=process_instance.id,
-            event_type=api.TaskEventType.task_completed,
-            task_guid=task.guid,
-            user_id=user.id,
-            occurred_at=completed_at,
-        ),
-    )
-
     terminated_at = completed_at + timedelta(seconds=10)
     terminated_process_instance = api.execute_command(
         session,
@@ -559,6 +537,7 @@ def test_invoice_approval_workflow_scenarios(
         "process_instance_created",
         "task_completed",
         "process_instance_terminated",
+        "task_claimed",
     ]
 
 
