@@ -44,6 +44,7 @@ Steps for one task, for readers who already know the basics:
 - [Correlate external BPMN messages](how-to/correlate-messages.md)
 - [Start processes when a condition becomes true](how-to/start-processes-on-conditions.md)
 - [Run compensation handlers](how-to/run-compensation.md)
+- [Retry one failed task](how-to/retry-failed-task.md)
 - [Call external services from service tasks](how-to/call-external-services.md)
 - [Customize authorization](how-to/customize-authorization.md)
 - [Build and install the package](how-to/build-and-install-the-package.md)

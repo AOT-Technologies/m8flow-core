@@ -38,6 +38,7 @@ The following elements are supported:
 | Start event (none) | |
 | End event (none) | |
 | Message Start Event | Starts a participant through a direct, modeled cross-pool Message Flow. |
+| Receive Task | External delivery to a named `messageRef` in a single-process definition, optionally with BPMN correlation keys. The task must already be waiting; `instantiate="true"` and event-based gateway targets are unsupported. |
 | Intermediate Message Catch Event | Waits for a modeled cross-pool message or [an external message](../how-to/correlate-messages.md). A modeled route can deliver to an unkeyed collaboration catch within the shared group. |
 | Intermediate Message Throw Event and Message End Event | Queue a scheduler job for each modeled route to a supported event. |
 | Signal intermediate/end throw | Publishes successfully with zero or more listeners; local delivery is immediate |
@@ -57,6 +58,7 @@ The following elements are supported:
 | Script task | Python script run by the SpiffWorkflow script engine |
 | Business rule task | Evaluates a DMN decision table from the definition's DMN file |
 | Service task | Runs through a registered connector, synchronously. Uses the `spiffworkflow:serviceTaskOperator` extension. See [Call external services](../how-to/call-external-services.md). |
+| Manual retry extension | Failed Service Tasks and Script Tasks can be retried in the same instance. `m8flow:manualRetries` in `extensionElements` sets a non-negative per-task limit; when absent, the limit is three additional attempts. See [Retry one failed task](../how-to/retry-failed-task.md). |
 | Exclusive gateway | Split and merge |
 | Parallel gateway | Split and join |
 | Exclusive event-based gateway | Races a signal against another signal, a timer, or a modeled message flow from another pool in the same collaboration diagram. The runtime consumes one event and cancels the competing branches. At most one timer catch branch per gateway. |

@@ -17,8 +17,11 @@ revision `m8f_collaboration_01`. The following revisions,
 tenant ownership of an instance's definition and BPMN process. The
 `message_correlation` revision adds external message correlation, and
 `signal_start_progress` records progress for Parallel Multiple Signal Starts.
-The current head, `task_assignment`, adds the task claim timestamp and
-assignment audit details. See
+`conditional_start_watcher` adds conditional starts and `task_retry_attempts`
+stores accepted manual task retry attempts. `m8f_merge_retry_heads` joins
+these branches. The `task_assignment` revision adds claim timestamps and
+assignment audit details. The current head, `merge_task_assignment_retry`,
+joins the assignment and retry migration histories. See
 [Upgrade to 1.0](../how-to/upgrade-to-1.0.md) for existing databases.
 
 Table and column names are part of the compatibility contract, because host
@@ -62,6 +65,7 @@ The library defines the following tables:
 | `json_data` | `JsonDataModel` | Yes | Process and task data payloads, keyed by `(m8f_tenant_id, hash)` |
 | `process_instance_event` | `ProcessInstanceEventModel` | Yes | Event history: `event_type`, `category`, `occurred_at`, the acting user, and optional `assignment` JSON describing a work item, previous and new owners, and the reassignment comment |
 | `process_instance_metadata` | `ProcessInstanceMetadataModel` | Yes | Key and value pairs, including task payload values |
+| `task_retry_attempt` | `TaskRetryAttemptModel` | Yes | Accepted manual retries per task run, including actor, attempt number, timestamps, outcome, request metadata, and failure details |
 | `scheduler_job` | `SchedulerJobModel` | Yes | Due timers, retries, and collaboration messages. [About scheduling](../explanation/scheduling.md#the-scheduler-job-table) lists its columns. |
 | `future_task` | `FutureTaskModel` | Yes | Runtime tasks waiting to run, with `run_at` and `queued_to_run_at` |
 | `conditional_start` | `ConditionalStartModel` | Yes | Conditional start events of each definition. See [Conditional starts and facts](#conditional-starts-and-facts). |

@@ -31,6 +31,7 @@ from m8flow_core.application.commands import (
     ReassignTaskCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
+    RetryFailedTaskCommand,
     RetryProcessInstanceCommand,
     ScheduleProcessInstanceRetryCommand,
     SuspendProcessInstanceCommand,
@@ -74,6 +75,7 @@ PROCESS_SUSPEND_COMMAND = "process.suspend"
 PROCESS_RESUME_COMMAND = "process.resume"
 PROCESS_ERROR_COMMAND = "process.error"
 PROCESS_RETRY_COMMAND = "process.retry"
+TASK_RETRY_COMMAND = "task.retry"
 PROCESS_TERMINATE_COMMAND = "process.terminate"
 
 RESOURCE_TASK = PermissionResourceType.task
@@ -234,6 +236,12 @@ COMMAND_AUTHORIZATION_SPECS: dict[type[object], CommandAuthorizationSpec] = {
         resource_type=RESOURCE_PROCESS_INSTANCE,
         actor_field_name="user_id",
     ),
+    RetryFailedTaskCommand: CommandAuthorizationSpec(
+        command_key=TASK_RETRY_COMMAND,
+        permission=PermissionAction.execute.value,
+        resource_type=RESOURCE_PROCESS_INSTANCE,
+        actor_field_name="user_id",
+    ),
     ScheduleProcessInstanceRetryCommand: CommandAuthorizationSpec(
         command_key=PROCESS_RETRY_COMMAND,
         permission=PermissionAction.execute.value,
@@ -284,6 +292,7 @@ V1_BASIC_ROLE_COMMAND_KEYS: dict[str, tuple[str, ...]] = {
         PROCESS_SUSPEND_COMMAND,
         PROCESS_RESUME_COMMAND,
         PROCESS_RETRY_COMMAND,
+        TASK_RETRY_COMMAND,
         PROCESS_TERMINATE_COMMAND,
     ),
 }

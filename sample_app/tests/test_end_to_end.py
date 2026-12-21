@@ -12,23 +12,25 @@ from pathlib import Path
 
 import pytest
 from flask.testing import FlaskClient
-from sqlalchemy import select
-
 from m8flow_core import api
 from m8flow_core.models.bpmn_process_definition import (
     BpmnProcessDefinitionModel,
 )
-from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.json_data import JsonDataModel
-from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.process_instance import (
+    WORKFLOW_STATE_JSON_DATA_KEY,
+    ProcessInstanceModel,
+)
 from m8flow_core.models.process_instance_event import ProcessInstanceEventModel
 from m8flow_core.models.process_instance_metadata import (
     ProcessInstanceMetadataModel,
 )
 from m8flow_core.models.scheduler_job import SchedulerJobModel
-from m8flow_core.models.process_instance import WORKFLOW_STATE_JSON_DATA_KEY
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
+from m8flow_core.models.work_item import WorkItemModel
+from sqlalchemy import select
+
 from m8flow_sample_app.app import create_app
 from m8flow_sample_app.db import session_scope
 from m8flow_sample_app.models import SecretModel
@@ -438,7 +440,6 @@ def test_low_value_request_skips_finance_review(
         process_instance = db_session.get(ProcessInstanceModel, process_instance_id)
         assert process_instance is not None
         assert process_instance.status == "complete"
-
         metadata_map = {
             row.key: row.value
             for row in db_session.scalars(
@@ -471,6 +472,159 @@ def test_low_value_request_skips_finance_review(
         captured_smtp_requests[0].parameters["email_body"]
         == captured_smtp_requests[0].parameters["email_body_html"]
     )
+
+
+def test_script_failure_after_task_completion_is_committed_and_retryable(
+    app_client: FlaskClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    tenant, admin, _, _, reviewer, _ = _load_seeded_users()
+    source = """<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:m8flow="urn:m8flow:bpmn:extensions">
+      <bpmn:process id="sample_retry_after_review" isExecutable="true">
+        <bpmn:laneSet><bpmn:lane id="reviewLane" name="Review">
+          <bpmn:flowNodeRef>review</bpmn:flowNodeRef>
+        </bpmn:lane></bpmn:laneSet>
+        <bpmn:startEvent id="start"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review"/>
+        <bpmn:userTask id="review" name="Review"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="script"/>
+        <bpmn:scriptTask id="script"><bpmn:extensionElements>
+          <m8flow:manualRetries>1</m8flow:manualRetries>
+        </bpmn:extensionElements>
+          <bpmn:script>script_succeeded = True</bpmn:script>
+        </bpmn:scriptTask>
+        <bpmn:sequenceFlow id="f3" sourceRef="script" targetRef="end"/>
+        <bpmn:endEvent id="end"/>
+      </bpmn:process>
+    </bpmn:definitions>"""
+    with session_scope() as db_session:
+        definition = api.execute_command(
+            db_session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier="sample-retry-after-review",
+                user_id=admin.id,
+                source_bpmn_xml=source,
+                properties_json={"lane_owners": {"Review": [reviewer.username]}},
+            ),
+        )
+        instance = api.execute_command(
+            db_session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=admin.id,
+            ),
+        )
+        instance_id = instance.id
+
+    _login(app_client, tenant_id=tenant.id, user_id=reviewer.id)
+    review_id = _task_id_for_title(tenant.id, "Review")
+    app_client.post(f"/tasks/{review_id}/claim", follow_redirects=True)
+
+    original_execute = PythonScriptEngine.execute
+    calls = 0
+
+    def fail_once(script_engine, task, script, external_context=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise script_engine.create_task_exec_exception(
+                task, script, RuntimeError("sample downstream script failed")
+            )
+        return original_execute(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_once)
+    response = app_client.post(
+        f"/tasks/{review_id}/complete",
+        data={"task_payload_json": "{}"},
+        follow_redirects=True,
+    )
+    assert "sample downstream script failed" in response.get_data(as_text=True)
+
+    with session_scope() as db_session:
+        instance = api.execute_query(
+            db_session,
+            api.GetProcessInstanceQuery(
+                tenant_id=tenant.id, process_instance_id=instance_id
+            ),
+        )
+        events = api.execute_query(
+            db_session,
+            api.GetProcessInstanceEventsQuery(
+                tenant_id=tenant.id, process_instance_id=instance_id
+            ),
+        )
+        pending = api.execute_query(
+            db_session,
+            api.GetPendingTasksQuery(tenant_id=tenant.id, user_id=reviewer.id),
+        )
+        assert instance.status == api.ProcessInstanceStatus.error
+        assert pending == []
+        assert [event.event_type for event in events][-3:] == [
+            api.TaskEventType.task_completed.value,
+            api.TaskEventType.task_failed.value,
+            api.ProcessLifecycleEventType.process_instance_error.value,
+        ]
+        task_run_id = next(
+            event.task_guid
+            for event in events
+            if event.event_type == api.TaskEventType.task_failed.value
+        )
+        assert task_run_id is not None
+
+    reviewer_detail = app_client.get(f"/process-instances/{instance_id}")
+    assert "Retry failed task" not in reviewer_detail.get_data(as_text=True)
+    denied_retry = app_client.post(
+        f"/process-instances/{instance_id}/retry-task",
+        data={"task_run_id": task_run_id},
+        follow_redirects=True,
+    )
+    assert "not authorized for task.retry" in denied_retry.get_data(as_text=True)
+
+    _login(app_client, tenant_id=tenant.id, user_id=admin.id)
+    from m8flow_sample_app.views import process_instances
+
+    with monkeypatch.context() as patch_context:
+        patch_context.setattr(
+            process_instances,
+            "get_task_retry_availability",
+            lambda *_args, **_kwargs: api.TaskRetryAvailability(
+                available=False,
+                reason=api.TaskRetryUnavailableReason.multiple_failed_runs,
+            ),
+        )
+        unavailable_response = app_client.get(f"/process-instances/{instance_id}")
+        assert "Manual retry unavailable" in unavailable_response.get_data(as_text=True)
+        assert "exactly one task run is failed" in unavailable_response.get_data(
+            as_text=True
+        )
+
+    detail_response = app_client.get(f"/process-instances/{instance_id}")
+    assert "Retry failed task" in detail_response.get_data(as_text=True)
+    retry_response = app_client.post(
+        f"/process-instances/{instance_id}/retry-task",
+        data={"task_run_id": task_run_id},
+        follow_redirects=True,
+    )
+    assert "Failed task retry completed." in retry_response.get_data(as_text=True)
+    with session_scope() as db_session:
+        retried = api.execute_query(
+            db_session,
+            api.GetProcessInstanceQuery(
+                tenant_id=tenant.id,
+                process_instance_id=instance_id,
+            ),
+        )
+        assert retried.status == api.ProcessInstanceStatus.complete
+    completed_detail = app_client.get(f"/process-instances/{instance_id}")
+    completed_html = completed_detail.get_data(as_text=True)
+    assert "Manual retry attempts:</strong> 1 of 1 used; 0 remaining" in completed_html
+    assert "<td>succeeded</td>" in completed_html
+    assert calls == 2
 
 
 def test_demo_definition_deploys_with_finance_threshold_dmn(

@@ -27,7 +27,8 @@ from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
-from m8flow_core.services.workflow_runtime import _restore_workflow
+from m8flow_core.services.manual_task_retries import MANUAL_RETRY_CHECKPOINT_KEY
+from m8flow_core.services.workflow_runtime import _restore_workflow, runtime_tasks
 
 _NS = (
     'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
@@ -189,6 +190,10 @@ def _assert_caught(process_instance: ProcessInstanceModel) -> dict[str, object]:
     workflow = _restore_workflow(process_instance.workflow_state_json)
     assert workflow.data.get("error_caught") is True
     assert "normal_path" not in workflow.data
+    assert not any(
+        MANUAL_RETRY_CHECKPOINT_KEY in task.internal_data
+        for task in runtime_tasks(workflow)
+    )
     work = [t for t in workflow.get_tasks() if t.task_spec.name == "Work"]
     assert [t.state for t in work] == [TaskState.CANCELLED]
     return workflow.data
@@ -271,9 +276,7 @@ def test_connector_error_code_without_catcher_stays_a_service_task_failure(
 def test_script_failure_at_start_saves_a_snapshot_of_the_failed_task(
     engine, session: Session
 ) -> None:
-    """Core moves an instance to Error for a service-task failure at start, but
-    a failing script left nothing behind: no workflow state, so no diagram of
-    where it failed. The snapshot is saved; the status is the host's call."""
+    """An uncaught script failure at start persists both error and task state."""
     if engine.dialect.name == "sqlite":
         pytest.xfail(
             "SQLite cannot reliably validate autonomous failure-state "
@@ -284,7 +287,7 @@ def test_script_failure_at_start_saves_a_snapshot_of_the_failed_task(
 
     session.expire_all()
     instance = session.scalars(select(ProcessInstanceModel)).one()
-    assert instance.status == api.ProcessInstanceStatus.not_started
+    assert instance.status == api.ProcessInstanceStatus.error
     assert instance.workflow_state_json is not None
     workflow = _restore_workflow(instance.workflow_state_json)
     work = [t for t in workflow.get_tasks() if t.task_spec.name == "Work"]

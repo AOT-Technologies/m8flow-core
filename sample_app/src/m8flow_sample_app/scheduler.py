@@ -10,10 +10,10 @@ import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from sqlalchemy import Engine
-
 from m8flow_core import api
 from m8flow_core.errors import BpmnCoreError
+from sqlalchemy import Engine
+
 from m8flow_sample_app import service_tasks as sample_app_service_tasks
 from m8flow_sample_app.db import build_engine, session_scope
 

@@ -83,6 +83,15 @@ Applications should continue polling until this backlog drains. The library
 does not currently report schedule lateness or backlog metrics; see
 [limitations](../reference/limitations.md#operations-and-observability).
 
+An overdue recurring cron timer inside a running process fires once, then
+calculates its next boundary from the current time. This applies to
+intermediate catches, boundary timers, and event-subprocess timer starts, so
+missed boundaries are skipped instead of replayed after a long outage.
+Top-level timer-start catch-up follows the separate cadence policy described
+above.
+ISO 8601 cycle timers (`R/...`) inside running processes do not follow this
+policy yet: each missed interval still fires in the same workflow transaction.
+
 ## Deliver collaboration messages
 
 Apply `alembic upgrade head` before starting the updated runtime and scheduler
@@ -109,6 +118,14 @@ several failed.
 Because your application owns the transaction, decide whether to commit the
 jobs that succeeded or roll back the whole batch. With `engine.begin()`, as in
 the preceding example, an escaping error rolls back the batch.
+
+For eligible workflows, a failed task reached during a timer wake can save its
+error state in a separate recovery transaction. Other workflows keep that
+state in the scheduler transaction. Commit after handling the scheduler error
+to retain the failure and retire the timer job; rolling back restores the
+waiting workflow and due job, so the same occurrence can run again. See
+[the failure transaction rule](../explanation/service-task-execution.md#the-failure-transaction-rule)
+for the eligibility rules.
 
 ## Schedule a retry for a failed process instance
 
@@ -142,6 +159,9 @@ its terminated tasks as `READY`, records a `process_instance_retried` event,
 and deletes the job. If the error came from a service task, the library
 reruns that service task straight away. If the instance has left `error` by
 the time the job is due, the library deletes the job without retrying.
+For an isolated failed Script Task, use `RetryFailedTaskCommand` with its
+task-run ID; direct and scheduled process retries reject that path before
+reopening the instance or creating a retry job.
 
 ## Run the scheduler from Celery
 

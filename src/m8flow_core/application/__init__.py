@@ -21,6 +21,7 @@ from m8flow_core.application.commands import (
     ReassignTaskCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
+    RetryFailedTaskCommand,
     RetryProcessInstanceCommand,
     RunSignalDeliveriesCommand,
     ScheduleProcessInstanceRetryCommand,
@@ -37,11 +38,15 @@ from m8flow_core.application.queries import (
     GetProcessInstanceMetadataQuery,
     GetProcessInstanceQuery,
     GetSignalPublicationQuery,
+    GetTaskRetryAvailabilityQuery,
     ListErrorProcessInstancesQuery,
     ListProcessInstancesQuery,
     ListSignalDeliveriesQuery,
     ListSuspendedProcessInstancesQuery,
     ListTerminatedProcessInstancesQuery,
+    TaskRetryAttemptSummary,
+    TaskRetryAvailability,
+    TaskRetryUnavailableReason,
 )
 
 if TYPE_CHECKING:
@@ -56,6 +61,10 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "GetTaskRetryAvailabilityQuery",
+    "TaskRetryAvailability",
+    "TaskRetryAttemptSummary",
+    "TaskRetryUnavailableReason",
     "CorrelateMessageCommand",
     "PublishSignalCommand",
     "RunSignalDeliveriesCommand",
@@ -83,6 +92,7 @@ __all__ = [
     "RecordProcessInstanceEventCommand",
     "ResumeProcessInstanceCommand",
     "RetryProcessInstanceCommand",
+    "RetryFailedTaskCommand",
     "ScheduleProcessInstanceRetryCommand",
     "SuspendProcessInstanceCommand",
     "TerminateProcessInstanceCommand",

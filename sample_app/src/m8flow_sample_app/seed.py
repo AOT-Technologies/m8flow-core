@@ -8,9 +8,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
-
 from m8flow_core.models import Base
 from m8flow_core.models.tenant import M8flowTenantModel, TenantStatus
 from m8flow_core.models.user import UserModel
@@ -20,6 +17,9 @@ from m8flow_core.utils.keycloak import (
     ProvisionedKeycloakSharedRealmContext,
     ensure_shared_realm_organizations_and_users,
 )
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
 from m8flow_sample_app.models import ALL_METADATA, SecretModel
 from m8flow_sample_app.shared_m8flow import SharedM8flowAuditContext
 

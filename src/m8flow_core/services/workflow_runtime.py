@@ -11,8 +11,8 @@ import json
 import logging
 import math
 from collections.abc import Mapping, MutableMapping, Sequence
-from datetime import UTC, datetime
-from typing import Any, NoReturn
+from datetime import UTC, datetime, timedelta
+from typing import Any, NoReturn, cast
 from uuid import UUID, uuid4
 
 from defusedxml import ElementTree
@@ -36,7 +36,7 @@ from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 from SpiffWorkflow.task import Task
-from SpiffWorkflow.util.task import TaskState
+from SpiffWorkflow.util.task import TaskFilter, TaskState
 from sqlalchemy import delete, exists, select
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
@@ -76,6 +76,7 @@ from m8flow_core.models.scheduler_job import (
 from m8flow_core.models.task import M8F_TERMINATED_TASK_STATE, TaskModel
 from m8flow_core.models.task_definition import TaskDefinitionModel
 from m8flow_core.models.work_item import WorkItemModel
+from m8flow_core.services import cron_timers
 from m8flow_core.services.authorization import (
     PROCESS_START_COMMAND,
     require_command_authorization,
@@ -110,6 +111,10 @@ from m8flow_core.services.event_subprocess_runtime import (
 )
 from m8flow_core.services.lane_assignment import (
     assign_work_item_potential_owners,
+)
+from m8flow_core.services.manual_task_retries import (
+    MANUAL_RETRY_CHECKPOINT_KEY,
+    manual_retry_task_limits,
 )
 from m8flow_core.services.message_model import read_message_catches
 from m8flow_core.services.message_registry import (
@@ -180,6 +185,9 @@ from m8flow_core.services.workflow_state import (
     _serialize_runtime_workflow as _serialize_runtime_workflow,
 )
 from m8flow_core.services.workflow_state import (
+    _serialize_task_retry_checkpoint as _serialize_task_retry_checkpoint,
+)
+from m8flow_core.services.workflow_state import (
     _serialize_workflow_dict as _serialize_workflow_dict,
 )
 from m8flow_core.services.workflow_state import (
@@ -187,8 +195,6 @@ from m8flow_core.services.workflow_state import (
 )
 
 logger = logging.getLogger(__name__)
-
-_FORCED_DUE_TIMER_EVENT_VALUE = "1970-01-01T00:00:00+00:00"
 
 
 def initialize_process_instance_workflow(
@@ -273,20 +279,15 @@ def initialize_process_instance_workflow(
             occurred_at=occurred_at,
             autonomous_failure_state_persistence=True,
         )
-    except WorkflowTaskException:
-        # A failing script left the new instance with no workflow state, so no
-        # record of where it failed. Save that snapshot, as a service-task
-        # failure does, but leave the status to the host, which handles script
-        # failures itself.
-        if _failure_state_may_use_independent_session(process_instance, workflow):
-            _persist_service_task_failure_state_in_independent_session(
-                session,
-                tenant_id=tenant_id,
-                process_instance_id=process_instance.id,
-                workflow=workflow,
-                occurred_at=occurred_at,
-                transition_to_error=False,
-            )
+    except WorkflowTaskException as exc:
+        _transition_failed_workflow_task_if_needed(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            exc=exc,
+        )
         raise
 
     return _finalize_initialized_process_instance_workflow(
@@ -493,6 +494,7 @@ def _initialize_process_instance_from_timer_start_definition(
             forced_due = _force_waiting_timer_start_task_due(
                 workflow,
                 timer_start_task_spec_name=timer_start_task_spec_name,
+                due_at=occurred_at,
             )
             for tree in execution_workflows(workflow):
                 tree.refresh_timers()
@@ -523,6 +525,7 @@ def _initialize_process_instance_from_timer_start_definition(
             forced_due = _force_waiting_timer_start_task_due(
                 workflow,
                 timer_start_task_spec_name=timer_start_task_spec_name,
+                due_at=occurred_at,
             )
             if forced_due:
                 for tree in execution_workflows(workflow):
@@ -537,14 +540,13 @@ def _initialize_process_instance_from_timer_start_definition(
                         autonomous_failure_state_persistence=False,
                     )
     except WorkflowTaskException as exc:
-        failed_task = _failed_task(workflow, exc)
-        _transition_process_instance_to_error_for_failed_workflow_task(
+        _transition_failed_workflow_task_if_needed(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
-            failed_task_guid=(str(failed_task.id) if failed_task is not None else None),
+            exc=exc,
         )
         return process_instance
     return _finalize_initialized_process_instance_workflow(
@@ -641,6 +643,7 @@ def _start_collaboration_participant(
         workflow,
         start_event_id=start_event_id,
         timer_start=timer_start,
+        due_at=occurred_at,
         message_payload=message_payload,
         conditional_data=conditional_data,
     )
@@ -666,14 +669,13 @@ def _start_collaboration_participant(
     except WorkflowTaskException as exc:
         if not timer_start and conditional_data is None:
             raise
-        failed_task = _failed_task(workflow, exc)
-        _transition_process_instance_to_error_for_failed_workflow_task(
+        _transition_failed_workflow_task_if_needed(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
-            failed_task_guid=(str(failed_task.id) if failed_task is not None else None),
+            exc=exc,
         )
         return process_instance
     return _finalize_initialized_process_instance_workflow(
@@ -762,6 +764,7 @@ def _activate_collaboration_start(
     *,
     start_event_id: str | None,
     timer_start: bool,
+    due_at: datetime,
     message_payload: dict[str, Any] | None = None,
     conditional_data: Mapping[str, Any] | None = None,
 ) -> None:
@@ -812,7 +815,9 @@ def _activate_collaboration_start(
             )
     elif timer_start and task.state == TaskState.WAITING:
         task.internal_data["event_value"] = _forced_due_timer_event_value(
-            task.internal_data.get("event_value")
+            task.internal_data.get("event_value"),
+            due_at=due_at,
+            timer_start_occurrence=True,
         )
         task.task_spec._update(task)
     elif start_event_id is not None and not timer_start:
@@ -988,14 +993,13 @@ def _initialize_process_instance_from_conditional_start(
             occurred_at=occurred_at,
         )
     except WorkflowTaskException as exc:
-        failed_task = _failed_task(workflow, exc)
-        _transition_process_instance_to_error_for_failed_workflow_task(
+        _transition_failed_workflow_task_if_needed(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
-            failed_task_guid=(str(failed_task.id) if failed_task is not None else None),
+            exc=exc,
         )
         return process_instance
     except (ServiceTaskExecutionError, CompensationExecutionError):
@@ -1102,13 +1106,27 @@ def advance_process_instance_workflow(
             failed_task_guid=str(completed_task.id),
         )
         raise
-    _run_workflow_with_service_task_failure_handling(
-        session,
-        tenant_id=tenant_id,
-        process_instance=process_instance,
-        workflow=workflow,
-        occurred_at=occurred_at,
-    )
+    try:
+        _run_workflow_with_service_task_failure_handling(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+        )
+    except WorkflowTaskException as exc:
+        # Unlike initialization, a normal task advance has no outer recovery
+        # handler. Persist script failures here so the failed run and its retry
+        # checkpoint survive the exception returned to the caller.
+        _transition_failed_workflow_task_if_needed(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            exc=exc,
+        )
+        raise
 
     _persist_workflow_state(
         session,
@@ -1158,6 +1176,7 @@ def _prepare_process_instance_from_definition(
         for tag in (
             "signalEventDefinition",
             "messageEventDefinition",
+            "receiveTask",
             "dataStore",
             "callActivity",
         )
@@ -1621,7 +1640,8 @@ def _refresh_waiting_process_instance_workflow(
                 value = _waiting_timer_event_value(task)
                 if _timer_event_run_at_in_seconds(value) <= timestamp.timestamp():
                     task.internal_data["event_value"] = _forced_due_timer_event_value(
-                        value
+                        value,
+                        due_at=_timer_event_due_at(value),
                     )
     for tree in execution_workflows(workflow):
         tree.refresh_timers()
@@ -1747,10 +1767,28 @@ def _run_workflow_with_service_task_failure_handling(
     bind_signal_runtime(session, process_instance, workflow, occurred_at)
     bind_fact_runtime(session, process_instance, workflow, occurred_at)
     try:
+        source_bpmn = (
+            process_instance.bpmn_process_definition.source_bpmn_xml
+            if process_instance.bpmn_process_definition is not None
+            else None
+        )
+        retry_limits = (
+            manual_retry_task_limits(source_bpmn) if source_bpmn is not None else {}
+        )
+        retry_limits_by_scope = getattr(
+            workflow, "_m8f_manual_retry_limits_by_scope", {}
+        )
         if comp := coordinator(workflow):
-            comp.run()
+            comp.run(
+                retry_limits=retry_limits,
+                checkpoint_factory=_serialize_task_retry_checkpoint,
+            )
         else:
-            _run_all_catching_bpmn_errors(workflow)
+            _run_all_catching_bpmn_errors(
+                workflow,
+                retry_limits,
+                retry_limits_by_scope=retry_limits_by_scope,
+            )
     except (
         ServiceTaskExecutionError,
         CompensationExecutionError,
@@ -1760,7 +1798,7 @@ def _run_workflow_with_service_task_failure_handling(
         if (
             autonomous_failure_state_persistence
             and _failure_state_may_use_independent_session(process_instance, workflow)
-            and _persist_service_task_failure_state_in_independent_session(
+            and _persist_workflow_task_failure_state_in_independent_session(
                 session,
                 tenant_id=tenant_id,
                 process_instance_id=process_instance.id,
@@ -1783,36 +1821,117 @@ def _run_workflow_with_service_task_failure_handling(
             exc.compensation_recovery_flushed = True
         raise
     except WorkflowTaskException as exc:
-        if has_managed_messages(workflow) or has_data_stores(workflow):
-            _transition_process_instance_to_error_for_failed_workflow_task(
+        failed_task = _failed_task(workflow, exc)
+        failed_task_guid = (
+            str(failed_task.id)
+            if failed_task is not None and failed_task.state == TaskState.ERROR
+            else None
+        )
+        if (
+            autonomous_failure_state_persistence
+            and _failure_state_may_use_independent_session(process_instance, workflow)
+            and _persist_workflow_task_failure_state_in_independent_session(
                 session,
                 tenant_id=tenant_id,
-                process_instance=process_instance,
+                process_instance_id=process_instance.id,
                 workflow=workflow,
                 occurred_at=occurred_at,
-                failed_task_guid=str(exc.task.id),
+                failed_task_guid=failed_task_guid,
             )
+        ):
+            raise
+        _transition_process_instance_to_error_for_failed_workflow_task(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            failed_task_guid=failed_task_guid,
+        )
         raise
 
 
-def _run_all_catching_bpmn_errors(workflow: BpmnWorkflow) -> None:
+def _run_all_catching_bpmn_errors(
+    workflow: BpmnWorkflow,
+    retry_limits: Mapping[str, int] | None = None,
+    *,
+    retry_limits_by_scope: Mapping[str, Mapping[str, int]] | None = None,
+) -> None:
     """Run the workflow, handing BPMN errors raised by task code to a catcher.
 
     A script's ``BpmnError`` or a connector's coded ``ServiceTaskExecutionError``
     goes to the nearest waiting error boundary that matches its code.
     Any other failure, or one with no catcher, propagates unchanged.
     """
-    while True:
+    original_run_next = workflow.run_next
+
+    def run_next_with_retry_checkpoint(
+        use_last_task: bool = True, halt_on_manual: bool = True
+    ) -> bool | None:
+        first_task = (
+            workflow.last_task
+            if use_last_task and workflow.last_task is not None
+            else workflow.task_tree
+        )
+        task_filter = TaskFilter(
+            state=TaskState.READY,
+            manual=False if halt_on_manual else None,
+        )
+        task = workflow.get_next_task(first_task, task_filter=task_filter)
+        if task is None and use_last_task:
+            task = workflow.get_next_task(workflow.task_tree, task_filter=task_filter)
+        task_bpmn_id = getattr(task.task_spec, "bpmn_id", None) if task else None
+        if task is not None:
+            # A process-level retry can re-run a task that still carries the
+            # checkpoint from its earlier failure. Drop it before serializing
+            # the next pre-run image to prevent recursive snapshot growth.
+            task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+        scoped_limits = (
+            retry_limits_by_scope.get(task.workflow.spec.name)
+            if task is not None and retry_limits_by_scope is not None
+            else None
+        )
+        task_retry_limit = (
+            scoped_limits.get(task_bpmn_id, 0)
+            if scoped_limits is not None and isinstance(task_bpmn_id, str)
+            else retry_limits.get(task_bpmn_id, 0)
+            if retry_limits is not None and isinstance(task_bpmn_id, str)
+            else 0
+        )
+        checkpoint = (
+            _serialize_task_retry_checkpoint(task)
+            if task is not None
+            and isinstance(task_bpmn_id, str)
+            and task_retry_limit > 0
+            else None
+        )
+        if task is None:
+            workflow.update_waiting_tasks()
+            return None
         try:
-            workflow.run_all(halt_on_manual=True)
-        except Exception as exc:
-            if not _throw_bpmn_error_from_task_code(workflow, exc):
-                raise
-            continue
-        # Conditions are checked between runs; an event subprocess that starts
-        # or is withdrawn needs another run.
-        if not advance_event_subprocesses(workflow):
-            return
+            return cast(bool | None, task.run())
+        except Exception:
+            if checkpoint is not None:
+                task.internal_data[MANUAL_RETRY_CHECKPOINT_KEY] = checkpoint
+            raise
+
+    setattr(  # noqa: B010 - temporary per-run wrapper captures task checkpoints
+        workflow, "run_next", run_next_with_retry_checkpoint
+    )
+    try:
+        while True:
+            try:
+                workflow.run_all(halt_on_manual=True)
+            except Exception as exc:
+                if not _throw_bpmn_error_from_task_code(workflow, exc):
+                    raise
+                continue
+            # Conditions are checked between runs; an event subprocess that starts
+            # or is withdrawn needs another run.
+            if not advance_event_subprocesses(workflow):
+                return
+    finally:
+        setattr(workflow, "run_next", original_run_next)  # noqa: B010
 
 
 def _throw_bpmn_error_from_task_code(workflow: BpmnWorkflow, exc: Exception) -> bool:
@@ -1832,6 +1951,7 @@ def _throw_bpmn_error_from_task_code(workflow: BpmnWorkflow, exc: Exception) -> 
     catcher = _nearest_error_catcher(failed, code)
     if catcher is None:
         return False
+    failed.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
     # Spiff marked the task ERROR. Put it back to running so the interrupting
     # boundary cancels it, as it would any activity it interrupts.
     failed._set_state(TaskState.STARTED)
@@ -1895,14 +2015,14 @@ def _nearest_error_catcher(failed: Any, code: str) -> Any:
     return None
 
 
-def _persist_service_task_failure_state_in_independent_session(
+def _persist_workflow_task_failure_state_in_independent_session(
     session: Session,
     *,
     tenant_id: str,
     process_instance_id: int,
     workflow: BpmnWorkflow,
     occurred_at: datetime,
-    transition_to_error: bool = True,
+    failed_task_guid: str | None = None,
 ) -> bool:
     engine = _session_engine(session)
     if engine is None:
@@ -1924,19 +2044,15 @@ def _persist_service_task_failure_state_in_independent_session(
             autonomous_session.rollback()
             return False
 
-        if transition_to_error:
-            _transition_process_instance_to_error_for_failed_workflow_task(
-                autonomous_session,
-                tenant_id=tenant_id,
-                process_instance=process_instance,
-                workflow=workflow,
-                occurred_at=occurred_at,
-                recovery_only=True,
-            )
-        else:
-            _persist_workflow_recovery_state(
-                autonomous_session, process_instance, workflow
-            )
+        _transition_process_instance_to_error_for_failed_workflow_task(
+            autonomous_session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            failed_task_guid=failed_task_guid,
+            recovery_only=True,
+        )
         autonomous_session.commit()
         return True
     except Exception:
@@ -1965,11 +2081,11 @@ def _transition_process_instance_to_error_for_failed_workflow_task(
     failed_task_guid: str | None = None,
     recovery_only: bool = False,
 ) -> None:
-    errored_service_tasks = _errored_service_tasks(workflow)
-    if has_data_stores(workflow):
-        errored_service_tasks = runtime_tasks(workflow, state=TaskState.ERROR)
-    if failed_task_guid is None and errored_service_tasks:
-        failed_task_guid = str(errored_service_tasks[0].id)
+    errored_tasks = _errored_service_tasks(workflow)
+    if has_data_stores(workflow) or coordinator(workflow) is not None:
+        errored_tasks = runtime_tasks(workflow, state=TaskState.ERROR)
+    if failed_task_guid is None and errored_tasks:
+        failed_task_guid = str(errored_tasks[0].id)
 
     if recovery_only:
         _persist_workflow_recovery_state(
@@ -2027,6 +2143,33 @@ def _errored_service_tasks(workflow: BpmnWorkflow) -> list[Task]:
         for task in runtime_tasks(workflow, state=TaskState.ERROR)
         if type(getattr(task, "task_spec", object())).__name__ == "ServiceTask"
     ]
+
+
+def _transition_failed_workflow_task_if_needed(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance: ProcessInstanceModel,
+    workflow: BpmnWorkflow,
+    occurred_at: datetime,
+    exc: WorkflowTaskException,
+) -> None:
+    if process_instance.status == ProcessInstanceStatus.error.value:
+        return
+    failed_task = _failed_task(workflow, exc)
+    failed_task_guid = (
+        str(failed_task.id)
+        if failed_task is not None and failed_task.state == TaskState.ERROR
+        else None
+    )
+    _transition_process_instance_to_error_for_failed_workflow_task(
+        session,
+        tenant_id=tenant_id,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+        failed_task_guid=failed_task_guid,
+    )
 
 
 def _require_source_bpmn_xml(process_definition: BpmnProcessDefinitionModel) -> str:
@@ -2440,6 +2583,9 @@ def _sync_serialized_task_specs(
             )
             persisted_payload = dict(task_spec_payload)
             persisted_payload["__m8f_task_identifier"] = task_identifier
+            scope_identifier = task_identifier_prefix or serialized_spec.get("name")
+            if isinstance(scope_identifier, str):
+                persisted_payload["__m8f_retry_scope"] = scope_identifier
             _upsert_task_definition_from_payload(
                 session,
                 tenant_id=tenant_id,
@@ -3460,6 +3606,7 @@ def _force_waiting_timer_start_task_due(
     workflow: BpmnWorkflow,
     *,
     timer_start_task_spec_name: str,
+    due_at: datetime,
 ) -> bool:
     if _workflow_has_progressed_past_timer_start(workflow):
         return False
@@ -3484,7 +3631,9 @@ def _force_waiting_timer_start_task_due(
         if not isinstance(internal_data, MutableMapping):
             raise ValidationError("Waiting timer start task is missing internal data")
         internal_data["event_value"] = _forced_due_timer_event_value(
-            internal_data.get("event_value")
+            internal_data.get("event_value"),
+            due_at=due_at,
+            timer_start_occurrence=True,
         )
         return True
 
@@ -3507,12 +3656,22 @@ def _workflow_has_progressed_past_timer_start(
     )
 
 
-def _forced_due_timer_event_value(event_value: object) -> str | dict[str, Any]:
+def _forced_due_timer_event_value(
+    event_value: object,
+    *,
+    due_at: datetime,
+    timer_start_occurrence: bool = False,
+) -> str | dict[str, Any]:
+    # Keep forced timers just in the past so cycle_complete sees them as due.
+    forced_current_time = cron_timers.utc_now() - timedelta(seconds=1)
+    forced_due_at = min(due_at, forced_current_time).isoformat()
     if isinstance(event_value, str):
-        return _FORCED_DUE_TIMER_EVENT_VALUE
+        return forced_due_at
     if isinstance(event_value, Mapping):
         forced_value = dict(event_value)
-        forced_value["next"] = _FORCED_DUE_TIMER_EVENT_VALUE
+        forced_value["next"] = forced_due_at
+        if timer_start_occurrence and isinstance(forced_value.get("cron"), str):
+            forced_value["timer_start_occurrence_once"] = True
         return forced_value
     raise ValidationError("Waiting timer task is missing its event_value")
 
@@ -3531,6 +3690,10 @@ def _waiting_timer_event_value(task: Task) -> str | dict[str, Any]:
 
 
 def _timer_event_run_at_in_seconds(event_value: str | Mapping[str, Any]) -> int:
+    return math.ceil(_timer_event_due_at(event_value).timestamp())
+
+
+def _timer_event_due_at(event_value: str | Mapping[str, Any]) -> datetime:
     if isinstance(event_value, Mapping):
         next_value = event_value.get("next")
         if not isinstance(next_value, str) or not next_value:
@@ -3542,7 +3705,7 @@ def _timer_event_run_at_in_seconds(event_value: str | Mapping[str, Any]) -> int:
     due_at = datetime.fromisoformat(event_value)
     if due_at.tzinfo is None:
         due_at = due_at.replace(tzinfo=UTC)
-    return math.ceil(due_at.timestamp())
+    return due_at
 
 
 def _get_ready_work_items(

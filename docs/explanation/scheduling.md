@@ -156,9 +156,14 @@ day-of-month, month, and day-of-week—with an optional seventh year field. For
 example, `0 0/1 * * * ?` fires at the start of every minute. Cron timers use
 UTC on every worker, regardless of the host's local timezone. UTC has no
 daylight-saving transitions, so cron schedules do not shift at DST boundaries.
-When polling is delayed, each occurrence is calculated from the prior
-scheduled fire time; missed occurrences are caught up on later polls rather
-than moving the cadence to the poll time.
+For cron timer-start schedules, each occurrence is calculated from the prior
+scheduled fire time; missed starts are caught up on later polls rather than
+moving the cadence to the poll time. A recurring cron timer inside a running
+process—an intermediate catch, boundary timer, or event-subprocess timer
+start—that becomes overdue fires once. Its next boundary is calculated from
+the current time, so downtime does not replay missed occurrences in one
+workflow transaction. Top-level timer starts keep their separate catch-up
+policy.
 
 ### Intermediate and boundary timer lifecycle
 
@@ -188,6 +193,13 @@ separate retry engine. `ScheduleProcessInstanceRetryCommand` writes one
 `process_retry` job per instance, with
 `payload_json = {"requested_by_user_id": ..., "scheduled_at": ...}`,
 where `scheduled_at` is an ISO 8601 string.
+
+Scheduling uses the same restart capability check as an immediate process
+retry. An isolated failed Script Task in a workflow without Data Stores or
+managed messages is rejected before a job is written; retry that task with
+`RetryFailedTaskCommand`. A legacy job for this unsupported path is removed
+when due, leaving the instance in `error` instead of repeatedly failing the
+scheduler.
 
 When the job is due, the runner does the following:
 

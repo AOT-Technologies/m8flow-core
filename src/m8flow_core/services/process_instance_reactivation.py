@@ -34,6 +34,9 @@ from m8flow_core.services.process_instances import (
     _resolve_timestamp,
     record_process_instance_event,
 )
+from m8flow_core.services.process_retry_validation import (
+    reject_unhandled_script_task_retry,
+)
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_runtime import (
     refresh_resumed_instance_runtime,
@@ -132,6 +135,7 @@ def retry_process_instance(
     )
     if process_instance.status != ProcessInstanceStatus.error.value:
         raise InvalidStateError("Only errored process instances can be retried")
+    reject_unhandled_script_task_retry(process_instance)
 
     occurred_at = _resolve_timestamp(retried_at)
     process_instance.status = ProcessInstanceStatus.running.value

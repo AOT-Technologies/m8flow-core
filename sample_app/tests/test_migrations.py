@@ -11,18 +11,18 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from m8flow_sample_app.db import build_alembic_config, build_engine, run_migrations
-from m8flow_sample_app.models import SecretModel
-from m8flow_sample_app.settings import get_settings
-from sqlalchemy import create_engine, inspect, text
-from sqlalchemy.orm import Session
-
 from m8flow_core.models import (
     Base,
     M8flowTenantModel,
     SignalPublicationModel,
     UserModel,
 )
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import Session
+
+from m8flow_sample_app.db import build_alembic_config, build_engine, run_migrations
+from m8flow_sample_app.models import SecretModel
+from m8flow_sample_app.settings import get_settings
 
 SIGNAL_TABLES = {
     "signal_registry_state",
@@ -35,7 +35,7 @@ COMPENSATION_TABLES = {"compensation_scope", "compensation_run", "compensation_r
 COLLABORATION_REVISION = "20261112_0005"
 COLLABORATION_INDEX = "ix_process_instance_collaboration_lookup"
 COLLABORATION_FK = "fk_process_instance_definition_tenant"
-HEAD_REVISION = "20261216_0010"
+HEAD_REVISION = "20261221_0011"
 PROCESS_TENANT_INDEX = "m8f_bpmn_process_tenant_id_key"
 PROCESS_TENANT_FK = "fk_process_instance_process_tenant"
 PARENT_INDEXES = {
@@ -120,6 +120,22 @@ def test_upgrade_from_message_revision_adds_signal_start_progress(migration_data
     assert inspect(engine).has_table("signal_delivery")
     command.upgrade(config, "head")
     assert_signal_schema(engine)
+
+
+def test_upgrade_from_conditional_start_revision_adds_task_retry_attempt(
+    migration_database,
+):
+    engine, config = migration_database
+    command.upgrade(config, "20261215_0009")
+    assert not inspect(engine).has_table("task_retry_attempt")
+
+    command.upgrade(config, "head")
+    assert inspect(engine).has_table("task_retry_attempt")
+
+    command.downgrade(config, "20261215_0009")
+    assert not inspect(engine).has_table("task_retry_attempt")
+    command.upgrade(config, "head")
+    assert inspect(engine).has_table("task_retry_attempt")
 
 
 def test_upgrade_existing_sample_app_adds_collaboration_schema(migration_database):
@@ -413,3 +429,26 @@ def test_upgrade_from_conditional_start_restores_assignment_columns(migration_da
     assert "assignment" in {
         c["name"] for c in inspect(engine).get_columns("process_instance_event")
     }
+
+
+@pytest.mark.parametrize("existing_revision", ("20261215_0010", "20261216_0010"))
+def test_upgrade_from_assignment_or_retry_revision(
+    migration_database, existing_revision
+):
+    engine, config = migration_database
+    command.upgrade(config, existing_revision)
+    command.upgrade(config, "head")
+
+    inspector = inspect(engine)
+    assert "claimed_at" in {c["name"] for c in inspector.get_columns("work_item")}
+    assert "assignment" in {
+        c["name"] for c in inspector.get_columns("process_instance_event")
+    }
+    assert inspector.has_table("task_retry_attempt")
+    with engine.connect() as connection:
+        assert (
+            connection.scalar(
+                text("SELECT version_num FROM m8flow_sample_app_alembic_version")
+            )
+            == HEAD_REVISION
+        )

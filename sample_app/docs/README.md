@@ -42,7 +42,7 @@ The `workflows/` wrappers use only the public API:
 | `deploy.py` | `ImportBpmnProcessDefinitionCommand`, with tenant-specific lane owners |
 | `start.py` | `InitializeProcessInstanceFromDefinitionCommand` |
 | `tasks.py` | `GetPendingTasksQuery`, `ClaimTaskCommand`, and `CompleteTaskCommand` |
-| `instances.py` | `GetProcessInstanceQuery`, `GetProcessInstanceEventsQuery`, `GetProcessInstanceMetadataQuery`, and `ListProcessInstancesQuery` |
+| `instances.py` | `GetProcessInstanceQuery`, `GetProcessInstanceEventsQuery`, `GetProcessInstanceMetadataQuery`, `ListProcessInstancesQuery`, and `RetryFailedTaskCommand` |
 
 ## Built-in workflows
 

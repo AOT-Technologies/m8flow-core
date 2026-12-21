@@ -37,6 +37,9 @@ from m8flow_core.services.authorization import (
     require_command_authorization,
 )
 from m8flow_core.services.collaborations import lock_collaboration_instance
+from m8flow_core.services.process_retry_validation import (
+    reject_unhandled_script_task_retry,
+)
 from m8flow_core.services.scheduler_jobs import (
     build_scheduler_job_key,
     delete_scheduler_job,
@@ -403,6 +406,9 @@ def schedule_process_instance_retry(
         raise InvalidStateError(
             "Only errored process instances can be scheduled for retry"
         )
+    # A scheduled process retry executes the same restart path as the direct
+    # command, so reject unsupported isolated Script Task failures here too.
+    reject_unhandled_script_task_retry(process_instance)
 
     occurred_at = _resolve_timestamp(scheduled_at)
     return upsert_scheduler_job(

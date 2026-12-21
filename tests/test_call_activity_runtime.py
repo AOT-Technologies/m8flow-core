@@ -251,6 +251,161 @@ def test_call_activity_waits_in_child_then_parent_completes(session: Session) ->
     assert len(resolver_contexts) == 1
 
 
+@pytest.mark.parametrize(
+    "child_scope", ["process", "embedded-subprocess"], ids=["process", "subprocess"]
+)
+def test_called_process_script_retry_uses_child_retry_policy(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    child_scope: str,
+) -> None:
+    tenant, user = _seed(session)
+    parent_xml = (
+        PARENT_BPMN.replace(
+            'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"',
+            'xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+            'xmlns:m8flow="urn:m8flow:bpmn:extensions"',
+        )
+        .replace(
+            '    <bpmn:callActivity id="call_child" name="Call child" '
+            'calledElement="child_process" />',
+            '    <bpmn:scriptTask id="shared_script"><bpmn:extensionElements>'
+            "<m8flow:manualRetries>0</m8flow:manualRetries></bpmn:extensionElements>"
+            "<bpmn:script>parent_ran = True</bpmn:script></bpmn:scriptTask>\n"
+            '    <bpmn:callActivity id="call_child" name="Call child" '
+            'calledElement="child_process" />',
+        )
+        .replace(
+            'sourceRef="parent_start" targetRef="call_child"',
+            'sourceRef="parent_start" targetRef="shared_script"',
+        )
+        .replace(
+            '    <bpmn:sequenceFlow id="parent_flow_2" sourceRef="call_child" '
+            'targetRef="parent_end" />',
+            '    <bpmn:sequenceFlow id="parent_flow_1b" sourceRef="shared_script" '
+            'targetRef="call_child" />\n'
+            '    <bpmn:sequenceFlow id="parent_flow_2" sourceRef="call_child" '
+            'targetRef="parent_end" />',
+        )
+    )
+    script_task = """<bpmn:scriptTask id="shared_script">
+      <bpmn:extensionElements><m8flow:manualRetries>2</m8flow:manualRetries>
+      </bpmn:extensionElements><bpmn:script>child_result = "ok"</bpmn:script>
+    </bpmn:scriptTask>"""
+    if child_scope == "embedded-subprocess":
+        child_flow = f"""<bpmn:startEvent id="child_start" />
+    <bpmn:subProcess id="nested_scope">
+      <bpmn:startEvent id="nested_start" />
+      {script_task}
+      <bpmn:endEvent id="nested_end" />
+      <bpmn:sequenceFlow id="nested_flow_1" sourceRef="nested_start"
+        targetRef="shared_script" />
+      <bpmn:sequenceFlow id="nested_flow_2" sourceRef="shared_script"
+        targetRef="nested_end" />
+    </bpmn:subProcess>
+    <bpmn:endEvent id="child_end" />
+    <bpmn:sequenceFlow id="child_flow_1" sourceRef="child_start"
+      targetRef="nested_scope" />
+    <bpmn:sequenceFlow id="child_flow_2" sourceRef="nested_scope"
+      targetRef="child_end" />"""
+    else:
+        child_flow = f"""<bpmn:startEvent id="child_start" />
+    {script_task}
+    <bpmn:endEvent id="child_end" />
+    <bpmn:sequenceFlow id="child_flow_1" sourceRef="child_start"
+      targetRef="shared_script" />
+    <bpmn:sequenceFlow id="child_flow_2" sourceRef="shared_script"
+      targetRef="child_end" />"""
+    child_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:m8flow="urn:m8flow:bpmn:extensions">
+  <bpmn:process id="child_process" isExecutable="true">
+    {child_flow}
+  </bpmn:process>
+</bpmn:definitions>"""
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="call-child-retry-policy",
+            user_id=user.id,
+            source_bpmn_xml=parent_xml,
+        ),
+    )
+    session.commit()
+    from SpiffWorkflow.bpmn.script_engine.python_engine import PythonScriptEngine
+
+    execute_script = PythonScriptEngine.execute
+    script_calls = 0
+
+    def fail_first_child_script(script_engine, task, script, external_context=None):
+        nonlocal script_calls
+        if task.task_spec.bpmn_id == "shared_script" and task.workflow.spec.name in {
+            "child_process",
+            "nested_scope",
+        }:
+            script_calls += 1
+            if script_calls == 1:
+                raise script_engine.create_task_exec_exception(
+                    task, script, RuntimeError("child failure")
+                )
+        return execute_script(script_engine, task, script, external_context)
+
+    monkeypatch.setattr(PythonScriptEngine, "execute", fail_first_child_script)
+    with pytest.raises(Exception, match="child failure"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                call_activity_resolver=lambda _context: api.CallActivityDefinition(
+                    "child_process", child_xml
+                ),
+            ),
+        )
+
+    session.expire_all()
+    instance = api.execute_query(
+        session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+    )[0]
+    workflow = _restore_workflow(instance.workflow_state_json)
+    from SpiffWorkflow.util.task import TaskState
+
+    from m8flow_core.services.compensation_runtime import runtime_tasks
+
+    [failed_task] = runtime_tasks(workflow, state=TaskState.ERROR)
+    availability_query = api.GetTaskRetryAvailabilityQuery(
+        tenant_id=tenant.id,
+        process_instance_id=instance.id,
+        task_run_id=str(failed_task.id),
+        user_id=user.id,
+    )
+    availability = api.execute_query(session, availability_query)
+    assert availability.available is True
+    assert availability.attempt_limit == 2
+    assert availability.attempts_remaining == 2
+
+    retried = api.execute_command(
+        session,
+        api.RetryFailedTaskCommand(
+            tenant_id=tenant.id,
+            process_instance_id=instance.id,
+            task_run_id=str(failed_task.id),
+            user_id=user.id,
+        ),
+    )
+    assert retried.status == api.ProcessInstanceStatus.complete
+    assert script_calls == 2
+    availability = api.execute_query(session, availability_query)
+    assert availability.available is False
+    assert availability.reason == api.TaskRetryUnavailableReason.process_not_in_error
+    assert availability.attempt_limit == 2
+    assert availability.attempts_used == 1
+    assert availability.attempts_remaining == 1
+    assert [attempt.outcome for attempt in availability.attempts] == ["succeeded"]
+
+
 def test_call_activity_loads_child_after_selecting_implicit_root() -> None:
     workflow = _build_workflow(
         bpmn_xml=PARENT_BPMN,
