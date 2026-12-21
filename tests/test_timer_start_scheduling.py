@@ -641,8 +641,12 @@ def test_delayed_cron_timer_poll_catches_up_each_missed_occurrence(
     ("cycle_expression", "expected_duration"),
     [
         ("'R/PT5M' if not False else 'R/PT1H'", 300),
+        ("R3/PT5M", 300),
         ("0 if False else 'R/PT5M'", 300),
         ("1 * 'R/PT5M'", 300),
+        ("'R/PT' + '5M'", 300),
+        ("f'R/PT{5}M'", 300),
+        ("'R/PT' + str(5) + 'M'", 300),
     ],
 )
 def test_import_expression_iso_time_cycle_keeps_expression_evaluation(

@@ -17,6 +17,8 @@ from sqlalchemy.orm import Session
 from m8flow_core.errors import ValidationError
 from m8flow_core.models.bpmn_process_definition import (
     COLLABORATION_PROPERTY_KEY,
+    SOURCE_BPMN_XML_PROPERTY_KEY,
+    SOURCE_DMN_XML_PROPERTY_KEY,
     BpmnProcessDefinitionModel,
 )
 from m8flow_core.models.process_model_bpmn_version import (
@@ -132,15 +134,6 @@ def import_bpmn_process_definition(
         collaboration["id"] if collaboration else process_ids[0]
     )
 
-    if collaboration is not None:
-        # Serialize the first import, before a deployment row exists.
-        session.execute(
-            update(M8flowTenantModel)
-            .where(M8flowTenantModel.id == tenant_id)
-            .values(id=M8flowTenantModel.id)
-            .execution_options(synchronize_session=False)
-        )
-
     definition = session.scalar(
         select(BpmnProcessDefinitionModel)
         .where(
@@ -150,6 +143,50 @@ def import_bpmn_process_definition(
         )
         .execution_options(populate_existing=True)
     )
+    effective_source_dmn_xml_text = (
+        source_dmn_xml_text
+        if source_dmn_xml_text is not None
+        else definition.source_dmn_xml
+        if definition is not None
+        else None
+    )
+
+    validation_properties: dict[str, Any] = {
+        SOURCE_BPMN_XML_PROPERTY_KEY: source_bpmn_xml_text
+    }
+    if effective_source_dmn_xml_text is not None:
+        validation_properties[SOURCE_DMN_XML_PROPERTY_KEY] = (
+            effective_source_dmn_xml_text
+        )
+    if collaboration is not None:
+        validation_properties[COLLABORATION_PROPERTY_KEY] = collaboration
+    validation_definition = BpmnProcessDefinitionModel(
+        m8f_tenant_id=tenant_id,
+        process_xml_digest=resolved_process_xml_digest,
+        bpmn_identifier=resolved_process_definition_identifier,
+        properties_json=validation_properties,
+    )
+    # Preflight timer starts through the runtime before any import state changes.
+    # Reuse these payloads when synchronizing jobs below so import and runtime
+    # interpret expressions with the same Spiff evaluator and timer handlers.
+    try:
+        timer_start_payloads = _collect_timer_start_payloads_for_definition(
+            validation_definition
+        )
+    except ValidationError:
+        raise
+    except Exception as exc:
+        raise ValidationError(f"BPMN process definition is invalid: {exc}") from exc
+
+    if collaboration is not None:
+        # Serialize the first import, before a deployment row exists.
+        session.execute(
+            update(M8flowTenantModel)
+            .where(M8flowTenantModel.id == tenant_id)
+            .values(id=M8flowTenantModel.id)
+            .execution_options(synchronize_session=False)
+        )
+
     if definition is not None and (collaboration or definition.collaboration_metadata):
         lock_collaboration_definition(session, definition)
         if (
@@ -228,17 +265,7 @@ def import_bpmn_process_definition(
             COLLABORATION_PROPERTY_KEY: collaboration,
         }
 
-    timer_start_payloads = None
     if is_new_definition:
-        if collaboration is not None:
-            try:
-                timer_start_payloads = _collect_timer_start_payloads_for_definition(
-                    definition
-                )
-            except Exception as exc:
-                raise ValidationError(
-                    f"Invalid collaboration timer start: {exc}"
-                ) from exc
         session.add(definition)
     session.flush()
     snapshot_timestamp = (
