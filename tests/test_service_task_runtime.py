@@ -2532,6 +2532,7 @@ def test_script_failure_after_manual_task_completion_is_retryable(
     assert failed_instance.status == api.ProcessInstanceStatus.error
     assert [event.event_type for event in events] == [
         api.ProcessLifecycleEventType.process_instance_created.value,
+        api.TaskEventType.task_claimed.value,
         api.TaskEventType.task_completed.value,
         api.TaskEventType.task_failed.value,
         api.ProcessLifecycleEventType.process_instance_error.value,
