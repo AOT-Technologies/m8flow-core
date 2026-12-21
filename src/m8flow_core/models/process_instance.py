@@ -37,6 +37,8 @@ class ProcessInstanceStatus(StrEnum):
     complete = "complete"
     error = "error"
     terminated = "terminated"
+    cancelling = "cancelling"
+    cancelled = "cancelled"
 
 
 _TERMINAL_STATUSES: frozenset[str] = frozenset(
@@ -44,6 +46,7 @@ _TERMINAL_STATUSES: frozenset[str] = frozenset(
         ProcessInstanceStatus.complete.value,
         ProcessInstanceStatus.error.value,
         ProcessInstanceStatus.terminated.value,
+        ProcessInstanceStatus.cancelled.value,
     }
 )
 _ACTIVE_STATUSES: tuple[str, ...] = (
@@ -51,6 +54,7 @@ _ACTIVE_STATUSES: tuple[str, ...] = (
     ProcessInstanceStatus.running.value,
     ProcessInstanceStatus.user_input_required.value,
     ProcessInstanceStatus.waiting.value,
+    ProcessInstanceStatus.cancelling.value,
 )
 
 
@@ -172,7 +176,7 @@ class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
     )
 
     def has_terminal_status(self) -> bool:
-        """Return whether the instance is complete, errored or terminated."""
+        """Return whether the instance is complete, errored, terminated or cancelled."""
         return self.status in _TERMINAL_STATUSES
 
     @classmethod

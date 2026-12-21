@@ -49,6 +49,17 @@ and what each version part means.
   holds. Owners release their tasks before reassignment, supervisors take over
   before completion, and conflicting claims raise `InvalidStateError`.
 
+- Added `CancelProcessInstanceCommand` and `cancel_process_instance` to cancel
+  an active instance with undo (a suspended one must be resumed first): the main flow stops and the
+  compensation handlers of completed work run newest first. Added the
+  `cancelling` (active) and `cancelled` (terminal) statuses, the
+  `process_instance_cancel_requested` and `process_instance_cancelled` events,
+  and the `process.cancel` permission (`PROCESS_CANCEL_COMMAND`), granted to the
+  V1 `admin` role. A failed undo step recovers with `RetryProcessInstanceCommand`
+  and still ends `cancelled`. Terminate is unchanged. No schema change.
+- Added `RetryProcessInstanceCommand.compensation_only` (default `False`). With
+  `True`, the retry runs only when a compensation handler failed, and raises
+  `InvalidStateError` otherwise.
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
   instance, plus `GetTaskRetryAvailabilityQuery` for authorization-aware

@@ -221,7 +221,10 @@ class CompensationCoordinator:
         scope["data"] = self.encode_payload(task.data)
         selected = self._eligible(scope["scope_id"], task.task_spec.activity_ref)
         return self._begin_run(
-            task, scope["scope_id"], selected, task.task_spec.wait_for_completion
+            str(task.id),
+            scope["scope_id"],
+            selected,
+            task.task_spec.wait_for_completion,
         )
 
     def cancel_transaction(self, task: Any) -> None:
@@ -271,7 +274,7 @@ class CompensationCoordinator:
             for key, run in self.state["runs"].items()
             if run["scope_id"] in stopped_scopes and run["status"] == "running"
         ]
-        run = self._begin_run(task, scope["scope_id"], selected, True)
+        run = self._begin_run(str(task.id), scope["scope_id"], selected, True)
         run.update(
             cancel_boundary_guid=str(boundary.id),
             pending_runs=pending_runs,
@@ -286,10 +289,61 @@ class CompensationCoordinator:
             if sibling is not boundary and sibling.state == TaskState.WAITING:
                 sibling.cancel()
 
+    def cancel_instance(self, key: str) -> dict[str, Any]:
+        """Stop the main flow and undo its completed work, newest first.
+
+        Selects every uncompensated record of the root scope and of each
+        subprocess that is still running, so work done inside an active
+        subprocess is undone too. A compensation run that a BPMN throw already
+        started finishes before this one completes. ``key`` names the run; it
+        stands in for the throw task that a BPMN-triggered run has.
+        """
+        existing = self.state["runs"].get(key)
+        if existing is not None:
+            return cast(dict[str, Any], existing)
+        workflow = self.workflow
+        trees = [workflow] + [
+            subprocess
+            for subprocess in workflow.subprocesses.values()
+            if not subprocess.completed
+        ]
+        selected: list[dict[str, Any]] = []
+        for tree in trees:
+            scope = self.scope(tree)
+            # Handlers read the scope's latest data: that of its open tokens.
+            data: dict[str, Any] = {}
+            for token in tree.get_tasks(
+                state=TaskState.READY | TaskState.WAITING | TaskState.STARTED
+            ):
+                if token.workflow is tree:
+                    data.update(token.data)
+            if data:
+                scope["data"] = self.encode_payload(data)
+            selected.extend(self._eligible(scope["scope_id"], None))
+        selected.sort(key=lambda record: record["completion_sequence"], reverse=True)
+        pending_runs = [
+            run_key
+            for run_key, run in self.state["runs"].items()
+            if run["status"] == "running"
+        ]
+        run = self._begin_run(key, self.scope(workflow)["scope_id"], selected, False)
+        run.update(cancel_instance=True, pending_runs=pending_runs)
+        if pending_runs:
+            run["status"] = "running"
+        workflow.cancel()
+        return run
+
+    @property
+    def cancel_run(self) -> dict[str, Any] | None:
+        """The run ``cancel_instance`` started, while the instance is cancelled."""
+        return next(
+            (run for run in self.state["runs"].values() if run.get("cancel_instance")),
+            None,
+        )
+
     def _begin_run(
-        self, task: Any, scope_id: str, selected: list[dict[str, Any]], wait: bool
+        self, key: str, scope_id: str, selected: list[dict[str, Any]], wait: bool
     ) -> dict[str, Any]:
-        key = str(task.id)
         run: dict[str, Any] = {
             "run_id": str(uuid5(NAMESPACE_URL, "m8flow:compensation:" + key)),
             "throw_task_guid": key,

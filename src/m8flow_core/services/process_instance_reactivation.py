@@ -13,9 +13,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import InvalidStateError
+from m8flow_core.models.compensation import CompensationRecordModel, CompensationStatus
 from m8flow_core.models.process_instance import (
     ProcessInstanceModel,
     ProcessInstanceStatus,
@@ -113,6 +115,7 @@ def retry_process_instance(
     process_instance_id: int,
     user_id: int,
     retried_at: datetime | None = None,
+    compensation_only: bool = False,
 ) -> ProcessInstanceModel:
     ensure_user_belongs_to_tenant(
         session,
@@ -135,6 +138,8 @@ def retry_process_instance(
     )
     if process_instance.status != ProcessInstanceStatus.error.value:
         raise InvalidStateError("Only errored process instances can be retried")
+    if compensation_only and not _has_failed_compensation(session, process_instance):
+        raise InvalidStateError("The process instance has no failed compensation")
     reject_unhandled_script_task_retry(process_instance)
 
     occurred_at = _resolve_timestamp(retried_at)
@@ -184,3 +189,20 @@ def retry_process_instance(
     refresh_instance_messages(session, process_instance)
     session.flush()
     return process_instance
+
+
+def _has_failed_compensation(
+    session: Session, process_instance: ProcessInstanceModel
+) -> bool:
+    return (
+        session.scalar(
+            select(CompensationRecordModel.id)
+            .where(
+                CompensationRecordModel.m8f_tenant_id == process_instance.m8f_tenant_id,
+                CompensationRecordModel.process_instance_id == process_instance.id,
+                CompensationRecordModel.status == CompensationStatus.failed.value,
+            )
+            .limit(1)
+        )
+        is not None
+    )

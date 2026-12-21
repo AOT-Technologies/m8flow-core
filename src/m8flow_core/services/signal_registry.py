@@ -494,7 +494,9 @@ def _ensure_registry(session: Session, tenant_id: str, timestamp: datetime) -> N
     for instance in session.scalars(
         select(ProcessInstanceModel).where(
             ProcessInstanceModel.m8f_tenant_id == tenant_id,
-            ProcessInstanceModel.status.not_in(["complete", "terminated", "error"]),
+            ProcessInstanceModel.status.not_in(
+                ["complete", "terminated", "error", "cancelled"]
+            ),
         )
     ):
         if instance.workflow_state_json:

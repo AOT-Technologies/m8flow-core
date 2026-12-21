@@ -13,7 +13,7 @@ import math
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn, cast
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from defusedxml import ElementTree
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
@@ -41,7 +41,7 @@ from SpiffWorkflow.task import Task
 from SpiffWorkflow.util.task import TaskFilter, TaskState
 from sqlalchemy import delete, exists, select
 from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from m8flow_core.errors import (
     CompensationExecutionError,
@@ -3295,12 +3295,164 @@ def refresh_resumed_instance_runtime(
     )
 
 
+def cancel_process_instance_workflow(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance: ProcessInstanceModel,
+    occurred_at: datetime,
+) -> None:
+    """Stop the main flow and run the undo handlers of its completed work.
+
+    The instance stays ``cancelling`` while handlers wait for people or timers,
+    and becomes ``cancelled`` once every handler finishes. A handler failure
+    puts it in ``error`` with the recovery point flushed, like any other
+    compensation failure; a retry resumes the undo and still ends ``cancelled``.
+    """
+    workflow = _restore_workflow(
+        process_instance.workflow_state_json or "",
+        data_store_session=session,
+        service_task_context=_service_task_execution_context(
+            tenant_id=tenant_id,
+            process_instance_id=process_instance.id,
+            process_definition_id=process_instance.bpmn_process_definition_id,
+        ),
+    )
+    comp = coordinator(workflow)
+    if comp is None:
+        raise InvalidStateError("Compensation snapshot is missing its journal")
+    comp.cancel_instance(
+        str(uuid5(NAMESPACE_URL, f"m8flow:cancel:{process_instance.id}"))
+    )
+    process_instance.status = ProcessInstanceStatus.cancelling.value
+    try:
+        _run_workflow_with_service_task_failure_handling(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+        )
+    except WorkflowTaskException as exc:
+        _transition_failed_workflow_task_if_needed(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            exc=exc,
+        )
+        raise
+    _persist_workflow_state(
+        session, process_instance, workflow, occurred_at=occurred_at
+    )
+    _sync_inactive_work_items(
+        session,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+    )
+    _materialize_ready_manual_tasks(
+        session,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+    )
+    _update_process_instance_status_from_workflow(
+        process_instance, workflow, occurred_at=occurred_at
+    )
+
+
+def close_open_work_items(
+    session: Session,
+    process_instance: ProcessInstanceModel,
+    *,
+    state: Any,
+    occurred_at: datetime,
+    user_id: int | None = None,
+) -> None:
+    """Close the instance's open work items, found by query.
+
+    ``process_instance.work_items`` can be stale: items created after it was
+    loaded in the same session are missing from it.
+    """
+    from m8flow_core.services.work_items import close_work_item
+
+    for work_item in session.scalars(
+        select(WorkItemModel).where(
+            WorkItemModel.m8f_tenant_id == process_instance.m8f_tenant_id,
+            WorkItemModel.process_instance_id == process_instance.id,
+            WorkItemModel.completed.is_(False),
+        )
+    ):
+        close_work_item(
+            work_item, state=state, occurred_at=occurred_at, user_id=user_id
+        )
+
+
+def finish_cancelled_process_instance(
+    session: Session,
+    process_instance: ProcessInstanceModel,
+    *,
+    occurred_at: datetime,
+) -> None:
+    """Close a cancelled instance's remaining runtime state and record the event.
+
+    Task rows keep the states the runtime gave them (completed or cancelled);
+    only work items that are somehow still open are closed here.
+    """
+    from m8flow_core.services.message_registry import retire_instance_messages
+    from m8flow_core.services.signal_registry import retire_instance_signals
+    from m8flow_core.services.work_items import WorkItemState
+
+    process_instance.status = ProcessInstanceStatus.cancelled.value
+    process_instance.ended_at = occurred_at
+    process_instance.updated_at = occurred_at
+    if process_instance.bpmn_process is not None:
+        process_instance.bpmn_process.ended_at = occurred_at
+    retire_instance_messages(session, process_instance)
+    retire_instance_signals(session, process_instance)
+    _archive_completed_workflow_runtime_state(process_instance, occurred_at=occurred_at)
+    close_open_work_items(
+        session,
+        process_instance,
+        state=WorkItemState.CANCELLED,
+        occurred_at=occurred_at,
+    )
+    record_process_instance_event(
+        session,
+        tenant_id=process_instance.m8f_tenant_id,
+        process_instance_id=process_instance.id,
+        event_type=ProcessLifecycleEventType.process_instance_cancelled,
+        occurred_at=occurred_at,
+        user_id=None,
+    )
+
+
 def _update_process_instance_status_from_workflow(
     process_instance: ProcessInstanceModel,
     workflow: BpmnWorkflow,
     *,
     occurred_at: datetime,
 ) -> None:
+    comp = coordinator(workflow)
+    if comp is not None and comp.cancel_run is not None:
+        if process_instance.status == ProcessInstanceStatus.cancelled.value:
+            return
+        if not comp.pending:
+            session = object_session(process_instance)
+            if session is None:
+                raise InvalidStateError("Process instance is not attached to a session")
+            finish_cancelled_process_instance(
+                session, process_instance, occurred_at=occurred_at
+            )
+            return
+        process_instance.status = ProcessInstanceStatus.cancelling.value
+        process_instance.ended_at = None
+        process_instance.updated_at = occurred_at
+        process_instance.task_updated_at = occurred_at
+        return
+
     if runtime_completed(workflow):
         process_instance.status = ProcessInstanceStatus.complete.value
         process_instance.ended_at = occurred_at

@@ -646,15 +646,15 @@ Raises:
 ### Lifecycle commands
 
 `SuspendProcessInstanceCommand`, `ResumeProcessInstanceCommand`,
-`RetryProcessInstanceCommand`, and `TerminateProcessInstanceCommand` share
-one shape:
+`RetryProcessInstanceCommand`, `TerminateProcessInstanceCommand`, and
+`CancelProcessInstanceCommand` share one shape:
 
 | Field | Type | Required |
 |---|---|---|
 | `tenant_id` | `str` | Yes |
 | `process_instance_id` | `int` | Yes |
 | `user_id` | `int` | Yes |
-| `suspended_at`, `resumed_at`, `retried_at`, or `terminated_at` | `datetime \| None` | No |
+| `suspended_at`, `resumed_at`, `retried_at`, `terminated_at`, or `cancelled_at` | `datetime \| None` | No |
 
 Each returns `ProcessInstanceModel`. Each checks tenant membership and the
 matching command permission before it checks the state transition:
@@ -665,9 +665,12 @@ matching command permission before it checks the state transition:
 | `ResumeProcessInstanceCommand` | `process.resume` | `suspended` → `running` | Terminal or non-suspended instances |
 | `RetryProcessInstanceCommand` | `process.retry` | `error` → `running` | Instances not in `error` |
 | `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete` and `error` instances |
+| `CancelProcessInstanceCommand` | `process.cancel` | Active → `cancelling` → `cancelled` | `suspended`, `complete`, `error` and `terminated` instances |
 
 `RetryProcessInstanceCommand` reruns failed Service Tasks and resumes failed
-compensation. For an isolated failed Script Task in a workflow without Data
+compensation. Its optional `compensation_only: bool = False` field limits the
+retry to failed compensation: with `True`, an instance with no failed
+compensation handler raises `InvalidStateError` and nothing changes. For an isolated failed Script Task in a workflow without Data
 Stores or managed messages, it raises `InvalidStateError`; use
 `RetryFailedTaskCommand` with the failed task-run ID instead.
 If that Script Task has `m8flow:manualRetries` set to `0`, or its retry
@@ -741,8 +744,24 @@ Typed rejections are `RetryInstanceStateError`, `NonRetryableTaskError`,
 raises `NotFoundError` for a missing instance or user and `AuthorizationError`
 for tenant membership or permission failures.
 
-The four lifecycle commands above are idempotent: suspending a suspended instance, resuming a
-running one, or terminating a terminated one returns the instance unchanged.
+The lifecycle commands above are idempotent: suspending a suspended instance, resuming a
+running one, terminating a terminated one, or cancelling a `cancelling` or
+`cancelled` one returns the instance unchanged.
+
+`CancelProcessInstanceCommand` undoes completed work before it ends the
+instance; `TerminateProcessInstanceCommand` does not. Cancel records
+`process_instance_cancel_requested` with the acting user, stops the main flow,
+closes its open work items, and runs the compensation handlers of every
+completed, uncompensated activity in the root scope and in subprocesses that
+are still running, newest completion first. Without such handlers, the
+instance is `cancelled` at once. Otherwise it is `cancelling` while handlers
+wait for people or timers, and becomes `cancelled`, with a
+`process_instance_cancelled` event, once they all finish. A handler failure
+raises `CompensationExecutionError` or `ServiceTaskExecutionError` and puts the
+instance in `error`, as for any compensation failure; `RetryProcessInstanceCommand`
+resumes the undo, which still ends `cancelled`. Terminating a `cancelling`
+instance stops the remaining undo. See
+[Cancel a process instance](../how-to/run-compensation.md#cancel-a-process-instance).
 
 ### `ErrorProcessInstanceCommand`
 
@@ -765,7 +784,7 @@ Raises:
 - `NotFoundError` if the process instance doesn't exist, or `user_id` is set
   and the user doesn't exist.
 - `AuthorizationError` if `user_id` is set and the user isn't in the tenant.
-- `InvalidStateError` for `complete` and `terminated` instances.
+- `InvalidStateError` for `complete`, `terminated` and `cancelled` instances.
 
 ### `ScheduleProcessInstanceRetryCommand`
 
@@ -977,6 +996,7 @@ are the following:
 | `PROCESS_RESUME_COMMAND` | `"process.resume"` | `process_instance` | The instance ID |
 | `PROCESS_RETRY_COMMAND` | `"process.retry"` | `process_instance` | The instance ID |
 | `PROCESS_TERMINATE_COMMAND` | `"process.terminate"` | `process_instance` | The instance ID |
+| `PROCESS_CANCEL_COMMAND` | `"process.cancel"` | `process_instance` | The instance ID |
 | `TASK_CLAIM_COMMAND` | `"task.claim"` | `task` | The task GUID |
 | `TASK_COMPLETE_COMMAND` | `"task.complete"` | `task` | The task GUID |
 | `TASK_UNCLAIM_COMMAND` | `"task.unclaim"` | `task` | The task GUID |
@@ -1003,22 +1023,22 @@ the workflow runtime:
 
 ## Enums
 
-`ProcessInstanceStatus` has the following values: `complete`, `error`,
-`not_started`, `running`, `suspended`, `terminated`, `user_input_required`,
-and `waiting`.
+`ProcessInstanceStatus` has the following values: `cancelled`, `cancelling`,
+`complete`, `error`, `not_started`, `running`, `suspended`, `terminated`,
+`user_input_required`, and `waiting`.
 
-The values fall into three groups. `complete`, `error`, and `terminated` are
-terminal: the instance doesn't advance on its own, although `error` instances
-can still be retried. `not_started`, `running`, `user_input_required`, and
-`waiting` are active. `suspended` is neither terminal nor active.
+The values fall into three groups. `cancelled`, `complete`, `error`, and
+`terminated` are terminal: the instance doesn't advance on its own, although
+`error` instances can still be retried. `cancelling`, `not_started`,
+`running`, `user_input_required`, and `waiting` are active. `suspended` is neither terminal nor active.
 `ProcessInstanceModel.has_terminal_status()` returns `True` when an instance is
 in a terminal status and `False` otherwise, including when `status` isn't set
 yet. `ProcessInstanceModel.active_statuses()` is a class method that returns
-the four active values as strings, in no guaranteed order, and can be passed
+the five active values as strings, in no guaranteed order, and can be passed
 directly to `ProcessInstanceModel.status.in_(...)`.
 
 `ProcessLifecycleEventType` covers events that concern the whole process
-instance. It has seven values:
+instance. It has nine values:
 
 - `process_instance_created`
 - `process_instance_suspended`
@@ -1027,6 +1047,8 @@ instance. It has seven values:
 - `process_instance_retried`
 - `process_instance_completed`
 - `process_instance_terminated`
+- `process_instance_cancel_requested`
+- `process_instance_cancelled`
 
 `TaskEventType` covers task and compensation-handler outcomes. Its values are
 `task_completed`, `task_failed`, `task_cancelled`, `compensation_started`,

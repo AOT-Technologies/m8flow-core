@@ -346,6 +346,8 @@ def error_process_instance(
         raise InvalidStateError("Cannot mark a completed process instance as errored")
     if process_instance.status == ProcessInstanceStatus.terminated.value:
         raise InvalidStateError("Cannot mark a terminated process instance as errored")
+    if process_instance.status == ProcessInstanceStatus.cancelled.value:
+        raise InvalidStateError("Cannot mark a cancelled process instance as errored")
 
     occurred_at = _resolve_timestamp(errored_at)
     from m8flow_core.services.message_registry import retire_instance_messages
@@ -436,6 +438,8 @@ def _close_process_instance_runtime_state(
     *,
     occurred_at: datetime,
     user_id: int | None,
+    task_state: str = M8F_TERMINATED_TASK_STATE,
+    work_item_state: WorkItemState = WorkItemState.TERMINATED,
 ) -> None:
     from m8flow_core.services.task_variable_search import clear_projection
 
@@ -443,7 +447,7 @@ def _close_process_instance_runtime_state(
     process_instance.task_updated_at = occurred_at
     for task in process_instance.tasks:
         if task.state != TaskState.get_name(TaskState.COMPLETED):
-            task.state = M8F_TERMINATED_TASK_STATE
+            task.state = task_state
         task.ended_at = occurred_at
         if task.future_task is not None:
             task.future_task.completed = True
@@ -456,7 +460,7 @@ def _close_process_instance_runtime_state(
         work_item = session.merge(work_item)
         close_work_item(
             work_item,
-            state=WorkItemState.TERMINATED,
+            state=work_item_state,
             occurred_at=occurred_at,
             user_id=user_id,
         )
