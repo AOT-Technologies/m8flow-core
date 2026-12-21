@@ -812,7 +812,8 @@ A `WorkItemModel` holds the claim state of one human task: `id`,
 `process_instance_id`, `task_guid`, `lane_assignment_id`, `actual_owner_id`,
 `completed_by_user_id`, `task_status`, and `completed`. It reads display
 details from the underlying task through properties, such as `task_name`,
-`task_title`, and `lane_name`.
+`task_title`, and `lane_name`. When the lane lists several groups,
+`lane_assignment_id` is the first of them.
 [About the workflow data model](../explanation/workflow-data-model.md)
 explains the split.
 
@@ -991,7 +992,7 @@ the workflow runtime:
 | `advance_process_instance_workflow(session, *, tenant_id, process_instance_id, completed_task_guid, completed_at=None, task_payload=None)` | Restores an initialized workflow, records `task_payload` (inside a multi-instance iteration, applies it to that iteration only), completes the given runtime task GUID, advances the process, and saves the new state |
 | `validate_compensation_bpmn(source_bpmn_xml)` | Checks compensation bindings, embedded compensation event subprocesses, and Transaction Cancel Event placement in BPMN XML (`str` or `bytes`). Raises `ValidationError` for unsupported forms. Imports also check executable specs and optional DMN. |
 | `resolve_lane_assignment_id(lane_name, tenant_id=None)` | Converts a lane name into the stable positive integer that m8flow uses as a lane group ID. With `tenant_id`, the group is qualified as `<tenant_id>:<lane_name>`, so equal lane names in different tenants never share a group. |
-| `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant whose lane group they currently belong to and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |
+| `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant where they currently belong to one of the lane's groups (a lane can list several, comma-separated) and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |
 
 ## Enums
 
@@ -1048,8 +1049,9 @@ It has three values:
 - `process_initiator`: the user started the instance, and the task has no
   lane or is in one of the definition's `initiator_lanes`.
 - `lane_owner`: the user is named for the task's lane in `lane_owners`.
-- `lane_assignment`: the user is a member of the task's lane group and isn't
-  a named lane owner.
+- `lane_assignment`: the user is a member of one of the task's lane groups
+  and isn't a named lane owner. A lane name can list several groups,
+  comma-separated, such as `Approvers, Finance`.
 
 Assigning `WorkItemUserModel.added_by` accepts one of these values, a
 `WorkItemUserAddedBy` member, or `None` ("origin not recorded"); anything else

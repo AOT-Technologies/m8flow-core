@@ -21,8 +21,11 @@ from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserAddedBy, WorkItemUserModel
-from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
-from m8flow_core.services.lane_assignment import lane_group_identifier
+from m8flow_core.services.authorization import ROLE_ADMIN, ROLE_USER, ensure_v1_role
+from m8flow_core.services.lane_assignment import (
+    lane_group_identifier,
+    lane_group_names,
+)
 
 TENANT_A = "tenant-lanes-a"
 TENANT_B = "tenant-lanes-b"
@@ -639,6 +642,85 @@ def test_assign_pending_tasks_for_user_fills_empty_lane(session: Session) -> Non
         api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=bert.id)
     with pytest.raises(api.NotFoundError):
         api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=99999)
+
+
+# -- Lanes that list several groups --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("lane", "expected"),
+    [
+        ("approvers", ["approvers"]),
+        ("approvers, finance", ["approvers", "finance"]),
+        (" approvers ,finance,, approvers ", ["approvers", "finance"]),
+        (",", []),
+    ],
+)
+def test_lane_group_names_splits_on_commas(lane: str, expected: list[str]) -> None:
+    assert lane_group_names(lane) == expected
+
+
+@pytest.mark.parametrize("lane", ["Approvers, Finance", " approvers ,FINANCE,"])
+def test_lane_listing_several_groups_assigns_members_of_each(
+    session: Session, lane: str
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    ann = _user(session, "ann")
+    fred = _user(session, "fred")
+    _user(session, "olga")
+    approvers = _lane_group(session, "Approvers")
+    _join(session, approvers, ann)
+    _join(session, _lane_group(session, "Finance"), fred)
+
+    work_item = _run(session, _bpmn(lane), None, alice)
+
+    assert _owners(session, work_item) == {
+        ("ann", "lane_assignment"),
+        ("fred", "lane_assignment"),
+    }
+    assert work_item.lane_assignment_id == approvers.id
+
+
+def test_late_joiner_of_any_listed_group_is_assigned(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    kim = _user(session, "kim")
+    work_item = _run(session, _bpmn("Approvers, Finance"), None, alice)
+    assert _owners(session, work_item) == set()
+
+    _join(session, _lane_group(session, "Finance"), kim)
+    assigned = api.assign_pending_tasks_for_user(
+        session, tenant_id=TENANT_A, user_id=kim.id
+    )
+
+    assert [item.id for item in assigned] == [work_item.id]
+    assert _owners(session, work_item) == {("kim", "lane_assignment")}
+    assert (
+        api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=kim.id)
+        == []
+    )
+
+
+def test_reassign_within_any_listed_group_needs_no_cross_group_grant(
+    session: Session,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    fred = _user(session, "fred")
+    olga = _user(session, "olga")
+    ensure_v1_role(
+        session, tenant_id=TENANT_A, role_name=ROLE_USER, user_ids=[fred.id, olga.id]
+    )
+    _join(session, _lane_group(session, "Finance"), fred)
+    work_item = _run(session, _bpmn("Approvers, Finance"), None, alice)
+
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session,
+            api.ReassignTaskCommand(TENANT_A, work_item.id, alice.id, olga.id),
+        )
+    api.execute_command(
+        session, api.ReassignTaskCommand(TENANT_A, work_item.id, alice.id, fred.id)
+    )
+    assert work_item.actual_owner_id == fred.id
 
 
 # -- Scenario 17: re-materialization ------------------------------------------

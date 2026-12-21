@@ -77,6 +77,12 @@ and what each version part means.
 
 ### Fixed
 
+- A lane that lists several groups, such as `Approvers, Finance`, now offers
+  its tasks to the members of every listed group. Before, the whole name was
+  read as one group that nobody belonged to, so the task had no owners.
+  `assign_pending_tasks_for_user` and the in-group check for reassignment and
+  takeover cover every listed group; `lane_assignment_id` is the first one.
+
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.
 

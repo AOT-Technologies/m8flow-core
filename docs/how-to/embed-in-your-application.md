@@ -193,6 +193,11 @@ A lane is never treated as the initiator's because of its name. Import rejects
 an `initiator_lanes` entry that names no lane in the BPMN, or that also has a
 key in `lane_owners`, with `ValidationError`.
 
+To offer a lane's tasks to several groups, list them in the lane name,
+separated by commas, for example `Approvers, Finance`. Members of every listed
+group become potential owners. Keys in `lane_owners` and `initiator_lanes`
+still match the whole lane name.
+
 `lane_owners` is optional. If a lane has no owners, the process still starts
 and the work item waits as `READY` with no potential owners. When your
 application later syncs lane group membership from its directory, call

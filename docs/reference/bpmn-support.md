@@ -131,6 +131,11 @@ claim it, depend on the task's lane. Lane names are compared after trimming
 outer whitespace, ignoring case. A lane element with no `name`, or a name that
 is empty or only whitespace, counts as no lane.
 
+A lane name can list several groups separated by commas, for example
+`Approvers, Finance`. Each part is trimmed and compared ignoring case; empty
+parts and repeats are dropped. The task goes to the members of every listed
+group. `lane_owners` and `initiator_lanes` still match the whole lane name.
+
 1. **No lane.** The user who started the instance is the only potential
    owner, labelled `process_initiator`.
 2. **Initiator lane.** A lane listed in
@@ -145,8 +150,9 @@ is empty or only whitespace, counts as no lane.
    logged warning.
 4. **Owners join the lane group.** Each tenant has one group per lane. Named
    lane owners are added to it, at import and when a task runs.
-5. **Lane group members.** Every other tenant member of the lane group is a
-   potential owner, labelled `lane_assignment`.
+5. **Lane group members.** Every other tenant member of the lane's groups is
+   a potential owner, labelled `lane_assignment`. The work item's
+   `lane_assignment_id` is the first listed group.
 6. **One row per user.** A user appears once per work item. A named owner who
    is also a group member is labelled `lane_owner`.
 7. **No owners.** A work item with no potential owners waits as `READY` until

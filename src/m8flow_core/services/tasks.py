@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import Select, exists, select, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from m8flow_core.errors import (
     AuthorizationError,
@@ -43,6 +43,7 @@ from m8flow_core.services.authorization import (
     require_command_authorization,
 )
 from m8flow_core.services.collaborations import lock_collaboration_instance
+from m8flow_core.services.lane_assignment import lane_groups, normalize_lane_name
 from m8flow_core.services.process_instances import (
     record_process_instance_event,
 )
@@ -82,37 +83,43 @@ def assign_pending_tasks_for_user(
 ) -> list[WorkItemModel]:
     """Add ``user_id`` to open lane work items of the groups they belong to.
 
-    Covers every open work item in the tenant whose lane group currently
-    includes the user and that the user is not yet a potential owner of. Each
-    gets a ``lane_assignment`` row. Returns the newly assigned work items in
-    ID order; work items without a lane group are never touched.
+    Covers every open work item in the tenant where one of the lane's groups
+    currently includes the user and that the user is not yet a potential
+    owner of. Each gets a ``lane_assignment`` row. Returns the newly assigned
+    work items in ID order; work items without a lane group are never touched.
     """
     ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
-    member_of_lane_group = exists(
-        select(1).where(
-            UserGroupAssignmentModel.group_id == WorkItemModel.lane_assignment_id,
-            UserGroupAssignmentModel.user_id == user_id,
-        )
+    user_group_ids = set(
+        session.scalars(
+            select(UserGroupAssignmentModel.group_id).where(
+                UserGroupAssignmentModel.user_id == user_id
+            )
+        ).all()
     )
+    if not user_group_ids:
+        return []
     already_potential_owner = exists(
         select(1).where(
             WorkItemUserModel.work_item_id == WorkItemModel.id,
             WorkItemUserModel.user_id == user_id,
         )
     )
-    newly_assigned = list(
-        session.scalars(
-            select(WorkItemModel)
-            .where(
-                WorkItemModel.m8f_tenant_id == tenant_id,
-                WorkItemModel.completed.is_(False),
-                WorkItemModel.lane_assignment_id.is_not(None),
-                member_of_lane_group,
-                ~already_potential_owner,
-            )
-            .order_by(WorkItemModel.id)
-        ).all()
-    )
+    # ponytail: Python scan of the tenant's open lane items not owned by the
+    # user; add a work_item_lane_group link table if this gets slow.
+    candidates = session.scalars(
+        select(WorkItemModel)
+        .options(selectinload(WorkItemModel.task_model))
+        .where(
+            WorkItemModel.m8f_tenant_id == tenant_id,
+            WorkItemModel.completed.is_(False),
+            WorkItemModel.lane_assignment_id.is_not(None),
+            ~already_potential_owner,
+        )
+        .order_by(WorkItemModel.id)
+    ).all()
+    newly_assigned = [
+        item for item in candidates if user_group_ids & _lane_group_ids(session, item)
+    ]
     session.add_all(
         WorkItemUserModel(
             m8f_tenant_id=tenant_id,
@@ -204,16 +211,33 @@ def _authorize_assignee(
     ensure_user_belongs_to_tenant(
         session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
     )
-    in_group = item.lane_assignment_id is not None and session.scalar(
+    group_ids = _lane_group_ids(session, item)
+    in_group = bool(group_ids) and session.scalar(
         select(
             exists().where(
-                UserGroupAssignmentModel.group_id == item.lane_assignment_id,
+                UserGroupAssignmentModel.group_id.in_(group_ids),
                 UserGroupAssignmentModel.user_id == assignee_id,
             )
         )
     )
     if not in_group:
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
+
+
+def _lane_group_ids(session: Session, item: WorkItemModel) -> set[int]:
+    """Return the IDs of every group listed in the work item's lane.
+
+    ``lane_assignment_id`` holds the first listed group; a lane that lists
+    several groups, such as ``Approvers, Finance``, adds the others.
+    """
+    if item.lane_assignment_id is None:
+        return set()
+    ids = {item.lane_assignment_id}
+    lane = normalize_lane_name(item.lane_name)
+    if lane is not None and "," in lane:
+        groups = lane_groups(session, tenant_id=item.m8f_tenant_id, lane=lane)
+        ids.update(group.id for group in groups)
+    return ids
 
 
 def _authorize_task(

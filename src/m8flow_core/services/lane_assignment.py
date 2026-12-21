@@ -12,9 +12,11 @@ its own ``WorkItemUserAddedBy`` label:
   definition's ``properties_json["initiator_lanes"]``;
 * users named for the lane in ``lane_owners`` (task data first, else the
   definition);
-* members of the tenant's lane group.
+* members of the tenant's lane groups.
 
-Lane names are compared after trimming outer whitespace and ignoring case.
+Lane names are compared after trimming outer whitespace and ignoring case. A
+lane name can list several groups separated by commas, such as
+``Approvers, Finance``; members of every listed group are potential owners.
 """
 
 from __future__ import annotations
@@ -80,6 +82,15 @@ def normalize_lane_name(lane_name: object) -> str | None:
     if not trimmed:
         return None
     return trimmed.lower()
+
+
+def lane_group_names(lane: str) -> list[str]:
+    """Split a lane name into its comma-separated group names.
+
+    Parts are trimmed; empty parts and duplicates are dropped, order is kept.
+    """
+    parts = (part.strip() for part in lane.split(","))
+    return list(dict.fromkeys(part for part in parts if part))
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +241,15 @@ def find_or_create_lane_group(
     session.add(group)
     session.flush()
     return group
+
+
+def lane_groups(session: Session, *, tenant_id: str, lane: str) -> list[GroupModel]:
+    """Return the tenant's group for every group name listed in ``lane``."""
+    groups = (
+        find_or_create_lane_group(session, tenant_id=tenant_id, lane=name)
+        for name in lane_group_names(lane)
+    )
+    return [group for group in groups if group is not None]
 
 
 def _add_group_members(
@@ -422,7 +442,7 @@ def assign_work_item_potential_owners(
             ).items()
             if owner_lane not in initiator_lanes
         }
-        groups = _enroll_lane_owners(
+        _enroll_lane_owners(
             session,
             tenant_id=tenant_id,
             owners_by_lane=owners_by_lane,
@@ -430,13 +450,10 @@ def assign_work_item_potential_owners(
         for user in owners_by_lane.get(lane, []):
             owners[user.id] = WorkItemUserAddedBy.lane_owner
 
-        group = (
-            groups[lane]
-            if lane in groups
-            else find_or_create_lane_group(session, tenant_id=tenant_id, lane=lane)
-        )
-        if group is not None:
-            work_item.lane_assignment_id = group.id
+        groups = lane_groups(session, tenant_id=tenant_id, lane=lane)
+        if groups:
+            work_item.lane_assignment_id = groups[0].id
+        for group in groups:
             for member in _tenant_group_members(
                 session,
                 group=group,
