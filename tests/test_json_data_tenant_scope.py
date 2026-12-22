@@ -96,7 +96,11 @@ def test_concurrent_same_tenant_payload_insert_is_idempotent(
         payload_hash: str,
     ) -> JsonDataModel | None:
         record = original_lookup(worker, lookup_tenant_id, payload_hash)
-        if lookup_tenant_id == tenant_id and not getattr(thread_state, "waited", False):
+        if (
+            worker is not session
+            and lookup_tenant_id == tenant_id
+            and not getattr(thread_state, "waited", False)
+        ):
             thread_state.waited = True
             both_lookups_missed.wait(timeout=30)
         return record
