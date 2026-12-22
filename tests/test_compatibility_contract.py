@@ -77,7 +77,7 @@ EXPECTED_COMMAND_FIELDS = {
         "payload",
         "published_at",
     ],
-    RunSignalDeliveriesCommand: ["tenant_id", "limit", "now"],
+    RunSignalDeliveriesCommand: ["tenant_id", "limit", "now", "call_activity_resolver"],
     ClaimTaskCommand: ["tenant_id", "work_item_id", "user_id"],
     CompleteTaskCommand: [
         "tenant_id",

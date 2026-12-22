@@ -54,6 +54,7 @@ from m8flow_core.services.call_activity_mappings import (
     MappedCallActivity,
     MappedCallActivityConverter,
     MappedCallActivityParser,
+    SignalMetadataCallActivityParser,
 )
 from m8flow_core.services.collaboration_events import (
     CollaborationCatchDefinition,
@@ -218,6 +219,77 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         if not self._use_noop_dmn_engine:
             return super().get_engine(decision_ref, node)
         return _NoopDMNEngine(decision_ref)
+
+
+class _SignalMetadataBpmnParser(_RuntimeSpiffBpmnParser):
+    """Parse the available scopes without requiring deployed external calls."""
+
+    OVERRIDE_PARSER_CLASSES = {
+        **_RuntimeSpiffBpmnParser.OVERRIDE_PARSER_CLASSES,
+        full_tag("callActivity"): (
+            SignalMetadataCallActivityParser,
+            MappedCallActivity,
+        ),
+    }
+
+    def get_subprocess_specs(
+        self, name: str, specs: Any = None, require_call_activity_specs: bool = False
+    ) -> Any:
+        # Spiff's recursive calls omit the flag. Override the default for every
+        # level so even calls inside embedded subprocesses can remain unresolved.
+        return super().get_subprocess_specs(
+            name, specs, require_call_activity_specs=False
+        )
+
+
+def _add_bpmn_and_select_process(
+    parser: _RuntimeSpiffBpmnParser,
+    source: bytes,
+    process_id: str | None,
+    collaboration: Mapping[str, Any] | None,
+) -> str:
+    parser.add_bpmn_str(
+        collaboration_parser_source(source) if collaboration else source,
+        filename="runtime-workflow.bpmn",
+    )
+    if process_id is not None:
+        return process_id
+    process_ids = parser.get_process_ids()
+    if len(process_ids) != 1:
+        raise ValidationError(
+            "A BPMN process id must be supplied when the file contains "
+            "multiple executable processes"
+        )
+    return process_ids[0]
+
+
+def _parse_signal_specs(
+    *,
+    bpmn_xml: str | bytes,
+    dmn_xml: str | bytes | None,
+    bpmn_process_id: str | None,
+    collaboration: Mapping[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Discover signal event specs without constructing an executable workflow."""
+    parser = _SignalMetadataBpmnParser(
+        validator=None,
+        use_noop_dmn_engine=dmn_xml is None,
+        manage_external_messages=collaboration is None,
+    )
+    selected_process_id = _add_bpmn_and_select_process(
+        parser, _coerce_xml_bytes(bpmn_xml), bpmn_process_id, collaboration
+    )
+    if dmn_xml is not None:
+        parser.add_dmn_str(_coerce_xml_bytes(dmn_xml), filename="runtime-workflow.dmn")
+    spec = parser.get_spec(selected_process_id)
+    subprocess_specs = {
+        name: child
+        for name, child in parser.get_subprocess_specs(selected_process_id).items()
+        if child is not None
+    }
+    adapt_signal_definitions(spec, subprocess_specs)
+    adapt_event_gateway_specs(spec, subprocess_specs)
+    return spec, subprocess_specs
 
 
 def _adapt_timer_cycle_literals(spec: Any) -> None:
@@ -432,20 +504,9 @@ def _build_workflow(
         manage_external_messages=collaboration is None,
     )
     source = _coerce_xml_bytes(bpmn_xml)
-    parser.add_bpmn_str(
-        collaboration_parser_source(source) if collaboration else source,
-        filename="runtime-workflow.bpmn",
+    selected_process_id = _add_bpmn_and_select_process(
+        parser, source, bpmn_process_id, collaboration
     )
-    if bpmn_process_id is None:
-        process_ids = parser.get_process_ids()
-        if len(process_ids) != 1:
-            raise ValidationError(
-                "A BPMN process id must be supplied when the file contains "
-                "multiple executable processes"
-            )
-        selected_process_id = process_ids[0]
-    else:
-        selected_process_id = bpmn_process_id
 
     called_process_sources = _load_called_process_definitions(
         parser,

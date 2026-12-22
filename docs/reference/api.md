@@ -146,7 +146,7 @@ order is the order shown below; `tenant_id` is always first.
 | Command | Fields, in order | Returns |
 |---|---|---|
 | `PublishSignalCommand` | `tenant_id: str`, `signal_name: str`, `user_id: int`, `occurrence_id: str`, `payload: Any = None`, `published_at: datetime \| None = None` | `SignalPublicationModel` |
-| `RunSignalDeliveriesCommand` | `tenant_id: str`, `limit: int = 100`, `now: datetime \| None = None` | `list[SignalDeliveryModel]` |
+| `RunSignalDeliveriesCommand` | `tenant_id: str`, `limit: int = 100`, `now: datetime \| None = None`, `call_activity_resolver: CallActivityResolver \| None = None` | `list[SignalDeliveryModel]` |
 
 `PublishSignalCommand` validates publisher membership, then requires
 `SIGNAL_PUBLISH_COMMAND` (`"signal.publish"`) with `execute` permission on the
@@ -155,6 +155,14 @@ The runner has no acting-user authorization check. The host must restrict
 invocation and validate the allowed tenant before dispatch. Both commands
 preserve caller-owned transactions, including when dispatched with a
 `Connection`.
+
+Signal metadata discovery during import and registry refresh does not require
+external called processes to be loaded. To execute a Signal Start with an
+external Call Activity, supply the same tenant-aware resolver used for manual
+process initialization to `RunSignalDeliveriesCommand` or
+`run_signal_deliveries`. The resolver receives the new parent instance and
+definition IDs and tenant ID. A failed resolution leaves the delivery pending
+for retry and does not persist a partial instance.
 
 Signal Start subscriptions are supported for single-process definitions.
 Each matching Start Event starts independently. Multiple Starts made entirely

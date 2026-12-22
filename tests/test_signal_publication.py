@@ -647,6 +647,93 @@ def test_registry_backfills_existing_workflows_without_running_them(session, act
     assert run(session, actor[0])[0].status == "delivered"
 
 
+@pytest.mark.parametrize("registry_version, embedded", [(0, False), (1, True)])
+def test_signal_start_with_external_call_activity(
+    session, actor, registry_version, embedded
+):
+    call = '<callActivity id="call_child" calledElement="child_process"/>'
+    body = (
+        '<startEvent id="signal_start">'
+        '<signalEventDefinition signalRef="sig"/></startEvent>'
+    )
+    if embedded:
+        body += (
+            flow("signal_start", "subprocess")
+            + '<subProcess id="subprocess"><startEvent id="inner_start"/>'
+            + flow("inner_start", "call_child")
+            + call
+            + flow("call_child", "inner_end")
+            + '<endEvent id="inner_end"/></subProcess>'
+            + flow("subprocess", "end")
+        )
+    else:
+        body += flow("signal_start", "call_child") + call + flow("call_child", "end")
+    parent = deploy(
+        session, actor, model(body + '<endEvent id="end"/>', "parent"), "parent"
+    )
+    subscription = session.scalars(select(SignalSubscriptionModel)).one()
+    assert subscription.definition_id == parent.id
+    assert subscription.active
+
+    # Both registry refresh paths must work without loading the child.
+    session.get(SignalRegistryStateModel, actor[0]).version = registry_version
+    if registry_version == 0:
+        session.execute(delete(SignalSubscriptionModel))
+    api.reconcile_signal_start_definitions(
+        session,
+        tenant_id=actor[0],
+        process_model_identifier=parent.process_model_identifier,
+        definition_ids=[parent.id],
+        now=NOW,
+    )
+    publish(session, actor)
+    assert session.get(SignalRegistryStateModel, actor[0]).version == 2
+
+    # The actual execution still requires the real child and must be retryable.
+    pending = run(session, actor[0])[0]
+    assert pending.status == "pending"
+    assert "no call_activity_resolver was supplied" in pending.last_error
+    assert list(session.scalars(select(ProcessInstanceModel))) == []
+
+    child = model(
+        '<startEvent id="child_start"/>'
+        + flow("child_start", "child_work")
+        + script("child_work", "child_called = True")
+        + flow("child_work", "child_end")
+        + '<endEvent id="child_end"/>',
+        "child_process",
+    )
+    contexts = []
+
+    def resolver(context):
+        contexts.append(context)
+        return api.CallActivityDefinition("child_process", child)
+
+    retry_at = NOW + timedelta(seconds=30)
+    if embedded:
+        deliveries = api.run_signal_deliveries(
+            session, tenant_id=actor[0], now=retry_at, call_activity_resolver=resolver
+        )
+    else:
+        deliveries = api.execute_command(
+            session,
+            api.RunSignalDeliveriesCommand(
+                actor[0],
+                now=retry_at,
+                call_activity_resolver=resolver,
+            ),
+        )
+    assert [(row.id, row.status, row.attempts) for row in deliveries] == [
+        (pending.id, "delivered", 2)
+    ]
+    instance = session.scalars(select(ProcessInstanceModel)).one()
+    assert instance.status == "complete"
+    assert contexts == [
+        api.CallActivityContext(actor[0], "child_process", instance.id, parent.id)
+    ]
+    assert data(instance)["child_called"] is True
+
+
 def test_delivery_rollback_restores_wait_and_receipt(session, actor):
     instance = start(session, actor, deploy(session, actor, waiter()))
     publish(session, actor)
@@ -1905,11 +1992,93 @@ def test_legacy_signal_end_state_restores_publication_without_restarting(
     assert len(list(session.scalars(select(SignalPublicationModel)))) == 1
 
 
+@pytest.mark.parametrize("embedded", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_signal_end_recovery_is_scoped_to_its_own_process(
+    session, actor, embedded, legacy
+):
+    from SpiffWorkflow.bpmn.specs.event_definitions.simple import NoneEventDefinition
+
+    from m8flow_core.services.workflow_runtime import (
+        _WORKFLOW_SERIALIZER,
+        _persist_workflow_recovery_state,
+    )
+
+    body = (
+        '<startEvent id="start"/>'
+        + flow("start", "call")
+        + '<callActivity id="call" calledElement="child"/>'
+        + flow("call", "parent_gate")
+        + '<userTask id="parent_gate"/>'
+        + flow("parent_gate", "end")
+        + '<endEvent id="end"><signalEventDefinition signalRef="sig"/></endEvent>'
+    )
+    if embedded:
+        body = (
+            '<startEvent id="outer_start"/>'
+            + flow("outer_start", "subprocess")
+            + f'<subProcess id="subprocess">{body}</subProcess>'
+            + flow("subprocess", "outer_end")
+            + '<endEvent id="outer_end"/>'
+        )
+    parent = deploy(session, actor, model(body, "parent"))
+    child = model(
+        '<startEvent id="child_start"/>'
+        + flow("child_start", "child_gate")
+        + '<userTask id="child_gate"/>'
+        + flow("child_gate", "end")
+        + '<endEvent id="end"/>',
+        "child",
+    )
+    instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=actor[0],
+            bpmn_process_definition_id=parent.id,
+            process_initiator_id=actor[1],
+            started_at=NOW,
+            call_activity_resolver=lambda _: api.CallActivityDefinition("child", child),
+        ),
+    )
+    workflow = _WORKFLOW_SERIALIZER.deserialize_json(instance.workflow_state_json)
+    child_end = workflow.subprocess_specs["child"].task_specs["end"]
+    assert isinstance(child_end.event_definition, NoneEventDefinition)
+    if legacy:
+        scope = workflow.subprocess_specs["subprocess"] if embedded else workflow.spec
+        scope.task_specs["end"].event_definition = NoneEventDefinition()
+        _persist_workflow_recovery_state(session, instance, workflow)
+    session.commit()
+
+    # Finishing the external child must not publish the parent's signal.
+    [item] = api.get_pending_tasks(session, tenant_id=actor[0], user_id=actor[1])
+    api.execute_command(session, api.ClaimTaskCommand(actor[0], item.id, actor[1]))
+    api.execute_command(session, api.CompleteTaskCommand(actor[0], item.id, actor[1]))
+    assert list(session.scalars(select(SignalPublicationModel))) == []
+    session.commit()
+
+    # Only the parent's Signal End publishes, including after legacy repair.
+    [item] = api.get_pending_tasks(session, tenant_id=actor[0], user_id=actor[1])
+    api.execute_command(session, api.ClaimTaskCommand(actor[0], item.id, actor[1]))
+    api.execute_command(session, api.CompleteTaskCommand(actor[0], item.id, actor[1]))
+    assert instance.status == "complete"
+    [publication] = session.scalars(select(SignalPublicationModel))
+    assert publication.signal_name == "Notice"
+    assert publication.source_process_instance_id == instance.id
+
+
 @pytest.mark.parametrize("invalid", ["missing-name", "missing-reference"])
-def test_invalid_signal_definition_is_rejected_before_storage(session, actor, invalid):
+@pytest.mark.parametrize("external_call", [False, True])
+def test_invalid_signal_definition_is_rejected_before_storage(
+    session, actor, invalid, external_call
+):
     from m8flow_core.models import BpmnProcessDefinitionModel
 
     xml = waiter()
+    if external_call:
+        xml = xml.replace(
+            script("after", "after_catch = True"),
+            '<callActivity id="after" calledElement="external"/>',
+        )
     if invalid == "missing-name":
         xml = xml.replace('name="Notice"', 'name=""')
     else:
