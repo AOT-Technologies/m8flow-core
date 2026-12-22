@@ -36,6 +36,7 @@ from m8flow_core.services.collaborations import (
 )
 from m8flow_core.services.lane_assignment import (
     enroll_definition_lane_owners,
+    validate_fallback_group,
     validate_initiator_lanes,
 )
 from m8flow_core.services.manual_task_retries import manual_retry_limits
@@ -212,6 +213,11 @@ def import_bpmn_process_definition(
     validate_initiator_lanes(
         effective_properties_json,
         bpmn_lane_names=_bpmn_lane_names(source_bpmn_xml_text),
+    )
+    validate_fallback_group(
+        session,
+        tenant_id=tenant_id,
+        properties_json=effective_properties_json,
     )
 
     is_new_definition = definition is None

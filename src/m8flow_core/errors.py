@@ -53,6 +53,10 @@ class MessageDeliveryConflictError(InvalidStateError):
     """A committed delivery ID was reused with different inputs."""
 
 
+class StartKeyConflictError(InvalidStateError):
+    """A start key was reused with different request inputs."""
+
+
 class DataStoreExecutionError(BpmnCoreError, RuntimeError):
     """A persistent Data Store could not be read or written."""
 
@@ -117,6 +121,7 @@ __all__ = [
     "RetryInstanceStateError",
     "ServiceTaskExecutionError",
     "StartConditionNotMetError",
+    "StartKeyConflictError",
     "TaskRetryLimitExceededError",
     "UnknownTaskRunError",
     "ValidationError",

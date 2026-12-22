@@ -40,6 +40,17 @@ and what each version part means.
 
 ### Added
 
+- Added typed, size-limited JSON `start_input` and tenant-scoped idempotency
+  `start_key` support to process starts. Repeated matching keys return the
+  original instance; conflicting request data raises `StartKeyConflictError`.
+- Added `execution_started_at` to keyed starts so concurrent retries can claim
+  an interrupted start once. A marker with no saved workflow state is surfaced
+  for host recovery and is not executed again automatically.
+- Added a tenant-qualified task `fallback_group_id`, a host-managed
+  `UserModel.is_service_account` flag, and `GetPendingTasksQuery.unassigned_only`
+  for tasks with no eligible human owner. Service accounts are filtered from
+  task ownership and assignment.
+
 - Track when users claim tasks and add unclaim, reassignment, and takeover
   commands with tenant-scoped permissions and assignment history. Reassignment
   requires `task.reassign` and `task.override`, which the basic `admin` role

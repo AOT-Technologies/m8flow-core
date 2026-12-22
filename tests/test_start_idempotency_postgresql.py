@@ -1,0 +1,314 @@
+#
+# SPDX-FileCopyrightText: 2026 AOT Technologies
+# SPDX-License-Identifier: Apache-2.0
+#
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import Barrier, local
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from m8flow_core import api
+from m8flow_core.db import build_session_factory
+from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.tenant import M8flowTenantModel
+from m8flow_core.models.user import UserModel
+from m8flow_core.models.work_item import WorkItemModel
+from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
+
+_START = datetime(2026, 12, 22, tzinfo=UTC)
+_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  id="StartKeyDefinitions" targetNamespace="http://m8flow.example/start-key">
+  <bpmn:process id="StartKeyProcess" isExecutable="true">
+    <bpmn:startEvent id="Start" />
+    <bpmn:sequenceFlow id="Flow_1" sourceRef="Start" targetRef="Review" />
+    <bpmn:userTask id="Review" name="Review" />
+    <bpmn:sequenceFlow id="Flow_2" sourceRef="Review" targetRef="End" />
+    <bpmn:endEvent id="End" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
+_SHARED_TRANSACTION_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  id="SharedStartDefinitions" targetNamespace="http://m8flow.example/start">
+  <bpmn:signal id="Notice" name="Notice" />
+  <bpmn:process id="SharedStartProcess" isExecutable="true">
+    <bpmn:startEvent id="Start" />
+    <bpmn:sequenceFlow id="StartToCatch" sourceRef="Start" targetRef="Catch" />
+    <bpmn:intermediateCatchEvent id="Catch">
+      <bpmn:signalEventDefinition signalRef="Notice" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="CatchToReview" sourceRef="Catch" targetRef="Review" />
+    <bpmn:userTask id="Review" name="Review" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
+
+def _postgres_only(engine) -> None:
+    if engine.dialect.name != "postgresql":
+        pytest.skip("start concurrency and process-kill checks require PostgreSQL")
+
+
+def _seed(
+    session: Session, suffix: str, source: str = _BPMN
+) -> tuple[M8flowTenantModel, UserModel, int]:
+    tenant = M8flowTenantModel(id=f"start-key-{suffix}", name=suffix, slug=suffix)
+    user = UserModel(
+        username=f"start-key-user-{suffix}",
+        email=f"start-key-user-{suffix}@example.com",
+        service=f"https://identity.example/realms/start-key-{suffix}",
+        service_id=f"start-key-user-{suffix}",
+    )
+    session.add_all([tenant, user])
+    session.flush()
+    ensure_v1_role(
+        session, tenant_id=tenant.id, role_name=ROLE_ADMIN, user_ids=[user.id]
+    )
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier=f"start-key-model-{suffix}",
+            user_id=user.id,
+            source_bpmn_xml=source,
+        ),
+    )
+    session.commit()
+    return tenant, user, definition.id
+
+
+def _start(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: int,
+    definition_id: int,
+    key: str,
+) -> api.ProcessInstanceStartResult:
+    return api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant_id,
+            bpmn_process_definition_id=definition_id,
+            process_initiator_id=user_id,
+            start_input={"key_in_form": key},
+            start_key=key,
+            started_at=_START,
+        ),
+    )
+
+
+def test_eight_concurrent_starts_with_one_key_create_one_instance(
+    engine, session: Session
+) -> None:
+    _postgres_only(engine)
+    tenant, user, definition_id = _seed(session, "concurrent")
+    session_factory = build_session_factory(engine)
+
+    def start_once() -> int:
+        with session_factory() as worker:
+            result = _start(
+                worker,
+                tenant_id=tenant.id,
+                user_id=user.id,
+                definition_id=definition_id,
+                key="same-concurrent-key",
+            )
+            worker.commit()
+            return result.instance.id
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        instance_ids = list(pool.map(lambda _: start_once(), range(8)))
+
+    assert len(set(instance_ids)) == 1
+    assert (
+        session.scalar(
+            select(func.count())
+            .select_from(ProcessInstanceModel)
+            .where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.start_key == "same-concurrent-key",
+            )
+        )
+        == 1
+    )
+
+
+def test_shared_transaction_key_conflict_uses_savepoint_and_one_instance(
+    engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _postgres_only(engine)
+    tenant, user, definition_id = _seed(
+        session, "shared-concurrent", _SHARED_TRANSACTION_BPMN
+    )
+    session_factory = build_session_factory(engine)
+    initial_lookups = Barrier(8)
+    thread_state = local()
+
+    from m8flow_core.services import workflow_runtime
+
+    find_start_key = workflow_runtime._find_start_key
+
+    def synchronize_initial_lookup(*args, **kwargs):
+        if not getattr(thread_state, "waited", False):
+            thread_state.waited = True
+            initial_lookups.wait(timeout=30)
+        return find_start_key(*args, **kwargs)
+
+    monkeypatch.setattr(workflow_runtime, "_find_start_key", synchronize_initial_lookup)
+
+    def start_once() -> tuple[int, bool]:
+        with session_factory() as worker:
+            result = _start(
+                worker,
+                tenant_id=tenant.id,
+                user_id=user.id,
+                definition_id=definition_id,
+                key="same-shared-transaction-key",
+            )
+            worker.commit()
+            return result.instance.id, result.created
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: start_once(), range(8)))
+
+    assert len({instance_id for instance_id, _ in results}) == 1
+    assert sum(created for _, created in results) == 1
+    assert (
+        session.scalar(
+            select(func.count())
+            .select_from(ProcessInstanceModel)
+            .where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.start_key == "same-shared-transaction-key",
+            )
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("crash_point", ["before_marker", "after_marker"])
+def test_child_process_crash_windows_are_idempotent(
+    engine,
+    session: Session,
+    crash_point: str,
+) -> None:
+    _postgres_only(engine)
+    tenant, user, definition_id = _seed(session, f"crash-{crash_point}")
+    database_url = engine.url.render_as_string(hide_password=False)
+    child_source = r"""
+import os
+import sys
+from sqlalchemy.orm import Session
+from m8flow_core import api
+from m8flow_core.db import build_engine
+import m8flow_core.services.workflow_runtime as runtime
+
+database_url, tenant_id, user_id, definition_id, key, point = sys.argv[1:]
+engine = build_engine(database_url)
+session = Session(bind=engine)
+if point == "before_marker":
+    runtime._claim_start_execution_independently = lambda *args, **kwargs: os._exit(71)
+else:
+    original = runtime._claim_start_execution_independently
+    def claim_then_exit(*args, **kwargs):
+        original(*args, **kwargs)
+        os._exit(72)
+    runtime._claim_start_execution_independently = claim_then_exit
+api.execute_command(session, api.InitializeProcessInstanceFromDefinitionCommand(
+    tenant_id=tenant_id,
+    bpmn_process_definition_id=int(definition_id),
+    process_initiator_id=int(user_id),
+    start_input={"key_in_form": key},
+    start_key=key,
+))
+"""
+    key = f"crash-key-{crash_point}"
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            child_source,
+            database_url,
+            tenant.id,
+            str(user.id),
+            str(definition_id),
+            key,
+            crash_point,
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        check=False,
+        timeout=60,
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+    )
+    assert child.returncode == (71 if crash_point == "before_marker" else 72), (
+        child.stdout,
+        child.stderr,
+    )
+
+    if crash_point == "before_marker":
+        session_factory = build_session_factory(engine)
+
+        def retry_start() -> tuple[int, bool]:
+            with session_factory() as worker:
+                result = _start(
+                    worker,
+                    tenant_id=tenant.id,
+                    user_id=user.id,
+                    definition_id=definition_id,
+                    key=key,
+                )
+                worker.commit()
+                return result.instance.id, result.created
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            retries = list(pool.map(lambda _: retry_start(), range(8)))
+        assert len({instance_id for instance_id, _ in retries}) == 1
+        result = _start(
+            session,
+            tenant_id=tenant.id,
+            user_id=user.id,
+            definition_id=definition_id,
+            key=key,
+        )
+    else:
+        result = _start(
+            session,
+            tenant_id=tenant.id,
+            user_id=user.id,
+            definition_id=definition_id,
+            key=key,
+        )
+    session.commit()
+
+    assert result.created is False
+    if crash_point == "before_marker":
+        assert result.instance.workflow_state_json is not None
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(WorkItemModel)
+                .where(
+                    WorkItemModel.m8f_tenant_id == tenant.id,
+                    WorkItemModel.process_instance_id == result.instance.id,
+                )
+            )
+            == 1
+        )
+    else:
+        assert result.instance.execution_started_at is not None
+        assert result.instance.workflow_state_json is None

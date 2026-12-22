@@ -132,12 +132,13 @@ outer whitespace, ignoring case. A lane element with no `name`, or a name that
 is empty or only whitespace, counts as no lane.
 
 1. **No lane.** The user who started the instance is the only potential
-   owner, labelled `process_initiator`.
+   owner, labelled `process_initiator`, if that user is a person. Service
+   accounts are never task owners.
 2. **Initiator lane.** A lane listed in
-   `properties_json["initiator_lanes"]` behaves like no lane: the initiator
+   `properties_json["initiator_lanes"]` behaves like no lane: a human initiator
    only, labelled `process_initiator`. `lane_owners` and the lane group are not
    consulted. A lane is never an initiator lane because of its name.
-3. **Named lane owners.** For any other lane, the users listed for it in
+3. **Named lane owners.** For any other lane, human users listed for it in
    `lane_owners` are potential owners, labelled `lane_owner`. The mapping
    comes from `properties_json["lane_owners"]`, unless the task's data has a
    `lane_owners` mapping (for example, set by an earlier script task), which
@@ -145,13 +146,17 @@ is empty or only whitespace, counts as no lane.
    logged warning.
 4. **Owners join the lane group.** Each tenant has one group per lane. Named
    lane owners are added to it, at import and when a task runs.
-5. **Lane group members.** Every other tenant member of the lane group is a
+5. **Lane group members.** Every other human tenant member of the lane group is a
    potential owner, labelled `lane_assignment`.
 6. **One row per user.** A user appears once per work item. A named owner who
    is also a group member is labelled `lane_owner`.
-7. **No owners.** A work item with no potential owners waits as `READY` until
-   your application adds some, for example with
-   `assign_pending_tasks_for_user`.
+7. **Fallback group.** If normal rules find no eligible human owner,
+   `properties_json["fallback_group_id"]` supplies potential owners with the
+   `fallback_group` label. Its ID becomes the work item's `lane_assignment_id`
+   so later group members can be assigned with `assign_pending_tasks_for_user`.
+8. **No eligible owners.** A work item with no potential owners waits as
+   `READY`. Find it with `GetPendingTasksQuery(unassigned_only=True)`. A missing
+   or empty fallback group is logged without task data.
 
 When a task is materialized again, for example after a resume or retry, users
 who now qualify are added. Existing potential owners are never removed.
@@ -162,6 +167,10 @@ user as initiator, so put their human tasks in a lane.
 `initiator_lanes` is validated at import: it must be a list of non-empty lane
 names that exist in the BPMN, and none of them may also be a key in
 `lane_owners`.
+`fallback_group_id`, when supplied, must be a positive integer ID for a
+tenant-qualified group. Existing users with `is_service_account = NULL` count
+as people; the host sets this nullable field and core does not infer it from
+usernames.
 
 ## Not supported yet
 

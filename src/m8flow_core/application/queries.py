@@ -28,6 +28,7 @@ class ListSignalDeliveriesQuery:
 class GetPendingTasksQuery:
     tenant_id: str
     user_id: int | None = None
+    unassigned_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)

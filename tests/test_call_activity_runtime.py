@@ -248,7 +248,44 @@ def test_call_activity_waits_in_child_then_parent_completes(session: Session) ->
         ),
     )
     assert refreshed.status == api.ProcessInstanceStatus.complete
+
+
+def test_keyed_start_input_maps_into_call_activity_child(session: Session) -> None:
+    tenant, user = _seed(session)
+    resolver_contexts: list[api.CallActivityContext] = []
+
+    def resolver(context: api.CallActivityContext) -> api.CallActivityDefinition:
+        resolver_contexts.append(context)
+        return api.CallActivityDefinition("child_process", MAPPED_SCRIPT_CHILD_BPMN)
+
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="start-input-call-parent",
+            user_id=user.id,
+            source_bpmn_xml=MAPPED_PARENT_BPMN,
+        ),
+    )
+
+    result = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            start_input={"customerName": "Ada"},
+            start_key="start-input-call-key",
+            call_activity_resolver=resolver,
+        ),
+    )
+
+    assert result.created is True
+    assert result.instance.status == api.ProcessInstanceStatus.complete
+    data = json.loads(result.instance.workflow_state_json)["data"]
+    assert data["customerId"] == "Ada_id"
     assert len(resolver_contexts) == 1
+    assert resolver_contexts[0].tenant_id == tenant.id
 
 
 @pytest.mark.parametrize(

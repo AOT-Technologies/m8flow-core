@@ -124,6 +124,8 @@ EXPECTED_COMMAND_FIELDS = {
         "bpmn_process_id",
         "call_activity_resolver",
         "collaboration_correlation_key",
+        "start_input",
+        "start_key",
     ],
     InitializeProcessInstanceWorkflowCommand: [
         "tenant_id",
@@ -162,7 +164,7 @@ EXPECTED_QUERY_FIELDS = {
     GetProcessInstanceCompensationsQuery: ["tenant_id", "process_instance_id"],
     GetSignalPublicationQuery: ["tenant_id", "occurrence_id"],
     ListSignalDeliveriesQuery: ["tenant_id", "occurrence_id"],
-    GetPendingTasksQuery: ["tenant_id", "user_id"],
+    GetPendingTasksQuery: ["tenant_id", "user_id", "unassigned_only"],
     GetProcessInstanceEventsQuery: ["tenant_id", "process_instance_id"],
     GetProcessInstanceMetadataQuery: ["tenant_id", "process_instance_id"],
     GetProcessInstanceQuery: ["tenant_id", "process_instance_id"],
@@ -191,6 +193,10 @@ def test_public_result_models_retain_response_attributes() -> None:
         "created_at",
         "workflow_engine_version",
         "collaboration_correlation_key",
+        "start_input",
+        "start_key",
+        "start_request_digest",
+        "execution_started_at",
     }.issubset(ProcessInstanceModel.__mapper__.attrs.keys())
     assert {
         "id",
@@ -493,6 +499,7 @@ def test_work_item_user_added_by_values_are_stable() -> None:
         "lane_assignment",
         "lane_owner",
         "process_initiator",
+        "fallback_group",
     }
     assert all(member == member.value for member in WorkItemUserAddedBy)
 

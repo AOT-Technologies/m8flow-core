@@ -48,6 +48,7 @@ from m8flow_core.application.queries import (
     TaskRetryAvailability,
     TaskRetryUnavailableReason,
 )
+from m8flow_core.application.results import ProcessInstanceStartResult
 
 if TYPE_CHECKING:
     from m8flow_core.application.dispatcher import execute_command, execute_query
@@ -85,6 +86,7 @@ __all__ = [
     "ImportBpmnProcessDefinitionCommand",
     "InitializeProcessInstanceFromDefinitionCommand",
     "InitializeProcessInstanceWorkflowCommand",
+    "ProcessInstanceStartResult",
     "ListErrorProcessInstancesQuery",
     "ListProcessInstancesQuery",
     "ListSuspendedProcessInstancesQuery",

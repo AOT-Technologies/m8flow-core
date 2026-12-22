@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, String, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from m8flow_core.models.base import Base
@@ -28,6 +28,7 @@ class UserModel(Base):
     realm_identifier: Mapped[str | None] = mapped_column(String(255))
     external_org_id: Mapped[str | None] = mapped_column(String(255))
     external_user_id: Mapped[str | None] = mapped_column(String(255))
+    is_service_account: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

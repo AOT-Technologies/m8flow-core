@@ -44,6 +44,11 @@ with `ensure_v1_role`, as described in
 `GetPendingTasksQuery` with the user's `user_id` to see which work items they
 can claim. The error message names the check that failed.
 
+To find open work items without an eligible human owner, query with
+`GetPendingTasksQuery(tenant_id=..., unassigned_only=True)`. Check that a
+configured `fallback_group_id` names a tenant-qualified group with members who
+are not service accounts.
+
 ## A user doesn't see a task they expect
 
 **Cause:** one of the following:
@@ -54,6 +59,8 @@ can claim. The error message names the check that failed.
   it and logs a warning from the `m8flow_core.services.lane_assignment`
   logger.
 - The task has no lane, so it went to the user who started the instance.
+- Every normal owner is a service account, and no eligible fallback group
+  member is available.
 
 **Fix:** check your application's logs for the lane owner warning. Correct the
 owners in `lane_owners` when you import the definition, or list the lane in

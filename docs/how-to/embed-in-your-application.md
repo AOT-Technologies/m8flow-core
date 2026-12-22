@@ -159,6 +159,14 @@ iteration only and leaves it through the loop's output mapping.
 To seed metadata when the process starts, use
 `InitializeProcessInstanceFromDefinitionCommand.submission_metadata`.
 
+For structured start data, pass a JSON object through `start_input`. Unlike
+`submission_metadata`, it preserves JSON types and is limited to 1 MiB of
+serialized UTF-8. Use `start_key` when a caller may retry after a timeout:
+matching requests return the same instance. Check `result.created` to tell
+whether this call created it, and use `result.instance` for the process model.
+The host chooses the key and should not assume this prevents an external call
+from running more than once.
+
 ## Assign tasks through lanes
 
 The library assigns a user task to the users who own its BPMN lane. Set the
@@ -193,11 +201,17 @@ A lane is never treated as the initiator's because of its name. Import rejects
 an `initiator_lanes` entry that names no lane in the BPMN, or that also has a
 key in `lane_owners`, with `ValidationError`.
 
-`lane_owners` is optional. If a lane has no owners, the process still starts
-and the work item waits as `READY` with no potential owners. When your
-application later syncs lane group membership from its directory, call
-`api.assign_pending_tasks_for_user(session, tenant_id=..., user_id=...)` to add
-the user to the waiting work items in their lanes.
+`lane_owners` is optional. If the normal rules find no eligible person, set a
+tenant-qualified group ID as `fallback_group_id` in the definition properties.
+Fallback members become potential owners, and later members can be added with
+`api.assign_pending_tasks_for_user(session, tenant_id=..., user_id=...)`. If no
+eligible fallback member exists, the task remains open and appears in
+`GetPendingTasksQuery(tenant_id=..., unassigned_only=True)`.
+
+Mark host-managed service accounts with `UserModel.is_service_account = True`.
+Core allows them to start a process, but excludes them from task ownership and
+task assignment operations. Existing user rows with `NULL` are treated as
+people. Core does not infer account type from usernames.
 
 ## Read the workflow state back
 

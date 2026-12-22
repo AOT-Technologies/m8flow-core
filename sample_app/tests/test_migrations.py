@@ -35,7 +35,7 @@ COMPENSATION_TABLES = {"compensation_scope", "compensation_run", "compensation_r
 COLLABORATION_REVISION = "20261112_0005"
 COLLABORATION_INDEX = "ix_process_instance_collaboration_lookup"
 COLLABORATION_FK = "fk_process_instance_definition_tenant"
-HEAD_REVISION = "20261221_0011"
+HEAD_REVISION = "20261222_0014"
 PROCESS_TENANT_INDEX = "m8f_bpmn_process_tenant_id_key"
 PROCESS_TENANT_FK = "fk_process_instance_process_tenant"
 PARENT_INDEXES = {
@@ -257,6 +257,22 @@ def test_upgrade_from_previous_head_adds_indexes_and_preserves_data(migration_da
     assert_signal_schema(engine)
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT value FROM secret")) == "keep me"
+        assert (
+            connection.scalar(
+                text('SELECT is_service_account FROM "user" WHERE service_id = :key'),
+                {"key": "preserved"},
+            )
+            is None
+        )
+        process_instance_columns = {
+            column["name"] for column in inspect(engine).get_columns("process_instance")
+        }
+        assert {
+            "start_input",
+            "start_key",
+            "start_request_digest",
+            "execution_started_at",
+        } <= process_instance_columns
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version"))
             == "host-owned"

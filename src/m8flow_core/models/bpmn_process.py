@@ -14,6 +14,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from m8flow_core.models.base import Base
 from m8flow_core.models.tenant_scoped import M8fTenantScopedMixin, TenantScoped
 
+BPMN_PROCESS_IDENTIFIER_KEY = "__m8f_process_identifier"
+
 
 class BpmnProcessModel(M8fTenantScopedMixin, TenantScoped, Base):
     __tablename__ = "bpmn_process"

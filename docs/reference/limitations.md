@@ -17,6 +17,7 @@ The library covers the following:
 - Importing BPMN and DMN definitions
 - Starting process instances from stored definitions
 - Building human task worklists, and claiming and completing tasks
+- Lane and fallback-group task assignment with host-marked service accounts
 - Storing task payloads as process metadata, and reading metadata and event
   history
 - Suspending, resuming, erroring, retrying, and terminating process instances
@@ -25,6 +26,25 @@ The library covers the following:
 - Tenant membership checks and command permissions for the main workflow
   commands
 - Caller-owned transactions through a `Session` or `Connection`
+
+## Idempotent process starts
+
+`start_key` guarantees one process instance per tenant and key. A repeated
+request with the same digest returns the stored instance. `execution_started_at`
+marks when workflow execution may have begun. If it is set while workflow state
+is missing, core returns the instance without running it again; hosts should
+surface this state for recovery or investigation. Core does not determine
+whether an external step completed before a crash.
+
+Signal, message, compensation, and multi-participant collaboration starts keep
+their instance and workflow work in the caller's transaction. If that
+transaction rolls back, the instance is removed and an external call made by a
+workflow step can be repeated by a later start.
+
+On SQLite, the start marker uses the caller's transaction because SQLite
+cannot commit an independent writer while that transaction is open. Use one
+process-start worker with SQLite; concurrent keyed starts are covered on
+PostgreSQL.
 
 ## Authorization
 

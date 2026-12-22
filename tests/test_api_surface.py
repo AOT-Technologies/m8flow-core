@@ -27,6 +27,8 @@ EXPECTED_PUBLIC_API = frozenset(
         "MessageDeliveryReceiptModel",
         "AmbiguousMessageCorrelationError",
         "MessageDeliveryConflictError",
+        "StartKeyConflictError",
+        "ProcessInstanceStartResult",
         "MESSAGE_CORRELATE_COMMAND",
         "validate_message_bpmn",
         "PublishSignalCommand",

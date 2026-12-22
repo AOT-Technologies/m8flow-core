@@ -22,6 +22,7 @@ from m8flow_core.models.conditional_starts import (
     ConditionalStartStateModel,
     ProcessModelFactLogModel,
 )
+from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
@@ -677,6 +678,27 @@ def test_manual_start_with_data_meeting_the_condition_starts_beside_the_watcher(
 
     assert len(_instances(session)) == 2
     assert len(list(session.scalars(select(WorkItemModel)))) == 2
+
+
+def test_manual_start_condition_can_read_typed_start_input(
+    session: Session, user: UserModel
+) -> None:
+    definition = _import(session, user, LOW_STOCK)
+
+    result = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=TENANT_ID,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            start_input={"stock_level": 10},
+            started_at=T0,
+        ),
+    )
+
+    assert isinstance(result, ProcessInstanceModel)
+    assert result.start_input == {"stock_level": 10}
+    assert len(result.work_items) == 1
 
 
 def test_manual_start_works_beside_a_conditional_start(

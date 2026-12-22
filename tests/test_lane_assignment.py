@@ -641,6 +641,174 @@ def test_assign_pending_tasks_for_user_fills_empty_lane(session: Session) -> Non
         api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=99999)
 
 
+def test_service_account_initiator_uses_fallback_group_and_late_join(
+    session: Session,
+) -> None:
+    admin = _user(session, "fallback-admin", admin=True)
+    service_account = _user(session, "workflow-agent")
+    service_account.is_service_account = True
+    ensure_v1_role(
+        session,
+        tenant_id=TENANT_A,
+        role_name=ROLE_ADMIN,
+        user_ids=[service_account.id],
+    )
+    group = GroupModel(
+        name="Fallback operators",
+        identifier=f"{TENANT_A}:fallback-operators",
+    )
+    session.add(group)
+    session.flush()
+    definition = _import(
+        session,
+        admin,
+        _bpmn(None),
+        properties_json={"fallback_group_id": group.id},
+    )
+
+    work_item = _start(session, definition, service_account)
+    assert work_item.lane_assignment_id == group.id
+    assert _owners(session, work_item) == set()
+    assert api.execute_query(
+        session,
+        api.GetPendingTasksQuery(tenant_id=TENANT_A, unassigned_only=True),
+    ) == [work_item]
+    _join(session, group, service_account)
+    with pytest.raises(api.AuthorizationError, match="Service accounts"):
+        api.assign_pending_tasks_for_user(
+            session, tenant_id=TENANT_A, user_id=service_account.id
+        )
+    assert _owners(session, work_item) == set()
+
+    late_joiner = _user(session, "fallback-late-joiner")
+    _join(session, group, late_joiner)
+    assigned = api.assign_pending_tasks_for_user(
+        session, tenant_id=TENANT_A, user_id=late_joiner.id
+    )
+
+    assert [item.id for item in assigned] == [work_item.id]
+    assert _owners(session, work_item) == {("fallback-late-joiner", "fallback_group")}
+
+
+def test_lane_owner_and_task_actions_exclude_service_accounts(
+    session: Session,
+) -> None:
+    admin = _user(session, "service-account-admin", admin=True)
+    service_account = _user(session, "service-account-owner")
+    service_account.is_service_account = True
+    definition = _import(
+        session,
+        admin,
+        _bpmn("Finance"),
+        properties_json={
+            "lane_owners": {"Finance": [service_account.username]},
+        },
+    )
+
+    work_item = _start(session, definition, admin)
+
+    assert _owners(session, work_item) == set()
+    assert service_account.id not in _group_member_ids(session, "Finance")
+    with pytest.raises(api.AuthorizationError, match="Service accounts"):
+        api.claim_task(
+            session,
+            tenant_id=TENANT_A,
+            work_item_id=work_item.id,
+            user_id=service_account.id,
+        )
+    with pytest.raises(api.AuthorizationError, match="Service accounts"):
+        api.complete_task(
+            session,
+            tenant_id=TENANT_A,
+            work_item_id=work_item.id,
+            user_id=service_account.id,
+        )
+    with pytest.raises(api.AuthorizationError, match="Service accounts"):
+        api.unclaim_task(
+            session,
+            tenant_id=TENANT_A,
+            work_item_id=work_item.id,
+            user_id=service_account.id,
+        )
+    with pytest.raises(api.AuthorizationError, match="Service accounts"):
+        api.take_over_task(
+            session,
+            tenant_id=TENANT_A,
+            work_item_id=work_item.id,
+            user_id=service_account.id,
+        )
+    with pytest.raises(api.AuthorizationError, match="Service accounts"):
+        api.reassign_task(
+            session,
+            tenant_id=TENANT_A,
+            work_item_id=work_item.id,
+            user_id=admin.id,
+            assignee_id=service_account.id,
+        )
+    with pytest.raises(api.AuthorizationError, match="Service accounts"):
+        api.assign_pending_tasks_for_user(
+            session, tenant_id=TENANT_A, user_id=service_account.id
+        )
+
+    dynamic_definition = _import(
+        session,
+        admin,
+        _bpmn(
+            "Finance",
+            process_id="Process_service_account_task_data",
+            script='lane_owners = {"Finance": ["service-account-owner"]}',
+        ),
+        properties_json={},
+        bpmn_identifier="service-account-task-data",
+    )
+    dynamic_item = _start(session, dynamic_definition, admin)
+    assert _owners(session, dynamic_item) == set()
+
+    operations = _lane_group(session, "Operations")
+    _join(session, operations, service_account)
+    group_member_definition = _import(
+        session,
+        admin,
+        _bpmn("Operations", process_id="Process_service_account_group"),
+        properties_json={},
+        bpmn_identifier="service-account-group-member",
+    )
+    group_member_item = _start(session, group_member_definition, admin)
+    assert _owners(session, group_member_item) == set()
+
+
+def test_fallback_group_import_rejects_foreign_or_missing_group(
+    session: Session,
+) -> None:
+    admin = _user(session, "fallback-validation-admin", admin=True)
+    foreign_group = GroupModel(name="foreign", identifier=f"{TENANT_B}:ops")
+    mixed_group = GroupModel(name="mixed", identifier=f"{TENANT_A}:mixed")
+    session.add(foreign_group)
+    session.add(mixed_group)
+    session.flush()
+    foreign_user = _user(session, "fallback-foreign-member", tenant_id=TENANT_B)
+    _join(session, mixed_group, foreign_user)
+
+    for group_id in (foreign_group.id, 987654321):
+        with pytest.raises(api.ValidationError, match="definition tenant"):
+            _import(
+                session,
+                admin,
+                _bpmn("Finance"),
+                properties_json={"fallback_group_id": group_id},
+                bpmn_identifier=f"fallback-invalid-{group_id}",
+            )
+
+    with pytest.raises(api.ValidationError, match="outside the definition tenant"):
+        _import(
+            session,
+            admin,
+            _bpmn("Finance"),
+            properties_json={"fallback_group_id": mixed_group.id},
+            bpmn_identifier="fallback-cross-tenant-member",
+        )
+
+
 # -- Scenario 17: re-materialization ------------------------------------------
 
 
@@ -820,8 +988,9 @@ def test_claim_task_function_rejects_added_by(session: Session) -> None:
         )
 
 
-def test_work_item_user_added_by_has_three_members() -> None:
+def test_work_item_user_added_by_has_four_members() -> None:
     assert sorted((member.name, member.value) for member in WorkItemUserAddedBy) == [
+        ("fallback_group", "fallback_group"),
         ("lane_assignment", "lane_assignment"),
         ("lane_owner", "lane_owner"),
         ("process_initiator", "process_initiator"),

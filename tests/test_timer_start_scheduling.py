@@ -14,7 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
+from m8flow_core.errors import StartKeyConflictError, ValidationError
+from m8flow_core.models.json_data import JsonDataModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.process_instance_metadata import ProcessInstanceMetadataModel
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
@@ -23,6 +26,7 @@ from m8flow_core.services import cron_timers
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.workflow_engine import _restore_workflow
 from m8flow_core.services.workflow_runtime import (
+    _resume_interrupted_start,
     _sync_timer_start_scheduler_jobs_for_definition,
 )
 
@@ -110,6 +114,44 @@ TIMER_AND_SIGNAL_START_BPMN = TIMER_AND_SIGNAL_START_BPMN.replace(
     "  <bpmn:process", '  <bpmn:signal id="Notice" name="Notice" />\n  <bpmn:process'
 )
 
+MULTI_PROCESS_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  id="MultiProcessStartDefinitions" targetNamespace="http://m8flow.example/start">
+  <bpmn:collaboration id="StartCollaboration">
+    <bpmn:participant id="FirstPool" processRef="FirstParticipant" />
+    <bpmn:participant id="SecondPool" processRef="SecondParticipant" />
+  </bpmn:collaboration>
+  <bpmn:process id="FirstParticipant" isExecutable="true">
+    <bpmn:startEvent id="FirstStart" />
+    <bpmn:sequenceFlow id="FirstFlow" sourceRef="FirstStart" targetRef="FirstReview" />
+    <bpmn:userTask id="FirstReview" name="First review" />
+  </bpmn:process>
+  <bpmn:process id="SecondParticipant" isExecutable="true">
+    <bpmn:startEvent id="SecondStart" />
+    <bpmn:sequenceFlow id="SecondFlow" sourceRef="SecondStart"
+      targetRef="SecondObserve" />
+    <bpmn:scriptTask id="SecondObserve" scriptFormat="python">
+      <bpmn:script>observed = preserved["typed"]</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:sequenceFlow id="SecondReviewFlow" sourceRef="SecondObserve"
+      targetRef="SecondReview" />
+    <bpmn:userTask id="SecondReview" name="Second review" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
+IDEMPOTENT_SCRIPT_START_BPMN = MIXED_MANUAL_TIMER_START_BPMN.replace(
+    'targetRef="ManualReview"', 'targetRef="Increment"', 1
+).replace(
+    '    <bpmn:userTask id="ManualReview"',
+    '    <bpmn:scriptTask id="Increment" scriptFormat="python">'
+    "<bpmn:script>runs = runs + 1</bpmn:script></bpmn:scriptTask>\n"
+    '    <bpmn:sequenceFlow id="IncrementToReview" '
+    'sourceRef="Increment" targetRef="ManualReview" />\n'
+    '    <bpmn:userTask id="ManualReview"',
+    1,
+)
+
 MULTIPLE_TIMER_STARTS_BPMN = MIXED_MANUAL_TIMER_START_BPMN.replace(
     '<bpmn:startEvent id="TimerStart">',
     '<bpmn:startEvent id="TimerStart" name="Repeated timer">',
@@ -190,6 +232,561 @@ def test_import_mixed_start_definition_schedules_each_timer(
     assert [
         job.payload_json["timer_task"]["task_spec_name"] for job in jobs
     ] == timer_names
+
+
+def test_start_input_preserves_json_types_and_start_key_is_idempotent(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "typed-start-input")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="typed-start-input-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    payload = {
+        "numeric_text": "123",
+        "boolean_text": "true",
+        "none_text": "None",
+        "actual_number": 123,
+        "actual_bool": True,
+        "nested": {"items": [None, False, 1.5, "雪"]},
+        "empty_object": {},
+        "empty_list": [],
+        "large_text": "x" * 200_000,
+    }
+    command = api.InitializeProcessInstanceFromDefinitionCommand(
+        tenant_id=tenant.id,
+        bpmn_process_definition_id=definition.id,
+        process_initiator_id=user.id,
+        start_input=payload,
+        start_key="typed-start-once",
+    )
+
+    first = api.execute_command(session, command)
+    repeated = api.execute_command(session, command)
+
+    assert first.created is True
+    assert repeated.created is False
+    assert repeated.instance.id == first.instance.id
+    assert first.instance.start_input == payload
+    assert first.instance.execution_started_at is not None
+    assert first.instance.workflow_state_json is not None
+    restored = _restore_workflow(first.instance.workflow_state_json)
+    assert {key: restored.data[key] for key in payload} == payload
+    assert (
+        session.scalar(
+            select(ProcessInstanceMetadataModel.id).where(
+                ProcessInstanceMetadataModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceMetadataModel.process_instance_id == first.instance.id,
+            )
+        )
+        is None
+    )
+    assert (
+        session.scalar(
+            select(ProcessInstanceModel.id).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.start_key == "typed-start-once",
+            )
+        )
+        == first.instance.id
+    )
+
+
+def test_start_without_key_keeps_process_instance_return_type(session: Session) -> None:
+    tenant, user = _seed_timer_start_admin(session, "unkeyed-start-return")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="unkeyed-start-return-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+
+    result = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+        ),
+    )
+
+    assert isinstance(result, ProcessInstanceModel)
+
+
+def test_repeated_key_does_not_run_workflow_steps_again(session: Session) -> None:
+    tenant, user = _seed_timer_start_admin(session, "start-key-single-execution")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="start-key-single-execution-process",
+            user_id=user.id,
+            source_bpmn_xml=IDEMPOTENT_SCRIPT_START_BPMN,
+        ),
+    )
+    command = api.InitializeProcessInstanceFromDefinitionCommand(
+        tenant_id=tenant.id,
+        bpmn_process_definition_id=definition.id,
+        process_initiator_id=user.id,
+        start_input={"runs": 0},
+        start_key="single-execution-key",
+    )
+
+    first = api.execute_command(session, command)
+    initial_workflow_state = first.instance.workflow_state_json
+    repeated = api.execute_command(session, command)
+
+    assert first.created is True
+    assert repeated.created is False
+    assert repeated.instance.id == first.instance.id
+    restored = _restore_workflow(first.instance.workflow_state_json)
+    increment_task = next(
+        task for task in restored.get_tasks() if task.task_spec.name == "Increment"
+    )
+    assert increment_task.data["runs"] == 1
+    assert repeated.instance.workflow_state_json == initial_workflow_state
+    assert (
+        len(
+            list(
+                session.scalars(
+                    select(WorkItemModel).where(
+                        WorkItemModel.m8f_tenant_id == tenant.id,
+                        WorkItemModel.process_instance_id == first.instance.id,
+                    )
+                )
+            )
+        )
+        == 1
+    )
+
+
+def test_interrupted_start_resumes_the_stored_bpmn_participant(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "resume-participant")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="resume-participant-process",
+            user_id=user.id,
+            source_bpmn_xml=MULTI_PROCESS_START_BPMN,
+        ),
+    )
+    started = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            bpmn_process_id="SecondParticipant",
+            collaboration_correlation_key="resume-participant-key",
+            start_input={"preserved": {"typed": True}},
+            start_key="resume-selected-participant",
+        ),
+    )
+    instance = started.instance
+    assert instance.workflow_state_json is not None
+    restored = _restore_workflow(instance.workflow_state_json)
+    observed_task = next(
+        task for task in restored.get_tasks() if task.task_spec.name == "SecondObserve"
+    )
+    assert observed_task.data["observed"] is True
+    bpmn_process = instance.bpmn_process
+    assert bpmn_process is not None
+    json_data = JsonDataModel.get_for_tenant(
+        session, tenant.id, bpmn_process.json_data_hash
+    )
+    assert json_data is not None
+    json_data.data.pop("__m8f_workflow_state_json")
+    instance.execution_started_at = None
+    session.flush()
+    assert instance.workflow_state_json is None
+
+    captured: dict[str, object] = {}
+
+    def capture_resume(_session: Session, **kwargs: object) -> ProcessInstanceModel:
+        captured.update(kwargs)
+        return instance
+
+    import m8flow_core.services.workflow_runtime as runtime
+
+    monkeypatch.setattr(runtime, "initialize_process_instance_workflow", capture_resume)
+    resumed = _resume_interrupted_start(
+        session,
+        process_instance=instance,
+        call_activity_resolver=None,
+    )
+
+    assert resumed is instance
+    assert captured["bpmn_process_id"] == "SecondParticipant"
+    assert instance.start_input == {"preserved": {"typed": True}}
+
+
+def test_reusing_start_key_with_different_input_raises_typed_conflict(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "start-key-conflict")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="start-key-conflict-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    common = {
+        "tenant_id": tenant.id,
+        "bpmn_process_definition_id": definition.id,
+        "process_initiator_id": user.id,
+        "start_key": "same-start-key",
+    }
+    api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            **common, start_input={"value": 1}
+        ),
+    )
+
+    with pytest.raises(StartKeyConflictError, match="different request inputs"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                **common, start_input={"value": 2}
+            ),
+        )
+
+
+def test_repeated_key_does_not_resume_an_error_instance(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "start-key-error")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="start-key-error-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    command = api.InitializeProcessInstanceFromDefinitionCommand(
+        tenant_id=tenant.id,
+        bpmn_process_definition_id=definition.id,
+        process_initiator_id=user.id,
+        start_key="error-instance-key",
+    )
+    first = api.execute_command(session, command)
+    instance = first.instance
+    bpmn_process = instance.bpmn_process
+    assert bpmn_process is not None
+    json_data = JsonDataModel.get_for_tenant(
+        session, tenant.id, bpmn_process.json_data_hash
+    )
+    assert json_data is not None
+    json_data.data.pop("__m8f_workflow_state_json")
+    instance.execution_started_at = None
+    instance.status = "error"
+    session.flush()
+
+    repeated = api.execute_command(session, command)
+
+    assert repeated.created is False
+    assert repeated.instance.id == instance.id
+    assert repeated.instance.status == "error"
+    assert repeated.instance.workflow_state_json is None
+
+
+def test_start_key_is_tenant_scoped_and_survives_definition_updates(
+    session: Session,
+) -> None:
+    tenant_a, user_a = _seed_timer_start_admin(session, "start-key-tenant-a")
+    tenant_b, user_b = _seed_timer_start_admin(session, "start-key-tenant-b")
+    definition_a = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant_a.id,
+            bpmn_identifier="shared-start-key-model",
+            user_id=user_a.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    definition_b = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant_b.id,
+            bpmn_identifier="shared-start-key-model",
+            user_id=user_b.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    first_a = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant_a.id,
+            bpmn_process_definition_id=definition_a.id,
+            process_initiator_id=user_a.id,
+            start_input={"start_key": "form-value"},
+            start_key="tenant-scoped-key",
+        ),
+    )
+    first_b = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant_b.id,
+            bpmn_process_definition_id=definition_b.id,
+            process_initiator_id=user_b.id,
+            start_input={"start_key": "form-value"},
+            start_key="tenant-scoped-key",
+        ),
+    )
+    updated_xml = MIXED_MANUAL_TIMER_START_BPMN.replace(
+        'name="Manual Review"', 'name="Updated Manual Review"'
+    )
+    updated_definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant_a.id,
+            bpmn_identifier="shared-start-key-model",
+            user_id=user_a.id,
+            source_bpmn_xml=updated_xml,
+        ),
+    )
+    repeated_a = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant_a.id,
+            bpmn_process_definition_id=updated_definition.id,
+            process_initiator_id=user_a.id,
+            start_input={"start_key": "form-value"},
+            start_key="tenant-scoped-key",
+        ),
+    )
+
+    assert first_a.instance.id != first_b.instance.id
+    assert first_a.instance.start_key == "tenant-scoped-key"
+    assert repeated_a.created is False
+    assert repeated_a.instance.id == first_a.instance.id
+
+
+def test_existing_key_does_not_bypass_process_start_authorization(
+    session: Session,
+) -> None:
+    tenant, admin = _seed_timer_start_admin(session, "start-key-auth")
+    caller = UserModel(
+        username="start-key-unauthorized",
+        email="start-key-unauthorized@example.com",
+        service="http://localhost:7002/realms/start-key-auth",
+        service_id="start-key-unauthorized-id",
+    )
+    session.add(caller)
+    session.flush()
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="start-key-auth-process",
+            user_id=admin.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    _ = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=admin.id,
+            start_key="protected-key",
+        ),
+    )
+
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=caller.id,
+                start_key="protected-key",
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "start_input",
+    [
+        {1: "non-string key"},
+        {"nested": {2: "non-string key"}},
+        {"not_json": object()},
+        {"not_json": (1, 2)},
+        {"not_finite": float("nan")},
+        {"not_finite": float("inf")},
+        {"lane_owners": {"Finance": ["someone"]}},
+        {"__m8f_internal": True},
+    ],
+)
+def test_invalid_start_input_is_rejected_before_instance_creation(
+    session: Session, start_input: dict[object, object]
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "invalid-start-input")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="invalid-start-input-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+
+    with pytest.raises(ValidationError):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                start_input=start_input,  # type: ignore[arg-type]
+            ),
+        )
+
+    assert (
+        session.scalar(
+            select(ProcessInstanceModel.id).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+        is None
+    )
+
+
+def test_start_input_rejects_size_overflow_and_metadata_key_overlap(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "start-input-limits")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="start-input-limits-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    base = {
+        "tenant_id": tenant.id,
+        "bpmn_process_definition_id": definition.id,
+        "process_initiator_id": user.id,
+    }
+
+    for start_input, metadata in (
+        ({"large": "x" * 1_048_576}, None),
+        ({"same": 1}, {"same": "1"}),
+    ):
+        with pytest.raises(ValidationError):
+            api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    **base,
+                    start_input=start_input,
+                    submission_metadata=metadata,
+                ),
+            )
+
+    assert (
+        session.scalar(
+            select(ProcessInstanceModel.id).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+        is None
+    )
+
+
+def test_circular_start_input_is_a_validation_error_before_instance_creation(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "circular-start-input")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="circular-start-input-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    circular: dict[str, object] = {}
+    circular["self"] = circular
+
+    with pytest.raises(ValidationError, match="finite-depth JSON"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                start_input=circular,
+            ),
+        )
+
+    assert (
+        session.scalar(
+            select(ProcessInstanceModel.id).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("start_key", ["", "  ", "x" * 256, "bad\x00key"])
+def test_invalid_start_key_is_rejected_before_instance_creation(
+    session: Session, start_key: str
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "invalid-start-key")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="invalid-start-key-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+
+    with pytest.raises(ValidationError, match="start key"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                start_key=start_key,
+            ),
+        )
+
+    assert (
+        session.scalar(
+            select(ProcessInstanceModel.id).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(

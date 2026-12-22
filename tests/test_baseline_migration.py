@@ -52,7 +52,11 @@ CONDITIONAL_START_REVISION = "conditional_start_watcher"
 TASK_ASSIGNMENT_REVISION = "task_assignment"
 TASK_RETRY_REVISION = "task_retry_attempts"
 RETRY_MERGE_REVISION = "m8f_merge_retry_heads"
-HEAD_REVISION = "merge_task_assignment_retry"
+PREVIOUS_HEAD_REVISION = "merge_task_assignment_retry"
+START_INPUT_REVISION = "start_input_idempotency"
+INTERRUPTED_START_REVISION = "interrupted_start_marker"
+SERVICE_ACCOUNT_REVISION = "service_account_task_assignment"
+HEAD_REVISION = SERVICE_ACCOUNT_REVISION
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
 
@@ -139,7 +143,10 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
 
     assert all(len(revision.revision) <= 32 for revision in revisions)
     assert {revision.revision: revision.down_revision for revision in revisions} == {
-        HEAD_REVISION: (TASK_ASSIGNMENT_REVISION, RETRY_MERGE_REVISION),
+        SERVICE_ACCOUNT_REVISION: INTERRUPTED_START_REVISION,
+        INTERRUPTED_START_REVISION: START_INPUT_REVISION,
+        START_INPUT_REVISION: PREVIOUS_HEAD_REVISION,
+        PREVIOUS_HEAD_REVISION: (TASK_ASSIGNMENT_REVISION, RETRY_MERGE_REVISION),
         TASK_ASSIGNMENT_REVISION: CONDITIONAL_START_REVISION,
         RETRY_MERGE_REVISION: (TASK_RETRY_REVISION, CONDITIONAL_START_REVISION),
         CONDITIONAL_START_REVISION: SIGNAL_START_REVISION,
@@ -186,6 +193,10 @@ _DATABASES = [
         SIGNAL_START_REVISION,
         TASK_ASSIGNMENT_REVISION,
         RETRY_MERGE_REVISION,
+        PREVIOUS_HEAD_REVISION,
+        START_INPUT_REVISION,
+        INTERRUPTED_START_REVISION,
+        SERVICE_ACCOUNT_REVISION,
     ),
 )
 def test_upgrade_from_existing_revision_matches_models_and_downgrade_removes_tables(
@@ -254,6 +265,7 @@ def test_additive_upgrade_preserves_baseline_data(migration_database: str) -> No
     config = _alembic_config()
     command.upgrade(config, BASELINE_REVISION)
     engine = sa.create_engine(migration_database)
+    existing_instance_id: int | None = None
     try:
         with engine.begin() as connection:
             connection.execute(
@@ -261,6 +273,31 @@ def test_additive_upgrade_preserves_baseline_data(migration_database: str) -> No
                     'INSERT INTO "user" (username, service, service_id) '
                     "VALUES ('existing-user', 'migration-test', 'existing-user')"
                 )
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO m8flow_tenant "
+                    "(id, name, slug, status, created_by, modified_by, "
+                    "created_at, updated_at) "
+                    "VALUES ('existing-tenant', 'Existing tenant', 'existing-tenant', "
+                    "'ACTIVE', 'migration-test', 'migration-test', "
+                    ":created_at, :updated_at)"
+                ),
+                {"created_at": datetime.now(UTC), "updated_at": datetime.now(UTC)},
+            )
+            user_id = connection.scalar(
+                sa.text('SELECT id FROM "user" WHERE service_id = :key'),
+                {"key": "existing-user"},
+            )
+            existing_instance_id = connection.scalar(
+                sa.text(
+                    "INSERT INTO process_instance "
+                    "(process_model_identifier, process_model_display_name, "
+                    "process_initiator_id, status, m8f_tenant_id) "
+                    "VALUES ('legacy-model', 'Legacy model', :user_id, 'running', "
+                    "'existing-tenant') RETURNING id"
+                ),
+                {"user_id": user_id},
             )
         command.upgrade(config, "head")
         assert _schema_diff(migration_database) == []
@@ -272,9 +309,44 @@ def test_additive_upgrade_preserves_baseline_data(migration_database: str) -> No
                 )
                 == "existing-user"
             )
+            assert (
+                connection.scalar(
+                    sa.text(
+                        'SELECT is_service_account FROM "user" WHERE service_id = :key'
+                    ),
+                    {"key": "existing-user"},
+                )
+                is None
+            )
+            process_instance_columns = {
+                column["name"]
+                for column in sa.inspect(connection).get_columns("process_instance")
+            }
+            assert {
+                "start_input",
+                "start_key",
+                "start_request_digest",
+                "execution_started_at",
+            } <= process_instance_columns
+            assert connection.scalar(
+                sa.text(
+                    "SELECT start_input IS NULL AND start_key IS NULL "
+                    "AND start_request_digest IS NULL AND execution_started_at IS NULL "
+                    "FROM process_instance WHERE id = :instance_id"
+                ),
+                {"instance_id": existing_instance_id},
+            )
         command.downgrade(config, BASELINE_REVISION)
         assert "compensation_record" not in _table_names(migration_database)
         assert "process_instance" in _table_names(migration_database)
+        with engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    sa.text("SELECT id FROM process_instance WHERE id = :instance_id"),
+                    {"instance_id": existing_instance_id},
+                )
+                == existing_instance_id
+            )
     finally:
         engine.dispose()
         command.downgrade(config, "base")
@@ -465,12 +537,46 @@ def test_instance_constraints_reject_cross_tenant_references(
             )
 
         if model is BpmnProcessModel:
-            with Session(engine) as session:
-                valid = session.get_one(ProcessInstanceModel, valid_id)
-                assert valid.workflow_state_json == "order-state"
-                invalid = session.get_one(ProcessInstanceModel, invalid_id)
-                assert invalid.bpmn_process is None
-                assert invalid.workflow_state_json is None
+            # The ORM model already describes the new start-input columns, but
+            # this test intentionally inspects the schema before those later
+            # migrations run. Use the old-schema tables directly here.
+            with engine.connect() as connection:
+                process_state = process.outerjoin(
+                    JsonDataModel.__table__,
+                    sa.and_(
+                        process.c.m8f_tenant_id
+                        == JsonDataModel.__table__.c.m8f_tenant_id,
+                        process.c.json_data_hash == JsonDataModel.__table__.c.hash,
+                    ),
+                )
+                valid_state = connection.scalar(
+                    sa.select(JsonDataModel.__table__.c.data)
+                    .select_from(
+                        process_state.join(
+                            instance,
+                            sa.and_(
+                                instance.c.bpmn_process_id == process.c.id,
+                                instance.c.m8f_tenant_id == process.c.m8f_tenant_id,
+                            ),
+                        )
+                    )
+                    .where(instance.c.id == valid_id)
+                )
+                invalid_process = connection.scalar(
+                    sa.select(process.c.id)
+                    .select_from(
+                        process.join(
+                            instance,
+                            sa.and_(
+                                instance.c.bpmn_process_id == process.c.id,
+                                instance.c.m8f_tenant_id == process.c.m8f_tenant_id,
+                            ),
+                        )
+                    )
+                    .where(instance.c.id == invalid_id)
+                )
+                assert valid_state[WORKFLOW_STATE_JSON_DATA_KEY] == "order-state"
+                assert invalid_process is None
 
         with pytest.raises(
             RuntimeError, match=rf"Process instance {invalid_id} .*tenant"

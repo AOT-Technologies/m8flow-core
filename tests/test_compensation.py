@@ -93,6 +93,8 @@ def start(
     *,
     properties: dict | None = None,
     dmn: str | None = None,
+    start_input: dict[str, object] | None = None,
+    start_key: str | None = None,
 ) -> tuple[int, int]:
     tenant = M8flowTenantModel(id="comp", name="Compensation", slug="comp")
     user = UserModel(
@@ -124,6 +126,8 @@ def start(
             tenant_id="comp",
             bpmn_process_definition_id=definition.id,
             process_initiator_id=user.id,
+            start_input=start_input,
+            start_key=start_key,
         ),
     )
     return instance.id, user.id
@@ -143,6 +147,32 @@ def records(session: Session, instance_id: int) -> list:
     return api.execute_query(
         session, api.GetProcessInstanceCompensationsQuery("comp", instance_id)
     )
+
+
+def test_keyed_start_input_reaches_compensation_workflow_script(
+    session: Session,
+) -> None:
+    xml = saga(handler_type="scriptTask").replace(
+        '<script>receipt = "inventory"</script>',
+        '<script>observed_input = launch_value["typed"]</script>',
+        1,
+    )
+    instance_id, _ = start(
+        session,
+        xml,
+        start_input={"launch_value": {"typed": True}},
+        start_key="compensation-start-key",
+    )
+    instance = api.execute_query(
+        session,
+        api.GetProcessInstanceQuery(tenant_id="comp", process_instance_id=instance_id),
+    )
+    workflow = _restore_workflow(instance.workflow_state_json)
+    inventory = next(
+        task for task in workflow.get_tasks() if task.task_spec.name == "inventory"
+    )
+
+    assert inventory.data["observed_input"] is True
 
 
 def transaction_xml(*, normal_end: bool = False, nested: bool = False) -> str:

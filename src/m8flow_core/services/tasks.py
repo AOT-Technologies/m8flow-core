@@ -27,6 +27,7 @@ from m8flow_core.models.process_instance_event import (
     ProcessLifecycleEventType,
     TaskEventType,
 )
+from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import (
@@ -55,10 +56,18 @@ from m8flow_core.services.workflow_runtime import (
 
 
 def get_pending_tasks(
-    session: Session, *, tenant_id: str, user_id: int | None = None
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: int | None = None,
+    unassigned_only: bool = False,
 ) -> list[WorkItemModel]:
     if user_id is not None:
-        ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+        user = ensure_user_belongs_to_tenant(
+            session, tenant_id=tenant_id, user_id=user_id
+        )
+        if user.is_service_account is True:
+            return []
     stmt: Select[tuple[WorkItemModel]] = select(WorkItemModel).where(
         WorkItemModel.m8f_tenant_id == tenant_id,
         WorkItemModel.completed.is_(False),
@@ -74,6 +83,24 @@ def get_pending_tasks(
                 )
             )
         )
+    if unassigned_only:
+        human_potential_owner = exists(
+            select(1)
+            .select_from(WorkItemUserModel)
+            .join(UserModel, UserModel.id == WorkItemUserModel.user_id)
+            .where(
+                WorkItemUserModel.work_item_id == WorkItemModel.id,
+                WorkItemUserModel.m8f_tenant_id == tenant_id,
+                UserModel.is_service_account.is_not(True),
+            )
+        )
+        human_actual_owner = exists(
+            select(1).where(
+                UserModel.id == WorkItemModel.actual_owner_id,
+                UserModel.is_service_account.is_not(True),
+            )
+        )
+        stmt = stmt.where(~human_potential_owner, ~human_actual_owner)
     return list(session.scalars(stmt.order_by(WorkItemModel.id)).all())
 
 
@@ -87,7 +114,9 @@ def assign_pending_tasks_for_user(
     gets a ``lane_assignment`` row. Returns the newly assigned work items in
     ID order; work items without a lane group are never touched.
     """
-    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    user = ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    if user.is_service_account is True:
+        raise AuthorizationError("Service accounts cannot be assigned workflow tasks")
     member_of_lane_group = exists(
         select(1).where(
             UserGroupAssignmentModel.group_id == WorkItemModel.lane_assignment_id,
@@ -118,7 +147,7 @@ def assign_pending_tasks_for_user(
             m8f_tenant_id=tenant_id,
             work_item_id=work_item.id,
             user_id=user_id,
-            added_by=WorkItemUserAddedBy.lane_assignment,
+            added_by=_work_item_group_added_by(work_item),
         )
         for work_item in newly_assigned
     )
@@ -201,9 +230,11 @@ def _authorize_assignee(
     actor_id: int,
     assignee_id: int,
 ) -> None:
-    ensure_user_belongs_to_tenant(
+    assignee = ensure_user_belongs_to_tenant(
         session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
     )
+    if assignee.is_service_account is True:
+        raise AuthorizationError("Service accounts cannot own workflow tasks")
     in_group = item.lane_assignment_id is not None and session.scalar(
         select(
             exists().where(
@@ -311,13 +342,26 @@ def _load_task_for_write(
 ) -> WorkItemModel:
     from m8flow_core.services.signal_registry import lock_event_instance
 
-    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    user = ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    if user.is_service_account is True:
+        raise AuthorizationError("Service accounts cannot act on workflow tasks")
     item = _load_work_item(session, tenant_id=tenant_id, work_item_id=work_item_id)
     instance = item.process_instance
     lock_collaboration_instance(session, instance)
     lock_event_instance(session, instance)
     session.refresh(item)
     return item
+
+
+def _work_item_group_added_by(work_item: WorkItemModel) -> WorkItemUserAddedBy:
+    definition = work_item.process_instance.bpmn_process_definition
+    properties = definition.properties_json if definition is not None else {}
+    if (
+        isinstance(properties, dict)
+        and properties.get("fallback_group_id") == work_item.lane_assignment_id
+    ):
+        return WorkItemUserAddedBy.fallback_group
+    return WorkItemUserAddedBy.lane_assignment
 
 
 def complete_task(
