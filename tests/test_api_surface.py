@@ -13,6 +13,7 @@ from m8flow_core import api
 # contract change and should be paired with an entry in ``docs/reference/api.md``.
 EXPECTED_PUBLIC_API = frozenset(
     {
+        "task_variable_search",
         "DataStoreContext",
         "DataStoreSnapshot",
         "DataStoreProvider",

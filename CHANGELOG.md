@@ -40,6 +40,9 @@ and what each version part means.
 
 ### Added
 
+- Typed process and task-local variable indexing for open and completed tasks, with
+  tenant/model allowlists and resumable backfill.
+
 - Track when users claim tasks and add unclaim, reassignment, and takeover
   commands with tenant-scoped permissions and assignment history. Reassignment
   requires `task.reassign` and `task.override`, which the basic `admin` role
@@ -76,6 +79,9 @@ and what each version part means.
   [Start processes when a condition becomes true](docs/how-to/start-processes-on-conditions.md).
 
 ### Fixed
+
+- Task variable search configuration rejects malformed or DTD-bearing BPMN XML
+  with `ValidationError` and preserves existing allowlists and indexed values.
 
 - Invalid timer-start `timeCycle` values now fail during BPMN import with a
   typed `ValidationError` and guidance for supported ISO 8601 and cron formats.

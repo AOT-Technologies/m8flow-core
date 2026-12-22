@@ -52,7 +52,8 @@ CONDITIONAL_START_REVISION = "conditional_start_watcher"
 TASK_ASSIGNMENT_REVISION = "task_assignment"
 TASK_RETRY_REVISION = "task_retry_attempts"
 RETRY_MERGE_REVISION = "m8f_merge_retry_heads"
-HEAD_REVISION = "merge_task_assignment_retry"
+ASSIGNMENT_RETRY_MERGE_REVISION = "merge_task_assignment_retry"
+HEAD_REVISION = "task_search_variables"
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
 
@@ -139,7 +140,11 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
 
     assert all(len(revision.revision) <= 32 for revision in revisions)
     assert {revision.revision: revision.down_revision for revision in revisions} == {
-        HEAD_REVISION: (TASK_ASSIGNMENT_REVISION, RETRY_MERGE_REVISION),
+        HEAD_REVISION: ASSIGNMENT_RETRY_MERGE_REVISION,
+        ASSIGNMENT_RETRY_MERGE_REVISION: (
+            TASK_ASSIGNMENT_REVISION,
+            RETRY_MERGE_REVISION,
+        ),
         TASK_ASSIGNMENT_REVISION: CONDITIONAL_START_REVISION,
         RETRY_MERGE_REVISION: (TASK_RETRY_REVISION, CONDITIONAL_START_REVISION),
         CONDITIONAL_START_REVISION: SIGNAL_START_REVISION,
@@ -186,6 +191,7 @@ _DATABASES = [
         SIGNAL_START_REVISION,
         TASK_ASSIGNMENT_REVISION,
         RETRY_MERGE_REVISION,
+        ASSIGNMENT_RETRY_MERGE_REVISION,
     ),
 )
 def test_upgrade_from_existing_revision_matches_models_and_downgrade_removes_tables(

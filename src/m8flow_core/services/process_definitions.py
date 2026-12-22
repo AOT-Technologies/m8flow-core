@@ -202,7 +202,15 @@ def import_bpmn_process_definition(
             raise ValidationError(
                 "Import conflicts with an existing collaboration version"
             )
+    from m8flow_core.services.task_variable_search import FIELDS, read_declarations
+
+    prior_searchable = (
+        definition.properties_json.get(FIELDS)
+        if definition is not None and definition.source_bpmn_xml == source_bpmn_xml_text
+        else None
+    )
     resolved_properties_json = dict(properties_json or {})
+    resolved_properties_json.pop(FIELDS, None)
     resolved_properties_json.pop(COLLABORATION_PROPERTY_KEY, None)
     effective_properties_json = (
         resolved_properties_json
@@ -264,6 +272,18 @@ def import_bpmn_process_definition(
             **definition.properties_json,
             COLLABORATION_PROPERTY_KEY: collaboration,
         }
+
+    searchable = (
+        prior_searchable
+        if prior_searchable is not None
+        else read_declarations(source_bpmn_xml_text)
+    )
+    if (
+        searchable
+        or FIELDS in definition.properties_json
+        or prior_searchable is not None
+    ):
+        definition.properties_json = {**definition.properties_json, FIELDS: searchable}
 
     if is_new_definition:
         session.add(definition)
