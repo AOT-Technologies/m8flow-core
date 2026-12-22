@@ -3647,3 +3647,57 @@ def test_multiple_start_with_a_timer_schedules_and_starts_instances(
         session, tenant_id=tenant.id, job_type="timer_start"
     )
     assert rescheduled.run_at.timestamp() == 300
+
+
+def test_multiple_start_with_a_cron_timer_schedules(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, user = _seed_timer_actor(session)
+    clock = [datetime(2026, 12, 9, 8, 0, tzinfo=UTC)]
+    monkeypatch.setattr(cron_timers, "utc_now", lambda: clock[0])
+    source = MULTIPLE_TIMER_START_BPMN.replace("'R3/PT5M'", "'0 0/5 * * * ?'")
+
+    definition = _import_process_definition(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        bpmn_identifier="multiple-cron-timer-start-process",
+        bpmn_name="Multiple Cron Timer Start Process",
+        source_bpmn_xml=source,
+    )
+
+    scheduler_job = _load_scheduler_job(
+        session, tenant_id=tenant.id, job_type="timer_start"
+    )
+    assert scheduler_job.bpmn_process_definition_id == definition.id
+    timer_value = scheduler_job.payload_json["timer_task"]["event_value"]
+    assert timer_value["cron"] == "0 0/5 * * * ?"
+    assert datetime.fromisoformat(timer_value["next"]) == scheduler_job.run_at
+
+    fire_at = datetime(2026, 12, 9, 8, 5, tzinfo=UTC)
+    clock[0] = fire_at
+    assert api.run_due_scheduler_jobs(session, now=fire_at, tenant_id=tenant.id) == 1
+    scheduler_job = _load_scheduler_job(
+        session, tenant_id=tenant.id, job_type=SchedulerJobType.timer_start.value
+    )
+    assert scheduler_job.run_at == datetime(2026, 12, 9, 8, 10, tzinfo=UTC)
+    session.commit()
+    session.expire_all()
+
+    clock[0] = fire_at + timedelta(seconds=1)
+    assert api.run_due_scheduler_jobs(session, now=clock[0], tenant_id=tenant.id) == 1
+    instances = api.execute_query(
+        session,
+        api.ListProcessInstancesQuery(tenant_id=tenant.id),
+    )
+    assert len(instances) == 1
+    assert instances[0].status == api.ProcessInstanceStatus.user_input_required
+    work_items = list(
+        session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instances[0].id,
+                WorkItemModel.completed.is_(False),
+            )
+        )
+    )
+    assert [item.task_name for item in work_items] == ["Task_1"]

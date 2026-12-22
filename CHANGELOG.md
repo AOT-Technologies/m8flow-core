@@ -83,6 +83,9 @@ and what each version part means.
   `assign_pending_tasks_for_user` and the in-group check for reassignment and
   takeover cover every listed group; `lane_assignment_id` is the first one.
 
+- Invalid timer-start `timeCycle` values now fail during BPMN import with a
+  typed `ValidationError` and guidance for supported ISO 8601 and cron formats.
+
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.
 
