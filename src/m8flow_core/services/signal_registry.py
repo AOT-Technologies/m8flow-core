@@ -718,7 +718,7 @@ def bind_signal_runtime(
             if node.find(full_tag("signalEventDefinition")) is not None
         }
         legacy = [
-            task_spec
+            (spec.name, task_spec)
             for spec in [workflow.spec, *workflow.subprocess_specs.values()]
             for task_spec in spec.task_specs.values()
             if task_spec.name in ends
@@ -737,13 +737,21 @@ def bind_signal_runtime(
                 collaboration=definition.collaboration_metadata,
             )
             definitions = {
-                task_spec.name: task_spec.event_definition
+                (spec.name, task_spec.name): task_spec.event_definition
                 for spec in [parsed_spec, *parsed_subprocess_specs.values()]
                 for task_spec in spec.task_specs.values()
                 if task_spec.name in ends
+                and isinstance(
+                    getattr(task_spec, "event_definition", None),
+                    RuntimeSignalDefinition,
+                )
             }
-            for task_spec in legacy:
-                task_spec.event_definition = definitions[task_spec.name]
+            # External called processes can reuse task IDs from this source.
+            # Repair only events whose owning process spec also matches.
+            for scope_name, task_spec in legacy:
+                recovered = definitions.get((scope_name, task_spec.name))
+                if recovered is not None:
+                    task_spec.event_definition = recovered
 
     timestamp = _timestamp(timestamp)
 

@@ -83,7 +83,9 @@ and what each version part means.
 - Signal definition import and registry refresh now discover signals without
   resolving external Call Activities. The signal delivery runner accepts an
   optional tenant-aware Call Activity resolver so Signal Starts can execute
-  their called child processes.
+  their called child processes. Legacy Signal End recovery matches the owning
+  process scope as well as the event ID, preserving plain End Events in called
+  children that reuse the same ID.
 
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.
