@@ -18,11 +18,13 @@ from datetime import UTC, datetime
 from xml.sax.saxutils import escape
 
 import pytest
+from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
+from m8flow_core.db import build_engine, create_schema
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
@@ -222,6 +224,24 @@ def test_unexpected_sqlite_start_error_rolls_back_partial_instance(
         _start(session, _bpmn(_script("pass"), "E1"))
 
     assert session.scalars(select(ProcessInstanceModel)).all() == []
+
+
+def test_in_memory_sqlite_start_failure_keeps_retry_state_in_caller_transaction() -> (
+    None
+):
+    engine = build_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    try:
+        with Session(bind=engine, autoflush=False, expire_on_commit=False) as session:
+            with pytest.raises(WorkflowTaskException, match="boom"):
+                _start(session, _bpmn(_script('raise Exception("boom")'), "E1"))
+
+            session.expire_all()
+            instance = session.scalars(select(ProcessInstanceModel)).one()
+            assert instance.status == api.ProcessInstanceStatus.error
+            assert instance.workflow_state_json is not None
+    finally:
+        engine.dispose()
 
 
 def test_boundary_without_error_code_catches_any_bpmn_error(session: Session) -> None:

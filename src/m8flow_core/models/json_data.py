@@ -88,7 +88,6 @@ class JsonDataModel(Base):
             }
             dialect_name = session.get_bind().dialect.name
             if dialect_name == "postgresql":
-                session.flush()
                 session.execute(
                     postgresql_insert(cls)
                     .values(**values)
@@ -97,7 +96,6 @@ class JsonDataModel(Base):
                     )
                 )
             elif dialect_name == "sqlite":
-                session.flush()
                 session.execute(
                     sqlite_insert(cls)
                     .values(**values)

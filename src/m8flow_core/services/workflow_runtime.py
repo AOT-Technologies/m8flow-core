@@ -386,6 +386,13 @@ def initialize_process_instance_from_definition(
 
     try:
         if _process_start_uses_shared_transaction(session, definition):
+            if session.get_bind().dialect.name == "sqlite":
+                connection = session.connection()
+                driver_connection = connection.connection.driver_connection
+                if driver_connection is None or not driver_connection.in_transaction:
+                    # SQLite otherwise treats the savepoint as the outermost
+                    # transaction, and releasing it commits caller work.
+                    connection.exec_driver_sql("BEGIN")
             with session.begin_nested() as start_transaction:
                 try:
                     instance = _initialize_process_instance_from_definition(
@@ -2046,6 +2053,7 @@ def _run_workflow_with_service_task_failure_handling(
     ) as exc:
         if (
             autonomous_failure_state_persistence
+            and session.get_bind().dialect.name != "sqlite"
             and _failure_state_may_use_independent_session(process_instance, workflow)
             and _persist_workflow_task_failure_state_in_independent_session(
                 session,
@@ -2078,6 +2086,7 @@ def _run_workflow_with_service_task_failure_handling(
         )
         if (
             autonomous_failure_state_persistence
+            and session.get_bind().dialect.name != "sqlite"
             and _failure_state_may_use_independent_session(process_instance, workflow)
             and _persist_workflow_task_failure_state_in_independent_session(
                 session,
