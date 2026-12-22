@@ -779,7 +779,8 @@ def lock_process_instance(session: Session, instance: ProcessInstanceModel) -> N
     still insert rows that reference the instance, such as a task-claim event.
 
     The scheduler locks a due job, then its instance. Lock the instance's jobs
-    first here too, or a timer that fires at the same moment deadlocks.
+    first here too, or a timer that fires at the same moment deadlocks. Every
+    path that locks an instance and then saves its workflow must use this.
     """
     session.flush()
     session.scalars(

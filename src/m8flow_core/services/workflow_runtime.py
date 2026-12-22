@@ -1114,6 +1114,23 @@ def advance_process_instance_workflow(
             failed_task_guid=str(completed_task.id),
         )
         raise
+    except WorkflowTaskException as exc:
+        # An undo task's own script failed: keep a recovery point to retry from,
+        # as for the automatic undo steps.
+        comp = coordinator(workflow)
+        failure = comp.fail_task(completed_task, exc) if comp is not None else None
+        if failure is None:
+            raise
+        _transition_process_instance_to_error_for_failed_workflow_task(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            failed_task_guid=str(completed_task.id),
+        )
+        failure.compensation_recovery_flushed = True
+        raise failure from exc
     from m8flow_core.services.task_variable_search import snapshot_completion
 
     if searchable:
@@ -3374,7 +3391,6 @@ def close_open_work_items(
     *,
     state: Any,
     occurred_at: datetime,
-    user_id: int | None = None,
 ) -> None:
     """Close the instance's open work items, found by query.
 
@@ -3390,9 +3406,7 @@ def close_open_work_items(
             WorkItemModel.completed.is_(False),
         )
     ):
-        close_work_item(
-            work_item, state=state, occurred_at=occurred_at, user_id=user_id
-        )
+        close_work_item(work_item, state=state, occurred_at=occurred_at)
 
 
 def finish_cancelled_process_instance(

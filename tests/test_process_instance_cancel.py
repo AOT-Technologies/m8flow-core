@@ -27,8 +27,14 @@ from m8flow_core.models import (
     UserModel,
     WorkItemModel,
 )
-from m8flow_core.services import scheduler_runtime
+from m8flow_core.models.task_search_variable import TaskSearchVariableModel
+from m8flow_core.services import messages, scheduler_runtime, signals
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
+from m8flow_core.services.scheduler_jobs import (
+    build_scheduler_job_key,
+    upsert_scheduler_job,
+)
+from test_signal_publication import deploy, seed_actor
 
 FIXTURES = Path(__file__).parent / "fixtures" / "process_cancel"
 TENANT = "bank"
@@ -331,6 +337,20 @@ def test_retrying_a_failed_cancel_keeps_finished_work(
     assert item.claimed_at is not None
 
 
+def test_cancel_keeps_who_had_claimed_an_open_task(session, operator):
+    manager = make_user(session, TENANT, "manager", admin=True)
+    instance_id = start(session, operator, "kyc-review-no-undo")
+    item = open_items(session, instance_id)[0]
+    api.execute_command(session, api.ClaimTaskCommand(TENANT, item.id, operator))
+
+    cancel(session, manager, instance_id)
+
+    session.refresh(item)
+    assert item.task_status == "CANCELLED"
+    assert (item.actual_owner_id, item.completed_by_user_id) == (operator, None)
+    assert {user for _, user in lifecycle_events(session, instance_id)} == {manager}
+
+
 def test_cancel_closes_every_open_task_of_parallel_branches(session, operator):
     instance_id = start(session, operator, "mortgage-parallel-checks")
     assert open_task_ids(session, instance_id) == ["Underwriting", "Valuation"]
@@ -539,6 +559,49 @@ def undo_script(activity: str, script: str) -> str:
         f'<scriptTask id="Undo{activity}" isForCompensation="true">'
         f"<script>{script}</script></scriptTask>"
     )
+
+
+def test_human_undo_step_whose_own_script_fails_can_be_retried(engine):
+    refund = (
+        '<userTask id="UndoCharge" isForCompensation="true"><extensionElements>'
+        "<spiff:postScript>assert refund_ref == 'R-1'</spiff:postScript>"
+        "</extensionElements></userTask>"
+    )
+    source = process_xml(
+        undoable("Charge", "paid = True", refund)
+        + '<userTask id="Review"/><endEvent id="Closed"/>',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "Charge"),
+        ("Charge", "Review"),
+        ("Review", "Closed"),
+    )
+    with Session(engine) as session:
+        session.add(M8flowTenantModel(id=TENANT, name="Bank", slug=TENANT))
+        session.flush()
+        operator = make_user(session, TENANT, "operator", admin=True)
+        instance_id = start_xml(session, operator, "refund", source)
+        assert cancel(session, operator, instance_id).status == "cancelling"
+        session.commit()
+        with pytest.raises(api.CompensationExecutionError) as failure:
+            finish(session, operator, instance_id, "UndoCharge", {"refund_ref": "?"})
+        assert failure.value.compensation_recovery_flushed
+        session.commit()
+
+    with Session(engine) as session:
+        assert status(session, instance_id) == "error"
+        assert open_task_ids(session, instance_id) == []
+        api.execute_command(
+            session,
+            api.RetryProcessInstanceCommand(
+                TENANT, instance_id, operator, compensation_only=True
+            ),
+        )
+        session.commit()
+        assert status(session, instance_id) == "cancelling"
+        finish(session, operator, instance_id, "UndoCharge", {"refund_ref": "R-1"})
+        session.commit()
+        assert status(session, instance_id) == "cancelled"
+        assert undo_order(session, instance_id) == ["Charge"]
 
 
 @pytest.mark.parametrize("join", [False, True], ids=["branch-ended", "at-join"])
@@ -863,6 +926,65 @@ def timer_model(kind: str, *, pay_fails: bool) -> str:
     return source
 
 
+@pytest.mark.parametrize("undo", [False, True], ids=["no-undo", "human-undo"])
+def test_cancel_drops_open_tasks_from_the_variable_search(session, operator, undo):
+    """Values of open tasks leave the index; those of completed tasks stay."""
+    handler = '<userTask id="UndoCharge" isForCompensation="true"/>'
+    charge = '<scriptTask id="Charge"><script>fee = 25</script></scriptTask>'
+    source = process_xml(
+        (undoable("Charge", "fee = 25", handler) if undo else charge)
+        + '<userTask id="Review"/><userTask id="Approve"/><endEvent id="Closed"/>',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "Charge"),
+        ("Charge", "Review"),
+        ("Review", "Approve"),
+        ("Approve", "Closed"),
+    ).replace(
+        '<startEvent id="Opened"/>',
+        '<extensionElements><searchVariable name="fee" type="number" '
+        'xmlns="https://m8flow.io/schema/bpmn/1.0"/></extensionElements>'
+        '<startEvent id="Opened"/>',
+    )
+    instance_id = start_xml(session, operator, "fee", source)
+    finish(session, operator, instance_id, "Review")
+
+    def indexed(*, completed: bool) -> list[int]:
+        session.expire_all()
+        return [
+            int(row.number_value)
+            for row in session.scalars(
+                select(TaskSearchVariableModel).where(
+                    TaskSearchVariableModel.process_instance_id == instance_id,
+                    TaskSearchVariableModel.snapshot.is_(completed),
+                )
+            )
+        ]
+
+    assert indexed(completed=False) == indexed(completed=True) == [25]
+    cancel(session, operator, instance_id)
+    if undo:
+        assert indexed(completed=False) == [25]  # the undo task is open
+        finish(session, operator, instance_id, "UndoCharge")
+
+    assert status(session, instance_id) == "cancelled"
+    assert indexed(completed=False) == []
+    assert set(indexed(completed=True)) == {25}
+
+
+def wait_for_a_lock(engine) -> None:
+    """Return once some transaction waits for a lock, or after two seconds."""
+    with engine.connect() as connection:
+        for _ in range(100):
+            if connection.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                    "current_database() AND wait_event_type = 'Lock'"
+                )
+            ):
+                return
+            time.sleep(0.02)
+
+
 @pytest.mark.parametrize("pay_fails", [False, True])
 @pytest.mark.parametrize("kind", ["plain", "undo", "signal"])
 @pytest.mark.parametrize("command", ["cancel", "terminate", "complete"])
@@ -923,16 +1045,7 @@ def test_timer_that_fires_during_a_command_does_not_deadlock(
             in_transaction,
             lambda session: api.execute_command(session, requested),
         )
-        with postgres.connect() as connection:
-            for _ in range(100):
-                if connection.scalar(
-                    text(
-                        "SELECT count(*) FROM pg_stat_activity WHERE datname = "
-                        "current_database() AND wait_event_type = 'Lock'"
-                    )
-                ):
-                    break
-                time.sleep(0.02)
+        wait_for_a_lock(postgres)
         command_waits.set()
         timer_error, command_error = timer.result(30), other.result(30)
 
@@ -953,6 +1066,98 @@ def test_timer_that_fires_during_a_command_does_not_deadlock(
         else:
             assert final == {"cancel": "cancelled", "terminate": "terminated"}[command]
             assert open_task_ids(session, instance_id) == []
+
+
+@pytest.mark.parametrize("event", ["message", "signal"])
+def test_event_delivered_during_a_cancel_does_not_deadlock(
+    postgres, monkeypatch, event
+):
+    """The delivery holds the instance of a stored timer when cancel starts."""
+    with Session(postgres) as session, session.begin():
+        if event == "signal":
+            session.add(M8flowTenantModel(id=TENANT, name="Bank", slug=TENANT))
+            session.flush()
+            tenant, user = TENANT, make_user(session, TENANT, "operator", admin=True)
+            instance_id = start_xml(
+                session, user, "signal", timer_model("signal", pay_fails=False)
+            )
+            api.execute_command(
+                session, api.PublishSignalCommand(tenant, "recall", user, "recall-1")
+            )
+            deliver = api.RunSignalDeliveriesCommand(tenant)
+        else:
+            tenant, user = actor = seed_actor(session, "messages")
+            source = (FIXTURES.parent / "message_waiting.bpmn").read_text()
+            definition = deploy(session, actor, source)
+            instance_id = api.execute_command(
+                session,
+                api.InitializeProcessInstanceFromDefinitionCommand(
+                    tenant,
+                    definition.id,
+                    user,
+                    submission_metadata={"case_number": "17", "region": "west"},
+                ),
+            ).id
+            upsert_scheduler_job(
+                session,
+                tenant_id=tenant,
+                job_key=build_scheduler_job_key(
+                    job_type="intermediate_timer",
+                    process_instance_id=instance_id,
+                ),
+                job_type="intermediate_timer",
+                run_at=datetime.now(UTC) + timedelta(days=1),
+                process_instance_id=instance_id,
+            )
+            deliver = api.CorrelateMessageCommand(
+                tenant,
+                "Payment received",
+                user,
+                "payment-1",
+                {"payment": {"caseNumber": 17, "region": "west"}},
+            )
+
+    delivering, cancel_waits = Event(), Event()
+    module, name = {
+        "message": (messages, "_deliver"),
+        "signal": (signals, "_inject_deliveries"),
+    }[event]
+    run = getattr(module, name)
+
+    def run_later(*args):
+        delivering.set()
+        assert cancel_waits.wait(10)
+        return run(*args)
+
+    monkeypatch.setattr(module, name, run_later)
+
+    def execute(command) -> object:
+        with Session(postgres) as session:
+            session.execute(text("SET lock_timeout = '5s'"))
+            try:
+                api.execute_command(session, command)
+                session.commit()
+            except api.BpmnCoreError as exc:  # not a deadlock or a lock timeout
+                session.rollback()
+                return type(exc)
+        return None
+
+    with ThreadPoolExecutor(2) as pool:
+        delivery = pool.submit(execute, deliver)
+        assert delivering.wait(10)
+        cancelling = pool.submit(
+            execute, api.CancelProcessInstanceCommand(tenant, instance_id, user)
+        )
+        wait_for_a_lock(postgres)
+        cancel_waits.set()
+        outcomes = delivery.result(30), cancelling.result(30)
+
+    # The message completes its instance, so the cancel comes too late there.
+    late = api.InvalidStateError if event == "message" else None
+    assert outcomes == (None, late)
+    with Session(postgres) as session:
+        final = session.get(ProcessInstanceModel, instance_id).status
+        assert final == ("complete" if event == "message" else "cancelled")
 
 
 def test_failed_service_task_undo_is_kept_and_retried_once(engine):

@@ -106,8 +106,12 @@ and what each version part means.
   children that reuse the same ID.
 - A timer that fires while its instance is completing a task, being terminated,
   or being cancelled no longer deadlocks with that command on PostgreSQL. Every
-  command now locks the instance's scheduler jobs before the instance, as the
-  scheduler does.
+  command, and every message and signal delivery, now locks the instance's
+  scheduler jobs before the instance, as the scheduler does.
+- When a human undo task's own script fails, the undo run is now recorded as
+  failed and the instance moves to `error` with a recovery point, so a retry
+  reopens the task. Before, `CompleteTaskCommand` raised `WorkflowTaskException`
+  and recorded nothing; it now raises `CompensationExecutionError`.
 - A task keeps its `ended_at` once it has ended. Before, every later save, and
   terminating or erroring the instance, moved it to the time of that change.
 - Retrying an errored instance no longer clears `completed_by_user_id`,

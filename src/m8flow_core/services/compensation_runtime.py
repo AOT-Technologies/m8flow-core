@@ -492,20 +492,10 @@ class CompensationCoordinator:
                         or progressed
                     )
                 except Exception as exc:
-                    record["status"] = "failed"
-                    record["failure_details"] = str(exc)
-                    run["status"] = "failed"
-                    self.events.append(
-                        (
-                            TaskEventType.compensation_failed.value,
-                            record["handler_task_guid"],
-                        )
-                    )
+                    failure = self._fail(record, exc)
                     if isinstance(exc, ServiceTaskExecutionError):
                         raise
-                    raise CompensationExecutionError(
-                        f"Compensation handler {record['handler_id']!r} failed: {exc}"
-                    ) from exc
+                    raise failure from exc
                 if handler.completed:
                     self.scope(handler)["completed"] = True
                     record["status"] = "completed"
@@ -528,6 +518,28 @@ class CompensationCoordinator:
                 self.scope(self.workflow)["completed"] = True
             if not progressed:
                 return
+
+    def _fail(
+        self, record: dict[str, Any], exc: Exception
+    ) -> CompensationExecutionError:
+        record["status"] = "failed"
+        record["failure_details"] = str(exc)
+        self.state["runs"][record["throw_task_guid"]]["status"] = "failed"
+        self.events.append(
+            (TaskEventType.compensation_failed.value, record["handler_task_guid"])
+        )
+        return CompensationExecutionError(
+            f"Compensation handler {record['handler_id']!r} failed: {exc}"
+        )
+
+    def fail_task(self, task: Any, exc: Exception) -> CompensationExecutionError | None:
+        """Fail the run whose handler owns ``task``; None outside a handler."""
+        for key, handler in self.handlers.items():
+            if task.workflow.top_workflow is handler:
+                # ``complete`` marked the task completed before its script ran.
+                task._set_state(TaskState.ERROR)
+                return self._fail(self.state["records"][key], exc)
+        return None
 
     @staticmethod
     def _step(

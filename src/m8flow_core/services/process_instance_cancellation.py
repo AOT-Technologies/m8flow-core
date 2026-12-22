@@ -140,7 +140,8 @@ def _cancel_without_compensation(
         session,
         process_instance,
         occurred_at=occurred_at,
-        user_id=user_id,
+        # The cancel events name who cancelled; tasks keep who had claimed them.
+        user_id=None,
         task_state=TaskState.get_name(TaskState.CANCELLED),
         work_item_state=WorkItemState.CANCELLED,
     )
@@ -149,7 +150,6 @@ def _cancel_without_compensation(
         process_instance,
         state=WorkItemState.CANCELLED,
         occurred_at=occurred_at,
-        user_id=user_id,
     )
     delete_scheduler_job(
         session,
