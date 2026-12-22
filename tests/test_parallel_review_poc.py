@@ -38,6 +38,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
+from m8flow_core.db import build_engine, create_schema
 from m8flow_core.models.future_task import FutureTaskModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
@@ -88,6 +89,26 @@ SCENARIOS = [
         expected_notify_task="Activity_notify_rejected",
     ),
 ]
+
+
+def test_parallel_review_process_start_works_with_in_memory_sqlite() -> None:
+    engine = build_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    try:
+        with Session(bind=engine, autoflush=False, expire_on_commit=False) as session:
+            context = _seed_parallel_review_workflow(session, SCENARIOS[0])
+            instance = api.execute_query(
+                session,
+                api.GetProcessInstanceQuery(
+                    tenant_id=context.tenant.id,
+                    process_instance_id=context.process_instance_id,
+                ),
+            )
+            assert instance.status == api.ProcessInstanceStatus.user_input_required
+            assert instance.workflow_state_json is not None
+            session.commit()
+    finally:
+        engine.dispose()
 
 
 @dataclass(frozen=True, slots=True)

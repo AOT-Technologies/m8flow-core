@@ -384,8 +384,14 @@ def initialize_process_instance_from_definition(
                 existing, created=False, start_key=start_key
             )
 
+    # SQLite cannot persist failure state through an independent session while
+    # this transaction is open. Keep SQLite starts in the caller's transaction
+    # and leave commit or rollback to them.
     try:
-        if _process_start_uses_shared_transaction(session, definition):
+        if (
+            session.get_bind().dialect.name != "sqlite"
+            and _process_start_uses_shared_transaction(session, definition)
+        ):
             with session.begin_nested():
                 instance = _initialize_process_instance_from_definition(
                     session,
@@ -1463,6 +1469,12 @@ def _prepare_process_instance_baseline_in_independent_session(
         return None
     engine = _session_engine(session)
     if engine is None or process_definition.id is None:
+        return None
+    # SQLite in-memory engines may hand multiple Sessions the same DBAPI
+    # connection. Committing this "independent" Session can then commit the
+    # caller's transaction and invalidate its active savepoint. SQLite starts
+    # must stay in the caller's transaction, as decided above.
+    if engine.dialect.name == "sqlite":
         return None
 
     autonomous_session = Session(

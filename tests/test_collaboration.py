@@ -470,7 +470,7 @@ def test_deploy_preserves_pools_and_flows_and_validates_references(session):
                 'messageRef="orders:NewOrder"/>', 'messageRef="ConfirmOrder"/>', 1
             ),
         )
-    with pytest.raises(api.ValidationError, match="process id is required"):
+    with pytest.raises(api.ValidationError, match="process id must be supplied"):
         _start(session, definition, user_id, None)
     assert _instances(session) == []
     assert len(list(session.scalars(select(BpmnProcessDefinitionModel)))) == 1
