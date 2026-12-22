@@ -104,6 +104,15 @@ and what each version part means.
   their called child processes. Legacy Signal End recovery matches the owning
   process scope as well as the event ID, preserving plain End Events in called
   children that reuse the same ID.
+- A timer that fires while its instance is completing a task, being terminated,
+  or being cancelled no longer deadlocks with that command on PostgreSQL. Every
+  command now locks the instance's scheduler jobs before the instance, as the
+  scheduler does.
+- A task keeps its `ended_at` once it has ended. Before, every later save, and
+  terminating or erroring the instance, moved it to the time of that change.
+- Retrying an errored instance no longer clears `completed_by_user_id`,
+  `actual_owner_id`, and `claimed_at` on work items that were completed or
+  cancelled before the failure.
 
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.

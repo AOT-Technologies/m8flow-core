@@ -7,13 +7,15 @@
 
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from contextvars import copy_context
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
@@ -25,6 +27,7 @@ from m8flow_core.models import (
     UserModel,
     WorkItemModel,
 )
+from m8flow_core.services import scheduler_runtime
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 
 FIXTURES = Path(__file__).parent / "fixtures" / "process_cancel"
@@ -239,6 +242,93 @@ def test_failed_undo_step_recovers_with_retry_and_ends_cancelled(engine):
             )
         }
         assert attempts == {"Disburse": 2, "BookLoan": 1}
+
+
+def finished_work(session: Session, instance_id: int) -> tuple[dict, dict]:
+    """When each finished task ended, and who claimed and completed each item."""
+    session.expire_all()
+    ended = {
+        task.guid: task.ended_at
+        for task in session.scalars(
+            select(TaskModel).where(
+                TaskModel.process_instance_id == instance_id,
+                TaskModel.state == "COMPLETED",
+            )
+        )
+    }
+    owners = {
+        item.id: (item.completed_by_user_id, item.actual_owner_id, item.claimed_at)
+        for item in session.scalars(
+            select(WorkItemModel).where(
+                WorkItemModel.process_instance_id == instance_id,
+                WorkItemModel.task_status == "COMPLETED",
+            )
+        )
+    }
+    assert ended and owners
+    return ended, owners
+
+
+def assert_kept(before: tuple[dict, dict], after: tuple[dict, dict]) -> None:
+    for old, new in zip(before, after, strict=True):
+        assert {key: new.get(key) for key in old} == old
+
+
+@pytest.mark.parametrize(
+    ("model", "command"),
+    [
+        ("kyc-review-no-undo", "cancel"),
+        ("loan-disbursement-failing-undo", "cancel"),
+        ("kyc-review-no-undo", "terminate"),
+    ],
+)
+def test_ending_an_instance_keeps_when_finished_tasks_ended(
+    session, operator, model, command
+):
+    instance_id = start(session, operator, model, gateway_outage="no")
+    before = finished_work(session, instance_id)
+    later = datetime.now(UTC) + timedelta(hours=1)
+    api.execute_command(
+        session,
+        api.CancelProcessInstanceCommand(TENANT, instance_id, operator, later)
+        if command == "cancel"
+        else api.TerminateProcessInstanceCommand(TENANT, instance_id, operator, later),
+    )
+
+    assert status(session, instance_id) in {"cancelled", "terminated"}
+    assert_kept(before, finished_work(session, instance_id))
+
+
+@pytest.mark.parametrize("compensation_only", [True, False])
+def test_retrying_a_failed_cancel_keeps_finished_work(
+    session, operator, compensation_only
+):
+    instance_id = start(
+        session, operator, "loan-disbursement-failing-undo", gateway_outage="yes"
+    )
+    claimed = open_items(session, instance_id)[0].id
+    api.execute_command(session, api.ClaimTaskCommand(TENANT, claimed, operator))
+    before = finished_work(session, instance_id)
+    with pytest.raises(api.CompensationExecutionError):
+        cancel(session, operator, instance_id)
+
+    api.execute_command(
+        session,
+        api.RetryProcessInstanceCommand(
+            TENANT,
+            instance_id,
+            operator,
+            datetime.now(UTC) + timedelta(hours=1),
+            compensation_only=compensation_only,
+        ),
+    )
+
+    assert status(session, instance_id) == "cancelled"
+    assert_kept(before, finished_work(session, instance_id))
+    # The task that was open keeps who had claimed it, as after a clean cancel.
+    item = session.get(WorkItemModel, claimed)
+    assert (item.task_status, item.actual_owner_id) == ("CANCELLED", operator)
+    assert item.claimed_at is not None
 
 
 def test_cancel_closes_every_open_task_of_parallel_branches(session, operator):
@@ -682,6 +772,187 @@ def test_cancel_and_another_command_do_not_deadlock(postgres, model, other):
         assert [
             item for item in open_task_ids(session, instance_id) if item != "RecallCard"
         ] == []
+
+
+class FailingPayment:
+    connector_key = "payment"
+
+    def list_commands(self):
+        return (api.ServiceTaskCommandDefinition("payment", "Pay"),)
+
+    def execute(self, request):
+        raise RuntimeError("Payment provider unavailable")
+
+
+PAY = (
+    '<serviceTask id="Pay"><extensionElements>'
+    '<spiff:serviceTaskOperator id="payment/Pay" resultVariable="payment">'
+    "<spiff:parameters/></spiff:serviceTaskOperator>"
+    "</extensionElements></serviceTask>"
+)
+
+
+def test_service_task_failure_after_a_completed_task_is_saved(engine):
+    """Completing holds the instance's row lock while the failure is saved."""
+    source = process_xml(
+        f'{PAY}<endEvent id="Closed"/>',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "Pay"),
+        ("Pay", "Closed"),
+    )
+    registry = api.ServiceTaskRegistry(connectors=(FailingPayment(),))
+    with api.service_task_registry_scope(registry), Session(engine) as session:
+        if engine.dialect.name == "postgresql":
+            session.execute(text("SET lock_timeout = '5s'"))
+        session.add(M8flowTenantModel(id=TENANT, name="Bank", slug=TENANT))
+        session.flush()
+        operator = make_user(session, TENANT, "operator", admin=True)
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(TENANT, "pay", operator, source),
+        )
+        instance_id = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                TENANT, definition.id, operator
+            ),
+        ).id
+        session.commit()
+        with pytest.raises(api.ServiceTaskExecutionError):
+            finish(session, operator, instance_id, "OpenCase")
+        session.commit()
+
+    with Session(engine) as session:
+        assert status(session, instance_id) == "error"
+        assert open_task_ids(session, instance_id) == []
+
+
+def timer_model(kind: str, *, pay_fails: bool) -> str:
+    """A timer, then a payment, next to an open task ``Review``."""
+    charge = '<scriptTask id="Charge"><script>paid = True</script></scriptTask>'
+    if kind == "undo":
+        charge = undoable(
+            "Charge", "paid = True", undo_script("Charge", "refunded = paid")
+        )
+    source = process_xml(
+        charge + '<parallelGateway id="Split"/><intermediateCatchEvent id="CoolingOff">'
+        '<timerEventDefinition><timeDuration xsi:type="tFormalExpression">'
+        '"PT1S"</timeDuration></timerEventDefinition></intermediateCatchEvent>'
+        + (PAY if pay_fails else '<userTask id="Pay"/>')
+        + '<userTask id="Review"/><userTask id="Approve"/>'
+        '<endEvent id="Paid"/><endEvent id="Closed"/>',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "Charge"),
+        ("Charge", "Split"),
+        ("Split", "CoolingOff"),
+        ("CoolingOff", "Pay"),
+        ("Pay", "Paid"),
+        ("Split", "Review"),
+        ("Review", "Approve"),
+        ("Approve", "Closed"),
+    )
+    if kind == "signal":
+        source = source.replace(
+            "</process>",
+            '<intermediateCatchEvent id="Recall"><signalEventDefinition '
+            'signalRef="recall"/></intermediateCatchEvent><endEvent id="Recalled"/>'
+            '<sequenceFlow id="s1" sourceRef="Split" targetRef="Recall"/>'
+            '<sequenceFlow id="s2" sourceRef="Recall" targetRef="Recalled"/>'
+            '</process><signal id="recall" name="recall"/>',
+        )
+    return source
+
+
+@pytest.mark.parametrize("pay_fails", [False, True])
+@pytest.mark.parametrize("kind", ["plain", "undo", "signal"])
+@pytest.mark.parametrize("command", ["cancel", "terminate", "complete"])
+def test_timer_that_fires_during_a_command_does_not_deadlock(
+    postgres, monkeypatch, command, kind, pay_fails
+):
+    """The scheduler holds the timer's job when the command starts."""
+    with Session(postgres) as session, session.begin():
+        session.add(M8flowTenantModel(id=TENANT, name="Bank", slug=TENANT))
+        session.flush()
+        operator = make_user(session, TENANT, "operator", admin=True)
+        instance_id = start_xml(
+            session, operator, kind, timer_model(kind, pay_fails=pay_fails)
+        )
+        review = open_items(session, instance_id)[0].id
+        api.execute_command(session, api.ClaimTaskCommand(TENANT, review, operator))
+
+    job_claimed, command_waits = Event(), Event()
+    run_timer = scheduler_runtime._execute_intermediate_timer_job
+
+    def run_timer_later(session, **kwargs):
+        job_claimed.set()
+        assert command_waits.wait(10)
+        run_timer(session, **kwargs)
+
+    monkeypatch.setattr(
+        scheduler_runtime, "_execute_intermediate_timer_job", run_timer_later
+    )
+
+    def in_transaction(work) -> object:
+        with Session(postgres) as session:
+            session.execute(text("SET lock_timeout = '5s'"))
+            try:
+                work(session)
+                session.commit()
+            except api.BpmnCoreError as exc:  # not a deadlock or a lock timeout
+                session.rollback()
+                return type(exc)
+        return None
+
+    requested = {
+        "cancel": api.CancelProcessInstanceCommand(TENANT, instance_id, operator),
+        "terminate": api.TerminateProcessInstanceCommand(TENANT, instance_id, operator),
+        "complete": api.CompleteTaskCommand(TENANT, review, operator),
+    }[command]
+    later = datetime.now(UTC) + timedelta(minutes=1)
+    time.sleep(1.1)  # a timer without undo steps checks the real clock
+    registry = api.ServiceTaskRegistry(connectors=(FailingPayment(),))
+    with api.service_task_registry_scope(registry), ThreadPoolExecutor(2) as pool:
+        timer = pool.submit(
+            copy_context().run,
+            in_transaction,
+            lambda session: api.run_due_scheduler_jobs(session, now=later),
+        )
+        assert job_claimed.wait(10)
+        other = pool.submit(
+            copy_context().run,
+            in_transaction,
+            lambda session: api.execute_command(session, requested),
+        )
+        with postgres.connect() as connection:
+            for _ in range(100):
+                if connection.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                        "current_database() AND wait_event_type = 'Lock'"
+                    )
+                ):
+                    break
+                time.sleep(0.02)
+        command_waits.set()
+        timer_error, command_error = timer.result(30), other.result(30)
+
+    assert timer_error is (api.ServiceTaskExecutionError if pay_fails else None)
+    with Session(postgres) as session:
+        final = status(session, instance_id)
+        if pay_fails and kind == "plain":
+            # The failure was saved on its own, so the command came too late.
+            assert (command_error, final) == (api.InvalidStateError, "error")
+            return
+        if pay_fails and command == "complete":
+            # The timer rolled back, so completing the task ran the due payment.
+            assert command_error is api.ServiceTaskExecutionError
+            return
+        assert command_error is None
+        if command == "complete":
+            assert "Approve" in open_task_ids(session, instance_id)
+        else:
+            assert final == {"cancel": "cancelled", "terminate": "terminated"}[command]
+            assert open_task_ids(session, instance_id) == []
 
 
 def test_failed_service_task_undo_is_kept_and_retried_once(engine):

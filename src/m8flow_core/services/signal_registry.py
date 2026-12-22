@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from m8flow_core.errors import NotFoundError, ValidationError
 from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.signals import (
     SignalDeliveryModel,
     SignalPublicationModel,
@@ -776,8 +777,20 @@ def lock_process_instance(session: Session, instance: ProcessInstanceModel) -> N
     Not for a path that saves service-task failures in an independent session:
     that session would wait for this lock. ``key_share`` lets other transactions
     still insert rows that reference the instance, such as a task-claim event.
+
+    The scheduler locks a due job, then its instance. Lock the instance's jobs
+    first here too, or a timer that fires at the same moment deadlocks.
     """
     session.flush()
+    session.scalars(
+        select(SchedulerJobModel.id)
+        .where(
+            SchedulerJobModel.m8f_tenant_id == instance.m8f_tenant_id,
+            SchedulerJobModel.process_instance_id == instance.id,
+        )
+        .order_by(SchedulerJobModel.id)
+        .with_for_update()
+    ).all()
     session.scalar(
         select(ProcessInstanceModel)
         .where(
@@ -827,18 +840,7 @@ def lock_event_instance(
         )
     if not has_signal and not has_message:
         return instance
-    session.flush()
-    session.scalar(
-        select(ProcessInstanceModel)
-        .where(
-            ProcessInstanceModel.m8f_tenant_id == instance.m8f_tenant_id,
-            ProcessInstanceModel.id == instance.id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if instance.bpmn_process is not None:
-        session.refresh(instance.bpmn_process)
+    lock_process_instance(session, instance)
     return instance
 
 

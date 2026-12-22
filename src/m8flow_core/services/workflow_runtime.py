@@ -3219,6 +3219,11 @@ def _upsert_task_model_from_payload(
         )
         task_model.process_instance_id = process_instance.id
         task_model.task_definition_id = task_definition.id
+        # Every save visits every task: one that had already ended keeps its time.
+        if not task_is_terminal:
+            task_model.ended_at = None
+        elif task_model.state != task_state_name or task_model.ended_at is None:
+            task_model.ended_at = occurred_at
         task_model.state = task_state_name
         task_model.properties_json = properties_json
         task_model.json_data_hash = json_data_hash
@@ -3227,7 +3232,6 @@ def _upsert_task_model_from_payload(
         task_model.started_at = (
             occurred_at if task_model.started_at is None else task_model.started_at
         )
-        task_model.ended_at = occurred_at if task_is_terminal else None
 
     session.flush()
     return task_model
@@ -4074,24 +4078,30 @@ def _load_process_instance(
 
     lock_collaboration_instance(session, process_instance)
     lock_event_instance(session, process_instance)
-    if process_instance.workflow_state_json is not None:
-        payload = json.loads(process_instance.workflow_state_json)
-        if "m8f_compensation" not in payload and process_instance.bpmn_version_id:
-            version = session.scalar(
-                select(ProcessModelBpmnVersionModel).where(
-                    ProcessModelBpmnVersionModel.id == process_instance.bpmn_version_id,
-                    ProcessModelBpmnVersionModel.m8f_tenant_id == tenant_id,
-                )
-            )
-            if (
-                version
-                and "compensateEventDefinition" in version.bpmn_xml_file_contents
-            ):
-                raise InvalidStateError(
-                    "Legacy compensation state has no completion journal; start a "
-                    "new instance"
-                )
+    reject_legacy_compensation_state(session, process_instance)
     return process_instance
+
+
+def reject_legacy_compensation_state(
+    session: Session, process_instance: ProcessInstanceModel
+) -> None:
+    """Refuse state whose model has undo steps but no journal of what to undo."""
+    if process_instance.workflow_state_json is None:
+        return
+    payload = json.loads(process_instance.workflow_state_json)
+    if "m8f_compensation" in payload or not process_instance.bpmn_version_id:
+        return
+    version = session.scalar(
+        select(ProcessModelBpmnVersionModel).where(
+            ProcessModelBpmnVersionModel.id == process_instance.bpmn_version_id,
+            ProcessModelBpmnVersionModel.m8f_tenant_id
+            == process_instance.m8f_tenant_id,
+        )
+    )
+    if version and "compensateEventDefinition" in version.bpmn_xml_file_contents:
+        raise InvalidStateError(
+            "Legacy compensation state has no completion journal; start a new instance"
+        )
 
 
 def _resolve_timestamp(timestamp: datetime | None) -> datetime:

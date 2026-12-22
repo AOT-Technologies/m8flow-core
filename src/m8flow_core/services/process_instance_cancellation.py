@@ -44,6 +44,7 @@ from m8flow_core.services.work_items import WorkItemState
 from m8flow_core.services.workflow_runtime import (
     cancel_process_instance_workflow,
     close_open_work_items,
+    reject_legacy_compensation_state,
 )
 
 _NOT_CANCELLABLE = frozenset(
@@ -96,6 +97,7 @@ def cancel_process_instance(
         raise InvalidStateError(
             "Resume the suspended process instance before cancelling it"
         )
+    reject_legacy_compensation_state(session, process_instance)
 
     occurred_at = _resolve_timestamp(cancelled_at)
     record_process_instance_event(

@@ -1007,10 +1007,11 @@ def test_human_forward_completion_registers_subscription(session):
     ]
 
 
-def test_legacy_compensation_recovery_is_rejected(session):
+@pytest.mark.parametrize("operation", ["repair", "cancel"])
+def test_legacy_compensation_recovery_is_rejected(session, operation):
     import json
 
-    instance_id, _ = start(session, saga())
+    instance_id, user_id = start(session, saga())
     instance = api.execute_query(
         session, api.GetProcessInstanceQuery("comp", instance_id)
     )
@@ -1032,10 +1033,25 @@ def test_legacy_compensation_recovery_is_rejected(session):
         repair_process_instance_runtime_representation,
     )
 
+    before = instance.status
     with pytest.raises(api.InvalidStateError, match="Legacy compensation"):
-        repair_process_instance_runtime_representation(
-            session, tenant_id="comp", process_instance_id=instance_id
+        if operation == "cancel":
+            api.execute_command(
+                session, api.CancelProcessInstanceCommand("comp", instance_id, user_id)
+            )
+        else:
+            repair_process_instance_runtime_representation(
+                session, tenant_id="comp", process_instance_id=instance_id
+            )
+    session.flush()
+    assert instance.status == before
+    assert not [
+        event
+        for event in api.execute_query(
+            session, api.GetProcessInstanceEventsQuery("comp", instance_id)
         )
+        if "cancel" in event.event_type
+    ]
 
 
 def test_completed_scope_data_is_retained_and_handler_outputs_are_isolated(session):

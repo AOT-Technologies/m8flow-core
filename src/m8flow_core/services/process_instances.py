@@ -468,7 +468,8 @@ def _close_process_instance_runtime_state(
     for task in process_instance.tasks:
         if task.state != TaskState.get_name(TaskState.COMPLETED):
             task.state = task_state
-        task.ended_at = occurred_at
+        if task.ended_at is None:
+            task.ended_at = occurred_at
         if task.future_task is not None:
             task.future_task.completed = True
             task.future_task.archived_for_process_instance_status = True
@@ -504,13 +505,10 @@ def _reopen_process_instance_runtime_state(
             task.future_task.archived_for_process_instance_status = False
             task.future_task.updated_at = occurred_at
 
+    # Work that was finished or cancelled before the failure stays as it was.
     for work_item in process_instance.work_items:
-        if (
-            work_item.task_status != WorkItemState.TERMINATED.value
-            and not work_item.completed
-        ):
-            continue
-        reopen_work_item(work_item, occurred_at=occurred_at)
+        if work_item.task_status == WorkItemState.TERMINATED.value:
+            reopen_work_item(work_item, occurred_at=occurred_at)
 
 
 def _delete_scheduled_process_retry_job(
