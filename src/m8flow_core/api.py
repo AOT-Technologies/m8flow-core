@@ -264,6 +264,7 @@ def run_signal_deliveries(
     tenant_id: str,
     limit: int = 100,
     now: datetime | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> list[SignalDeliveryModel]:
     with _session_scope(session_or_connection) as session:
         return _run_signal_deliveries(
@@ -271,6 +272,7 @@ def run_signal_deliveries(
             tenant_id=tenant_id,
             limit=limit,
             now=now,
+            call_activity_resolver=call_activity_resolver,
         )
 
 

@@ -167,12 +167,12 @@ def validate_signal_source(
     process_id: str | None = None,
     *,
     collaboration: Mapping[str, Any] | None = None,
-) -> Any:
+) -> tuple[Any, dict[str, Any]] | None:
     """Validate signal references and names before definition rows are written."""
     from defusedxml import ElementTree
     from SpiffWorkflow.bpmn.parser.BpmnParser import full_tag
 
-    from m8flow_core.services.workflow_engine import _build_workflow
+    from m8flow_core.services.workflow_engine import _parse_signal_specs
 
     try:
         root = ElementTree.fromstring(source)
@@ -181,7 +181,7 @@ def validate_signal_source(
     if next(root.iter(full_tag("signalEventDefinition")), None) is None:
         return None
     try:
-        workflow = _build_workflow(
+        spec, subprocess_specs = _parse_signal_specs(
             bpmn_xml=source,
             dmn_xml=dmn_xml,
             bpmn_process_id=process_id,
@@ -190,18 +190,17 @@ def validate_signal_source(
     except Exception as exc:
         raise ValidationError(f"Signal BPMN definition is invalid: {exc}") from exc
     if collaboration and any(
-        signal_start_members(start.event_definition)
-        for start in workflow.spec.bpmn_start_events
+        signal_start_members(start.event_definition) for start in spec.bpmn_start_events
     ):
         raise ValidationError(
             "Signal start events in collaboration participants are unsupported"
         )
-    for spec in [workflow.spec, *workflow.subprocess_specs.values()]:
-        for task_spec in spec.task_specs.values():
+    for scope_spec in [spec, *subprocess_specs.values()]:
+        for task_spec in scope_spec.task_specs.values():
             event = getattr(task_spec, "event_definition", None)
             for signal in _runtime_signal_definitions(event):
                 _identifier(signal.name, "Signal name")
-    return workflow
+    return spec, subprocess_specs
 
 
 def sync_definition_signals(
@@ -233,15 +232,16 @@ def _register_definition_starts(
     source = definition.source_bpmn_xml
     if source is None or definition.collaboration_metadata is not None:
         return
-    workflow = validate_signal_source(
+    parsed = validate_signal_source(
         source,
         definition.source_dmn_xml,
         definition.bpmn_identifier,
     )
-    if workflow is None:
+    if parsed is None:
         return
+    spec, _ = parsed
     start_ids = top_level_signal_start_ids(source, definition.bpmn_identifier)
-    for start in workflow.spec.bpmn_start_events:
+    for start in spec.bpmn_start_events:
         if start.name not in start_ids:
             continue
         members = signal_start_members(start.event_definition)
@@ -728,9 +728,9 @@ def bind_signal_runtime(
             )
         ]
         if legacy:
-            from m8flow_core.services.workflow_engine import _build_workflow
+            from m8flow_core.services.workflow_engine import _parse_signal_specs
 
-            parsed = _build_workflow(
+            parsed_spec, parsed_subprocess_specs = _parse_signal_specs(
                 bpmn_xml=source,
                 dmn_xml=definition.source_dmn_xml,
                 bpmn_process_id=workflow.spec.name,
@@ -738,7 +738,7 @@ def bind_signal_runtime(
             )
             definitions = {
                 task_spec.name: task_spec.event_definition
-                for spec in [parsed.spec, *parsed.subprocess_specs.values()]
+                for spec in [parsed_spec, *parsed_subprocess_specs.values()]
                 for task_spec in spec.task_specs.values()
                 if task_spec.name in ends
             }

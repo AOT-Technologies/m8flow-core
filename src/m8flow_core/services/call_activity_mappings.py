@@ -164,6 +164,16 @@ class MappedCallActivityParser(CallActivityParser):
         return task
 
 
+class SignalMetadataCallActivityParser(MappedCallActivityParser):
+    """Parse external calls without loading their mappings for signal discovery."""
+
+    def create_task(self) -> MappedCallActivity:
+        called_element = self.node.get("calledElement")
+        if self.process_parser.parser.get_process_parser(called_element) is None:
+            return cast(MappedCallActivity, CallActivityParser.create_task(self))
+        return super().create_task()
+
+
 def _parse_call_mappings(
     call: Any, parent_process: Any, child_process: Any
 ) -> tuple[list[dict[str, str]] | None, list[dict[str, str]] | None]:
