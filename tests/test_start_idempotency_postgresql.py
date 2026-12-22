@@ -30,11 +30,20 @@ _BPMN = """<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
   id="StartKeyDefinitions" targetNamespace="urn:m8flow:start-key">
   <bpmn:process id="StartKeyProcess" isExecutable="true">
-    <bpmn:startEvent id="Start" />
-    <bpmn:sequenceFlow id="Flow_1" sourceRef="Start" targetRef="Review" />
-    <bpmn:userTask id="Review" name="Review" />
-    <bpmn:sequenceFlow id="Flow_2" sourceRef="Review" targetRef="End" />
-    <bpmn:endEvent id="End" />
+    <bpmn:startEvent id="start_key_start">
+      <bpmn:outgoing>start_key_flow_1</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="start_key_flow_1" sourceRef="start_key_start"
+      targetRef="start_key_review" />
+    <bpmn:userTask id="start_key_review" name="Review">
+      <bpmn:incoming>start_key_flow_1</bpmn:incoming>
+      <bpmn:outgoing>start_key_flow_2</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:sequenceFlow id="start_key_flow_2" sourceRef="start_key_review"
+      targetRef="start_key_end" />
+    <bpmn:endEvent id="start_key_end">
+      <bpmn:incoming>start_key_flow_2</bpmn:incoming>
+    </bpmn:endEvent>
   </bpmn:process>
 </bpmn:definitions>
 """

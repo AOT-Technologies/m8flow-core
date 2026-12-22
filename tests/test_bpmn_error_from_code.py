@@ -240,6 +240,8 @@ def test_in_memory_sqlite_start_failure_keeps_retry_state_in_caller_transaction(
             instance = session.scalars(select(ProcessInstanceModel)).one()
             assert instance.status == api.ProcessInstanceStatus.error
             assert instance.workflow_state_json is not None
+            session.rollback()
+            assert session.scalars(select(ProcessInstanceModel)).all() == []
     finally:
         engine.dispose()
 
