@@ -157,6 +157,18 @@ for succeeds and does nothing. To see what happened, read the deliveries with
 **Fix:** re-run `ensure_v1_role` for the tenant's existing `manager` and
 `admin` roles.
 
+## A keyed start returns an instance without workflow state
+
+**Cause:** the process start was claimed, but the workflow state was not saved.
+This can happen if the host or process stops during start initialization.
+
+**Fix:** inspect the instance returned by `GetProcessInstanceQuery`. If
+`execution_started_at` is set and `workflow_state_json` is `None`, investigate
+whether the workflow ran any external effects before choosing a recovery
+action. Repeating the same `start_key` returns the existing instance and does
+not run it again. Core does not provide an automatic recovery command for this
+state.
+
 ## A table is missing, or `alembic current` isn't at the head
 
 **Cause:** the database hasn't had every migration applied. For example, a

@@ -153,7 +153,7 @@ def test_keyed_start_input_reaches_compensation_workflow_script(
     session: Session,
 ) -> None:
     xml = saga(handler_type="scriptTask").replace(
-        '<script>receipt = "inventory"</script>',
+        '<script>undone = "inventory"</script>',
         '<script>observed_input = launch_value["typed"]</script>',
         1,
     )
@@ -167,12 +167,15 @@ def test_keyed_start_input_reaches_compensation_workflow_script(
         session,
         api.GetProcessInstanceQuery(tenant_id="comp", process_instance_id=instance_id),
     )
-    workflow = _restore_workflow(instance.workflow_state_json)
-    inventory = next(
-        task for task in workflow.get_tasks() if task.task_spec.name == "inventory"
+    compensation = coordinator(_restore_workflow(instance.workflow_state_json))
+    handler = next(
+        task
+        for handler_workflow in compensation.handlers.values()
+        for task in handler_workflow.get_tasks()
+        if task.task_spec.bpmn_id == "undo_inventory"
     )
 
-    assert inventory.data["observed_input"] is True
+    assert handler.data["observed_input"] is True
 
 
 def transaction_xml(*, normal_end: bool = False, nested: bool = False) -> str:

@@ -365,6 +365,13 @@ returns the original instance. Reusing a key with different inputs raises
 `StartKeyConflictError`. The caller chooses the key; core guarantees one
 instance per key, not that external calls run only once.
 
+For an interrupted keyed start, inspect the returned instance's
+`execution_started_at` and `workflow_state_json`. A non-null
+`execution_started_at` with no workflow state means execution was claimed but
+its state was not saved. Reusing the key returns that instance without running
+the workflow again. Core has no automatic recovery command for this state; the
+host must investigate possible external effects before deciding how to proceed.
+
 `start_input` is stored as JSON on the process instance and reaches workflow
 data with its JSON types preserved. Conditional start expressions can read
 these values. `submission_metadata` retains its existing string coercion and

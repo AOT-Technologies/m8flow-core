@@ -26,34 +26,16 @@ from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 
 _START = datetime(2026, 12, 22, tzinfo=UTC)
-_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
-<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
-  id="StartKeyDefinitions" targetNamespace="http://m8flow.example/start-key">
-  <bpmn:process id="StartKeyProcess" isExecutable="true">
-    <bpmn:startEvent id="Start" />
-    <bpmn:sequenceFlow id="Flow_1" sourceRef="Start" targetRef="Review" />
-    <bpmn:userTask id="Review" name="Review" />
-    <bpmn:sequenceFlow id="Flow_2" sourceRef="Review" targetRef="End" />
-    <bpmn:endEvent id="End" />
-  </bpmn:process>
-</bpmn:definitions>
-"""
+_BPMN = (
+    Path(__file__).parent
+    / "fixtures"
+    / "receive_tasks"
+    / "row47b-receive-task-simple.bpmn"
+).read_text(encoding="utf-8")
 
-_SHARED_TRANSACTION_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
-<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
-  id="SharedStartDefinitions" targetNamespace="http://m8flow.example/start">
-  <bpmn:signal id="Notice" name="Notice" />
-  <bpmn:process id="SharedStartProcess" isExecutable="true">
-    <bpmn:startEvent id="Start" />
-    <bpmn:sequenceFlow id="StartToCatch" sourceRef="Start" targetRef="Catch" />
-    <bpmn:intermediateCatchEvent id="Catch">
-      <bpmn:signalEventDefinition signalRef="Notice" />
-    </bpmn:intermediateCatchEvent>
-    <bpmn:sequenceFlow id="CatchToReview" sourceRef="Catch" targetRef="Review" />
-    <bpmn:userTask id="Review" name="Review" />
-  </bpmn:process>
-</bpmn:definitions>
-"""
+_SHARED_TRANSACTION_BPMN = (
+    Path(__file__).parent / "fixtures" / "signal_waiting.bpmn"
+).read_text(encoding="utf-8")
 
 
 def _postgres_only(engine) -> None:
@@ -169,8 +151,17 @@ def test_shared_transaction_key_conflict_uses_savepoint_and_one_instance(
 
     monkeypatch.setattr(workflow_runtime, "_find_start_key", synchronize_initial_lookup)
 
-    def start_once() -> tuple[int, bool]:
+    def start_once(worker_number: int) -> tuple[int, bool]:
         with session_factory() as worker:
+            marker_id = f"start-key-savepoint-marker-{worker_number}"
+            worker.add(
+                M8flowTenantModel(
+                    id=marker_id,
+                    name=marker_id,
+                    slug=marker_id,
+                )
+            )
+            worker.flush()
             result = _start(
                 worker,
                 tenant_id=tenant.id,
@@ -182,7 +173,7 @@ def test_shared_transaction_key_conflict_uses_savepoint_and_one_instance(
             return result.instance.id, result.created
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(lambda _: start_once(), range(8)))
+        results = list(pool.map(start_once, range(8)))
 
     assert len({instance_id for instance_id, _ in results}) == 1
     assert sum(created for _, created in results) == 1
@@ -196,6 +187,14 @@ def test_shared_transaction_key_conflict_uses_savepoint_and_one_instance(
             )
         )
         == 1
+    )
+    assert (
+        session.scalar(
+            select(func.count())
+            .select_from(M8flowTenantModel)
+            .where(M8flowTenantModel.id.like("start-key-savepoint-marker-%"))
+        )
+        == 8
     )
 
 

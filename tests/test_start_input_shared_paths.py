@@ -82,7 +82,7 @@ def _assert_script_observed_input(instance: ProcessInstanceModel) -> None:
     assert task.data["observed"] is True
 
 
-def test_keyed_start_input_reaches_script_before_signal_catch(session: Session) -> None:
+def test_keyed_start_input_reaches_script_after_signal_catch(session: Session) -> None:
     source = (
         (FIXTURES / "signal_waiting.bpmn")
         .read_text(encoding="utf-8")
@@ -118,7 +118,7 @@ def test_keyed_start_input_reaches_script_before_signal_catch(session: Session) 
     _assert_script_observed_input(instance)
 
 
-def test_keyed_start_input_reaches_script_before_message_receive(
+def test_keyed_start_input_reaches_script_after_message_receive(
     session: Session,
 ) -> None:
     source = (FIXTURES / "message_waiting.bpmn").read_text(encoding="utf-8")
