@@ -139,6 +139,7 @@ def execute_command(
                 tenant_id=command.tenant_id,
                 limit=command.limit,
                 now=command.now,
+                call_activity_resolver=command.call_activity_resolver,
             )
         if isinstance(command, ClaimTaskCommand):
             return claim_task(

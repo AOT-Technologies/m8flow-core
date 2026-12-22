@@ -35,7 +35,7 @@ COMPENSATION_TABLES = {"compensation_scope", "compensation_run", "compensation_r
 COLLABORATION_REVISION = "20261112_0005"
 COLLABORATION_INDEX = "ix_process_instance_collaboration_lookup"
 COLLABORATION_FK = "fk_process_instance_definition_tenant"
-HEAD_REVISION = "20261221_0011"
+HEAD_REVISION = "20261221_0012"
 PROCESS_TENANT_INDEX = "m8f_bpmn_process_tenant_id_key"
 PROCESS_TENANT_FK = "fk_process_instance_process_tenant"
 PARENT_INDEXES = {
@@ -104,6 +104,21 @@ def test_fresh_migration_creates_signal_schema_and_is_repeatable(migration_datab
     assert_signal_schema(engine)
     command.upgrade(config, "head")
     assert_signal_schema(engine)
+
+
+def test_upgrade_and_downgrade_task_search_schema(migration_database):
+    engine, config = migration_database
+    previous_head = "20261221_0011"
+    command.upgrade(config, previous_head)
+    search_tables = {"task_search_configuration", "task_search_variable"}
+    assert search_tables.isdisjoint(inspect(engine).get_table_names())
+    command.upgrade(config, "head")
+    assert search_tables <= set(inspect(engine).get_table_names())
+    command.downgrade(config, previous_head)
+    inspector = inspect(engine)
+    assert search_tables.isdisjoint(inspector.get_table_names())
+    assert inspector.has_table("task_retry_attempt")
+    assert "claimed_at" in {c["name"] for c in inspector.get_columns("work_item")}
 
 
 def test_upgrade_from_message_revision_adds_signal_start_progress(migration_database):

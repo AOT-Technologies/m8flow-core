@@ -181,6 +181,10 @@ from m8flow_core.services.workflow_engine import (
     _service_task_execution_context as _service_task_execution_context,
 )
 from m8flow_core.services.workflow_state import (
+    _lock_searchable_instance,
+    _sync_searchable_variables,
+)
+from m8flow_core.services.workflow_state import (
     _persist_workflow_recovery_state as _persist_workflow_recovery_state,
 )
 from m8flow_core.services.workflow_state import (
@@ -1096,6 +1100,8 @@ def advance_process_instance_workflow(
                 process_instance_id=process_instance_id,
             ),
         )
+    searchable = _lock_searchable_instance(session, process_instance)
+    completed_task_values = dict(completed_task.data) if searchable else {}
     try:
         completed_task.complete()
     except (DataStoreConflictError, DataStoreExecutionError):
@@ -1108,6 +1114,18 @@ def advance_process_instance_workflow(
             failed_task_guid=str(completed_task.id),
         )
         raise
+    from m8flow_core.services.task_variable_search import snapshot_completion
+
+    if searchable:
+        snapshot_completion(
+            session,
+            process_instance,
+            workflow,
+            completed_task,
+            {**completed_task_values, **completed_task.data},
+            set(task_payload or {}),
+        )
+
     try:
         _run_workflow_with_service_task_failure_handling(
             session,
@@ -2367,6 +2385,7 @@ def _persist_workflow_state(
 ) -> None:
     from m8flow_core.services.signal_registry import sync_instance_signals
 
+    searchable = _lock_searchable_instance(session, process_instance)
     sync_instance_signals(session, process_instance, workflow, occurred_at)
     sync_instance_messages(session, process_instance, workflow)
     if process_instance.collaboration_correlation_key is not None:
@@ -2396,6 +2415,8 @@ def _persist_workflow_state(
         serialized_workflow=serialized_workflow,
         occurred_at=occurred_at,
     )
+    if searchable:
+        _sync_searchable_variables(session, process_instance, workflow)
     _sync_intermediate_timer_scheduler_job(
         session,
         process_instance=process_instance,
@@ -3808,6 +3829,7 @@ def _apply_metadata_to_workflow(
         return
     workflow.data.update(metadata)
     workflow.task_tree.data.update(metadata)
+    _forget_search_writes(workflow, metadata)
 
 
 def _apply_metadata_to_task(
@@ -3819,6 +3841,15 @@ def _apply_metadata_to_task(
         return
     workflow.data.update(metadata)
     task.set_data(**metadata)
+    _forget_search_writes(workflow, metadata)
+
+
+def _forget_search_writes(workflow: BpmnWorkflow, metadata: Mapping[str, Any]) -> None:
+    from m8flow_core.services.task_variable_search import PROCESS_WRITES
+
+    written = workflow.data.get(PROCESS_WRITES, {})
+    for name in metadata.keys() & written.keys():
+        del written[name]
 
 
 def _load_process_instance_metadata_payload(

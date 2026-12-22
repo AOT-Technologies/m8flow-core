@@ -16,7 +16,8 @@ its own ``WorkItemUserAddedBy`` label:
 
 Lane names are compared after trimming outer whitespace and ignoring case. A
 lane name can list several groups separated by commas, such as
-``Approvers, Finance``; members of every listed group are potential owners.
+``Approvers, Finance``; members of every listed group and any existing
+whole-name group are potential owners.
 """
 
 from __future__ import annotations
@@ -199,8 +200,9 @@ def find_or_create_lane_group(
     *,
     tenant_id: str,
     lane: str,
+    create_if_missing: bool = True,
 ) -> GroupModel | None:
-    """Return the tenant's group for ``lane``, creating it when missing.
+    """Return the tenant's group for ``lane``, optionally creating it.
 
     Returns ``None`` when the group stored at the computed ID belongs to a
     different tenant or lane; such a group is never used.
@@ -237,6 +239,9 @@ def find_or_create_lane_group(
     if legacy_group is not None:
         return legacy_group
 
+    if not create_if_missing:
+        return None
+
     group = GroupModel(id=group_id, name=canonical, identifier=canonical)
     session.add(group)
     session.flush()
@@ -244,12 +249,19 @@ def find_or_create_lane_group(
 
 
 def lane_groups(session: Session, *, tenant_id: str, lane: str) -> list[GroupModel]:
-    """Return the tenant's group for every group name listed in ``lane``."""
-    groups = (
+    """Return listed groups followed by any existing whole-name group."""
+    listed_groups = (
         find_or_create_lane_group(session, tenant_id=tenant_id, lane=name)
         for name in lane_group_names(lane)
     )
-    return [group for group in groups if group is not None]
+    groups = [group for group in listed_groups if group is not None]
+    if "," in lane:
+        whole = find_or_create_lane_group(
+            session, tenant_id=tenant_id, lane=lane, create_if_missing=False
+        )
+        if whole is not None:
+            groups.append(whole)
+    return groups
 
 
 def _add_group_members(

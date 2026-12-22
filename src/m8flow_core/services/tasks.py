@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import Select, exists, select, update
+from sqlalchemy import Select, exists, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, selectinload
 
@@ -27,6 +27,7 @@ from m8flow_core.models.process_instance_event import (
     ProcessLifecycleEventType,
     TaskEventType,
 )
+from m8flow_core.models.task import TaskModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import (
@@ -104,8 +105,14 @@ def assign_pending_tasks_for_user(
             WorkItemUserModel.user_id == user_id,
         )
     )
-    # ponytail: Python scan of the tenant's open lane items not owned by the
-    # user; add a work_item_lane_group link table if this gets slow.
+    # A direct group match uses lane_assignment_id. Only comma lanes can
+    # contain additional groups, including a legacy whole-name group.
+    comma_lane = WorkItemModel.task_model.has(
+        or_(
+            TaskModel.properties_json["lane"].as_string().like("%,%"),
+            TaskModel.runtime_info["lane"].as_string().like("%,%"),
+        )
+    )
     candidates = session.scalars(
         select(WorkItemModel)
         .options(selectinload(WorkItemModel.task_model))
@@ -114,11 +121,15 @@ def assign_pending_tasks_for_user(
             WorkItemModel.completed.is_(False),
             WorkItemModel.lane_assignment_id.is_not(None),
             ~already_potential_owner,
+            or_(WorkItemModel.lane_assignment_id.in_(user_group_ids), comma_lane),
         )
         .order_by(WorkItemModel.id)
     ).all()
     newly_assigned = [
-        item for item in candidates if user_group_ids & _lane_group_ids(session, item)
+        item
+        for item in candidates
+        if item.lane_assignment_id in user_group_ids
+        or user_group_ids & _lane_group_ids(session, item)
     ]
     session.add_all(
         WorkItemUserModel(
@@ -225,10 +236,11 @@ def _authorize_assignee(
 
 
 def _lane_group_ids(session: Session, item: WorkItemModel) -> set[int]:
-    """Return the IDs of every group listed in the work item's lane.
+    """Return the IDs of every group associated with the work item's lane.
 
     ``lane_assignment_id`` holds the first listed group; a lane that lists
-    several groups, such as ``Approvers, Finance``, adds the others.
+    several groups, such as ``Approvers, Finance``, adds the others and any
+    existing whole-name group.
     """
     if item.lane_assignment_id is None:
         return set()

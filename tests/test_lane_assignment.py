@@ -21,6 +21,7 @@ from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserAddedBy, WorkItemUserModel
+from m8flow_core.services import tasks as task_services
 from m8flow_core.services.authorization import ROLE_ADMIN, ROLE_USER, ensure_v1_role
 from m8flow_core.services.lane_assignment import (
     lane_group_identifier,
@@ -679,21 +680,103 @@ def test_lane_listing_several_groups_assigns_members_of_each(
         ("fred", "lane_assignment"),
     }
     assert work_item.lane_assignment_id == approvers.id
+    assert (
+        session.get(GroupModel, api.resolve_lane_assignment_id(lane, TENANT_A)) is None
+    )
 
 
-def test_late_joiner_of_any_listed_group_is_assigned(session: Session) -> None:
+def test_named_comma_lane_owner_keeps_group_access_after_override(
+    session: Session,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    owner = _user(session, "owner", admin=True)
+    other = _user(session, "other", admin=True)
+    lane = "Approvers, Finance"
+    item = _run(
+        session,
+        _bpmn(lane, script='lane_owners = {"Approvers, Finance": ["other"]}'),
+        {"lane_owners": {lane: ["owner"]}},
+        alice,
+    )
+
+    assert _owners(session, item) == {
+        ("owner", "lane_assignment"),
+        ("other", "lane_owner"),
+    }
+    assert _group_member_ids(session, lane) == {owner.id, other.id}
+    assert _group_member_ids(session, "Approvers") == set()
+    assert _group_member_ids(session, "Finance") == set()
+
+    api.execute_command(session, api.ClaimTaskCommand(TENANT_A, item.id, other.id))
+    api.execute_command(session, api.TakeOverTaskCommand(TENANT_A, item.id, owner.id))
+    assert item.actual_owner_id == owner.id
+    api.execute_command(
+        session, api.ReassignTaskCommand(TENANT_A, item.id, alice.id, other.id)
+    )
+    assert item.actual_owner_id == other.id
+
+    single_group_item = _run(
+        session, _bpmn("Finance", process_id="Process_single"), None, alice
+    )
+    assert _owners(session, single_group_item) == set()
+
+
+def test_existing_whole_comma_group_members_are_assigned(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    kim = _user(session, "kim")
+    _join(session, _lane_group(session, "Legal, Risk"), kim)
+
+    item = _run(session, _bpmn("Legal, Risk"), None, alice)
+
+    assert _owners(session, item) == {("kim", "lane_assignment")}
+    assert item.lane_assignment_id == api.resolve_lane_assignment_id("Legal", TENANT_A)
+
+
+@pytest.mark.parametrize("group_name", ["Approvers", "Finance", "Approvers, Finance"])
+@pytest.mark.parametrize("runtime_lane", [False, True])
+def test_late_joiner_of_any_listed_group_is_assigned(
+    session: Session,
+    group_name: str,
+    runtime_lane: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     alice = _user(session, "alice", admin=True)
     kim = _user(session, "kim")
     work_item = _run(session, _bpmn("Approvers, Finance"), None, alice)
+    unrelated = _run(
+        session, _bpmn("Legal", process_id="Process_unrelated"), None, alice
+    )
+    unrelated_comma = _run(
+        session, _bpmn("Legal, Risk", process_id="Process_unrelated_comma"), None, alice
+    )
     assert _owners(session, work_item) == set()
+    if runtime_lane:
+        task = work_item.task_model
+        assert task is not None
+        task.properties_json = {
+            key: value for key, value in task.properties_json.items() if key != "lane"
+        }
+        task.runtime_info = {**(task.runtime_info or {}), "lane": "Approvers, Finance"}
+        session.flush()
 
-    _join(session, _lane_group(session, "Finance"), kim)
+    _join(session, _lane_group(session, group_name), kim)
+    checked_items: list[int] = []
+    original_lane_group_ids = task_services._lane_group_ids
+
+    def record_group_lookup(session: Session, item: WorkItemModel) -> set[int]:
+        checked_items.append(item.id)
+        return original_lane_group_ids(session, item)
+
+    monkeypatch.setattr(task_services, "_lane_group_ids", record_group_lookup)
     assigned = api.assign_pending_tasks_for_user(
         session, tenant_id=TENANT_A, user_id=kim.id
     )
 
     assert [item.id for item in assigned] == [work_item.id]
     assert _owners(session, work_item) == {("kim", "lane_assignment")}
+    assert _owners(session, unrelated) == set()
+    assert _owners(session, unrelated_comma) == set()
+    assert unrelated.id not in checked_items
     assert (
         api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=kim.id)
         == []

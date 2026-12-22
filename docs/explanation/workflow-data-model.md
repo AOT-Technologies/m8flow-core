@@ -49,7 +49,7 @@ A work item's potential owners are the users who may claim it. Each one is a
   the definition or from a script task that sets it in task data.
 - `lane_assignment`: the user belongs to the tenant's lane group for the
   task's lane. A lane named `Approvers, Finance` lists two groups, and members
-  of either are assigned.
+  of either and of any existing group named `Approvers, Finance` are assigned.
 
 Lane groups are qualified by tenant, so two tenants with a lane named
 `Finance` never share an owner list, and only users who belong to the tenant

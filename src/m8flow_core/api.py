@@ -110,6 +110,7 @@ from m8flow_core.models.process_instance_event import (
 )
 from m8flow_core.models.signals import SignalDeliveryModel, SignalPublicationModel
 from m8flow_core.services import conditional_starts as _conditional_starts
+from m8flow_core.services import task_search_api as task_variable_search
 from m8flow_core.services.authorization import (
     MESSAGE_CORRELATE_COMMAND,
     PROCESS_DEFINITION_IMPORT_COMMAND,
@@ -264,6 +265,7 @@ def run_signal_deliveries(
     tenant_id: str,
     limit: int = 100,
     now: datetime | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> list[SignalDeliveryModel]:
     with _session_scope(session_or_connection) as session:
         return _run_signal_deliveries(
@@ -271,6 +273,7 @@ def run_signal_deliveries(
             tenant_id=tenant_id,
             limit=limit,
             now=now,
+            call_activity_resolver=call_activity_resolver,
         )
 
 
@@ -390,6 +393,7 @@ prune_process_model_fact_log = _in_session(
 
 
 __all__ = [
+    "task_variable_search",
     "DataStoreConflictError",
     "DataStoreExecutionError",
     "DEFAULT_MANUAL_RETRIES",

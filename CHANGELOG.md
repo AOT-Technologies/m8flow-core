@@ -40,6 +40,9 @@ and what each version part means.
 
 ### Added
 
+- Typed process and task-local variable indexing for open and completed tasks, with
+  tenant/model allowlists and resumable backfill.
+
 - Track when users claim tasks and add unclaim, reassignment, and takeover
   commands with tenant-scoped permissions and assignment history. Reassignment
   requires `task.reassign` and `task.override`, which the basic `admin` role
@@ -78,13 +81,24 @@ and what each version part means.
 ### Fixed
 
 - A lane that lists several groups, such as `Approvers, Finance`, now offers
-  its tasks to the members of every listed group. Before, the whole name was
-  read as one group that nobody belonged to, so the task had no owners.
+  its tasks to the members of every listed group and any existing group with
+  the whole lane name, preserving named owners and literal comma-name groups.
   `assign_pending_tasks_for_user` and the in-group check for reassignment and
-  takeover cover every listed group; `lane_assignment_id` is the first one.
+  takeover cover all of these groups; `lane_assignment_id` is the first listed
+  group when available.
+
+- Task variable search configuration rejects malformed or DTD-bearing BPMN XML
+  with `ValidationError` and preserves existing allowlists and indexed values.
 
 - Invalid timer-start `timeCycle` values now fail during BPMN import with a
   typed `ValidationError` and guidance for supported ISO 8601 and cron formats.
+
+- Signal definition import and registry refresh now discover signals without
+  resolving external Call Activities. The signal delivery runner accepts an
+  optional tenant-aware Call Activity resolver so Signal Starts can execute
+  their called child processes. Legacy Signal End recovery matches the owning
+  process scope as well as the event ID, preserving plain End Events in called
+  children that reuse the same ID.
 
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.

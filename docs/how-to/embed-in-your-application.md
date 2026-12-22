@@ -195,8 +195,8 @@ key in `lane_owners`, with `ValidationError`.
 
 To offer a lane's tasks to several groups, list them in the lane name,
 separated by commas, for example `Approvers, Finance`. Members of every listed
-group become potential owners. Keys in `lane_owners` and `initiator_lanes`
-still match the whole lane name.
+group and any existing group with the whole lane name become potential owners.
+Keys in `lane_owners` and `initiator_lanes` still match the whole lane name.
 
 `lane_owners` is optional. If a lane has no owners, the process still starts
 and the work item waits as `READY` with no potential owners. When your
@@ -309,6 +309,12 @@ reach other instances and Signal Starts. Restrict runner access to trusted host
 code and validate the tenant before dispatch. Use one runner per tenant and
 commit the runner transaction. See [Publish signals](publish-signals.md) for
 external publication, idempotency, payloads, retries, and suspension behavior.
+
+If Signal Starts can invoke external Call Activities, supply the host's
+tenant-scoped `call_activity_resolver` to the delivery command. The resolver
+receives the same parent and tenant context as manual process initialization.
+Importing or reconciling signal definitions does not require resolving those
+external calls.
 
 ## Correlated collaboration delivery
 
