@@ -384,31 +384,41 @@ def initialize_process_instance_from_definition(
                 existing, created=False, start_key=start_key
             )
 
-    # SQLite cannot persist failure state through an independent session while
-    # this transaction is open. Keep SQLite starts in the caller's transaction
-    # and leave commit or rollback to them.
     try:
-        if (
-            session.get_bind().dialect.name != "sqlite"
-            and _process_start_uses_shared_transaction(session, definition)
-        ):
-            with session.begin_nested():
-                instance = _initialize_process_instance_from_definition(
-                    session,
-                    tenant_id=tenant_id,
-                    bpmn_process_definition_id=bpmn_process_definition_id,
-                    process_initiator_id=process_initiator_id,
-                    submission_metadata=submission_metadata,
-                    summary=summary,
-                    process_version=process_version,
-                    started_at=started_at,
-                    bpmn_process_id=bpmn_process_id,
-                    call_activity_resolver=call_activity_resolver,
-                    collaboration_correlation_key=collaboration_correlation_key,
-                    start_input=start_input,
-                    start_key=start_key,
-                    start_request_digest=(digest if start_key is not None else None),
-                )
+        if _process_start_uses_shared_transaction(session, definition):
+            with session.begin_nested() as start_transaction:
+                try:
+                    instance = _initialize_process_instance_from_definition(
+                        session,
+                        tenant_id=tenant_id,
+                        bpmn_process_definition_id=bpmn_process_definition_id,
+                        process_initiator_id=process_initiator_id,
+                        submission_metadata=submission_metadata,
+                        summary=summary,
+                        process_version=process_version,
+                        started_at=started_at,
+                        bpmn_process_id=bpmn_process_id,
+                        call_activity_resolver=call_activity_resolver,
+                        collaboration_correlation_key=collaboration_correlation_key,
+                        start_input=start_input,
+                        start_key=start_key,
+                        start_request_digest=(
+                            digest if start_key is not None else None
+                        ),
+                    )
+                except (
+                    CompensationExecutionError,
+                    DataStoreConflictError,
+                    DataStoreExecutionError,
+                    ServiceTaskExecutionError,
+                    WorkflowTaskException,
+                ):
+                    # Shared-transaction paths cannot persist recovery state
+                    # in an independent session. Keep the error transition in
+                    # the caller's transaction so they can commit or roll it
+                    # back, on any supported database.
+                    start_transaction.commit()
+                    raise
         else:
             instance = _initialize_process_instance_from_definition(
                 session,
@@ -2722,6 +2732,7 @@ def _claim_start_execution_independently(
         session.refresh(process_instance, attribute_names=["execution_started_at"])
         return claimed
     claim_session = Session(bind=engine, autoflush=False, expire_on_commit=False)
+    instance_visible_to_claim_session = False
     try:
         result = claim_session.execute(
             update(ProcessInstanceModel)
@@ -2732,13 +2743,40 @@ def _claim_start_execution_independently(
             )
             .values(execution_started_at=started_at)
         )
-        claim_session.commit()
         claimed = isinstance(result, CursorResult) and result.rowcount == 1
+        if not claimed:
+            instance_visible_to_claim_session = (
+                claim_session.scalar(
+                    select(ProcessInstanceModel.id).where(
+                        ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                        ProcessInstanceModel.id == process_instance.id,
+                    )
+                )
+                is not None
+            )
+        claim_session.commit()
     except Exception:
         claim_session.rollback()
         raise
     finally:
         claim_session.close()
+    if not claimed and not instance_visible_to_claim_session:
+        # The process instance may still be uncommitted in the caller's
+        # transaction (for example, when its definition was just imported).
+        # In that case the independent session cannot claim it; set the marker
+        # through the caller's transaction instead of returning an unstarted
+        # instance.
+        result = session.execute(
+            update(ProcessInstanceModel)
+            .where(
+                ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                ProcessInstanceModel.id == process_instance.id,
+                ProcessInstanceModel.execution_started_at.is_(None),
+            )
+            .values(execution_started_at=started_at)
+        )
+        session.flush()
+        claimed = isinstance(result, CursorResult) and result.rowcount == 1
     session.refresh(process_instance, attribute_names=["execution_started_at"])
     return claimed
 

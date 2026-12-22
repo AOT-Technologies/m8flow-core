@@ -144,7 +144,11 @@ run again.
 
 PostgreSQL is the reference database for this behavior. SQLite's locking
 can't reliably run an independent writer while the outer, failing transaction
-is open, so the tests for this behavior are marked as expected failures on
+is open, so rollback-safe autonomous failure persistence is not supported on
+SQLite. At process start, core keeps the failed workflow state in the caller's
+transaction. Catch the task execution error and commit when you want to retain
+the failed state for retry; rolling back removes it. Tests that require the
+failed state to survive an outer rollback are marked as expected failures on
 SQLite.
 
 ## Related pages

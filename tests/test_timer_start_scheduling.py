@@ -410,6 +410,9 @@ def test_interrupted_start_resumes_the_stored_bpmn_participant(
     instance.execution_started_at = None
     session.flush()
     assert instance.workflow_state_json is None
+    # The recovery call uses another session to claim the marker on PostgreSQL;
+    # commit the simulated interrupted state as a real process crash would.
+    session.commit()
 
     captured: dict[str, object] = {}
 

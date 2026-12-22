@@ -26,12 +26,18 @@ from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 
 _START = datetime(2026, 12, 22, tzinfo=UTC)
-_BPMN = (
-    Path(__file__).parent
-    / "fixtures"
-    / "receive_tasks"
-    / "row47b-receive-task-simple.bpmn"
-).read_text(encoding="utf-8")
+_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  id="StartKeyDefinitions" targetNamespace="urn:m8flow:start-key">
+  <bpmn:process id="StartKeyProcess" isExecutable="true">
+    <bpmn:startEvent id="Start" />
+    <bpmn:sequenceFlow id="Flow_1" sourceRef="Start" targetRef="Review" />
+    <bpmn:userTask id="Review" name="Review" />
+    <bpmn:sequenceFlow id="Flow_2" sourceRef="Review" targetRef="End" />
+    <bpmn:endEvent id="End" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
 
 _SHARED_TRANSACTION_BPMN = (
     Path(__file__).parent / "fixtures" / "signal_waiting.bpmn"
@@ -44,7 +50,7 @@ def _postgres_only(engine) -> None:
 
 
 def _seed(
-    session: Session, suffix: str, source: str = _BPMN
+    session: Session, suffix: str, source: str = _BPMN, *, commit: bool = True
 ) -> tuple[M8flowTenantModel, UserModel, int]:
     tenant = M8flowTenantModel(id=f"start-key-{suffix}", name=suffix, slug=suffix)
     user = UserModel(
@@ -67,7 +73,8 @@ def _seed(
             source_bpmn_xml=source,
         ),
     )
-    session.commit()
+    if commit:
+        session.commit()
     return tenant, user, definition.id
 
 
@@ -126,6 +133,34 @@ def test_eight_concurrent_starts_with_one_key_create_one_instance(
         )
         == 1
     )
+
+
+def test_keyed_start_with_uncommitted_definition_runs_in_caller_transaction(
+    engine, session: Session
+) -> None:
+    _postgres_only(engine)
+    tenant, user, definition_id = _seed(session, "uncommitted", commit=False)
+
+    first = _start(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        definition_id=definition_id,
+        key="uncommitted-definition-key",
+    )
+    repeated = _start(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        definition_id=definition_id,
+        key="uncommitted-definition-key",
+    )
+
+    assert first.created is True
+    assert first.instance.workflow_state_json is not None
+    assert first.instance.execution_started_at is not None
+    assert repeated.created is False
+    assert repeated.instance.id == first.instance.id
 
 
 def test_shared_transaction_key_conflict_uses_savepoint_and_one_instance(

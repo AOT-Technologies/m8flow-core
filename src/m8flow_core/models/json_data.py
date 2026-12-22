@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from sqlalchemy import JSON, ForeignKey, String
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from m8flow_core.models.base import Base
@@ -79,13 +81,34 @@ class JsonDataModel(Base):
                     record = pending_record
                     break
         if record is None:
-            session.add(
-                cls(
-                    m8f_tenant_id=tenant_id,
-                    hash=payload_hash,
-                    data=normalized_payload,
+            values = {
+                "m8f_tenant_id": tenant_id,
+                "hash": payload_hash,
+                "data": normalized_payload,
+            }
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "postgresql":
+                session.flush()
+                session.execute(
+                    postgresql_insert(cls)
+                    .values(**values)
+                    .on_conflict_do_nothing(
+                        index_elements=[cls.m8f_tenant_id, cls.hash]
+                    )
                 )
-            )
+            elif dialect_name == "sqlite":
+                session.flush()
+                session.execute(
+                    sqlite_insert(cls)
+                    .values(**values)
+                    .on_conflict_do_nothing(
+                        index_elements=[cls.m8f_tenant_id, cls.hash]
+                    )
+                )
+            else:
+                # Other supported engines do not expose a common conflict-
+                # ignore INSERT syntax through SQLAlchemy's dialect APIs.
+                session.add(cls(**values))
         else:
             record.data = normalized_payload
         return payload_hash

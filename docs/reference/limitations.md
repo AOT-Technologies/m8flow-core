@@ -41,10 +41,12 @@ their instance and workflow work in the caller's transaction. If that
 transaction rolls back, the instance is removed and an external call made by a
 workflow step can be repeated by a later start.
 
-On SQLite, the start marker uses the caller's transaction because SQLite
-cannot commit an independent writer while that transaction is open. Use one
-process-start worker with SQLite; concurrent keyed starts are covered on
-PostgreSQL.
+On SQLite, process starts use the caller's transaction because SQLite cannot
+commit an independent writer while that transaction is open. If a start raises
+a task execution error, catch it and commit to keep the failed workflow state
+available for retry; rolling back removes the instance and its failure state.
+Use one process-start worker with SQLite; concurrent keyed starts are covered
+on PostgreSQL.
 
 ## Authorization
 

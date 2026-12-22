@@ -26,6 +26,7 @@ from m8flow_core import api
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
+from m8flow_core.services import workflow_runtime
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.manual_task_retries import MANUAL_RETRY_CHECKPOINT_KEY
 from m8flow_core.services.workflow_runtime import _restore_workflow, runtime_tasks
@@ -201,6 +202,26 @@ def _assert_caught(process_instance: ProcessInstanceModel) -> dict[str, object]:
 
 def test_script_bpmn_error_is_caught_by_matching_boundary(session: Session) -> None:
     _assert_caught(_start(session, _bpmn(_script('raise BpmnError("E1")'), "E1")))
+
+
+def test_unexpected_sqlite_start_error_rolls_back_partial_instance(
+    engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if engine.dialect.name != "sqlite":
+        pytest.skip("This regression covers SQLite process-start savepoints")
+
+    def fail_workflow_initialization(*_args, **_kwargs):
+        raise RuntimeError("injected start failure")
+
+    monkeypatch.setattr(
+        workflow_runtime,
+        "initialize_process_instance_workflow",
+        fail_workflow_initialization,
+    )
+    with pytest.raises(RuntimeError, match="injected start failure"):
+        _start(session, _bpmn(_script("pass"), "E1"))
+
+    assert session.scalars(select(ProcessInstanceModel)).all() == []
 
 
 def test_boundary_without_error_code_catches_any_bpmn_error(session: Session) -> None:

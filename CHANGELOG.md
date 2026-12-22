@@ -91,6 +91,13 @@ and what each version part means.
 
 ### Fixed
 
+- SQLite process starts no longer commit through an independent session while
+  the caller's transaction is open. Shared-transaction start failures preserve
+  retryable state in the caller's transaction, unexpected errors roll back
+  their savepoint, and concurrent starts safely reuse content-addressed JSON.
+- Keyed starts whose definitions are still uncommitted now claim execution in
+  the caller's transaction instead of returning an uninitialized instance.
+
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.
 
