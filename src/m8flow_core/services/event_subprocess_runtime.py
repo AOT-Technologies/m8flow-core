@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from types import MethodType
-from typing import Any
+from typing import Any, cast
 
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
@@ -48,6 +48,7 @@ from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.util.deep_merge import DeepMerge
 from SpiffWorkflow.util.task import TaskState
 
+from m8flow_core.models.process_instance_metadata import APPLIED_METADATA_PREFIX
 from m8flow_core.services.error_escalation_runtime import (
     _INTERRUPTING_EXTENSION,
     _interrupt,
@@ -159,7 +160,8 @@ def _current_data(scope: Any) -> dict[str, Any]:
     """The scope's data now: its latest step, its live tokens, then process data.
 
     Submitted form values are process data (the top workflow's ``data``), so
-    that layer wins; a handler must not see an older value from a token.
+    that layer wins; a handler must not see an older value from a token. A value
+    the token already received stays as the token's later steps left it.
     """
     done = _scope_tasks(scope, TaskState.COMPLETED)
     latest = max(done, key=lambda task: task.last_state_change, default=None)
@@ -167,10 +169,15 @@ def _current_data(scope: Any) -> dict[str, Any]:
     for data in [
         *([latest.data] if latest is not None else []),
         *(task.data for task in _scope_tasks(scope, _LIVE)),
-        scope.top_workflow.data,
     ]:
         current = DeepMerge.merge(current, deepcopy(data))
-    return current
+    process = scope.top_workflow.data
+    newer = {}
+    for key, value in process.items():
+        marker = f"{APPLIED_METADATA_PREFIX}{key}"
+        if marker not in process or current.get(marker) != process[marker]:
+            newer[key] = deepcopy(value)
+    return cast(dict[str, Any], DeepMerge.merge(current, newer))
 
 
 def _timer_spent(task: Any) -> bool:

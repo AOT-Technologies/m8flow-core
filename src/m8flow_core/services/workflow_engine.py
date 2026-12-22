@@ -45,6 +45,7 @@ from m8flow_core.errors import (
     ServiceTaskExecutionError,
     ValidationError,
 )
+from m8flow_core.models.process_instance_metadata import APPLIED_METADATA_PREFIX
 from m8flow_core.services.call_activities import (
     CallActivityContext,
     CallActivityDefinition,
@@ -913,4 +914,8 @@ def _service_task_task_data(task: object) -> dict[str, object] | None:
     if isinstance(task_data, Mapping):
         merged_task_data.update(dict(task_data))
 
-    return merged_task_data or None
+    return {
+        key: value
+        for key, value in merged_task_data.items()
+        if not key.startswith(APPLIED_METADATA_PREFIX)
+    } or None

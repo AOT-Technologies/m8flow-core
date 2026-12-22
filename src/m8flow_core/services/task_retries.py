@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -513,13 +514,13 @@ def retry_failed_task(
     from m8flow_core.services.workflow_runtime import (
         _apply_metadata_to_workflow,
         _failed_task,
-        _load_process_instance_metadata_payload,
         _materialize_ready_manual_tasks,
         _persist_workflow_state,
         _run_workflow_with_service_task_failure_handling,
         _service_task_execution_context,
         _sync_inactive_work_items,
         _transition_process_instance_to_error_for_failed_workflow_task,
+        _unapplied_metadata,
         _update_process_instance_status_from_workflow,
     )
 
@@ -541,9 +542,6 @@ def retry_failed_task(
         # database errors below must propagate to the transaction owner.
         failure = exc
     else:
-        metadata = _load_process_instance_metadata_payload(
-            session, tenant_id=tenant_id, process_instance_id=process_instance_id
-        )
         retried_task = runtime_task(candidate_workflow, task_run_uuid)
         try:
             _apply_task_retry_checkpoint(retried_task, checkpoint_state)
@@ -554,7 +552,16 @@ def retry_failed_task(
             # workflow snapshot decoding.
             failure = exc
         else:
-            _apply_metadata_to_workflow(candidate_workflow, metadata)
+            unapplied = partial(
+                _unapplied_metadata,
+                session,
+                candidate_workflow,
+                tenant_id=tenant_id,
+                process_instance_id=process_instance_id,
+            )
+            _apply_metadata_to_workflow(
+                candidate_workflow, unapplied(candidate_workflow.data)
+            )
             from m8flow_core.services.compensation_runtime import coordinator
             from m8flow_core.services.data_stores import refresh_data_store_task
 
@@ -565,8 +572,8 @@ def retry_failed_task(
                     for handler in comp.handlers.values()
                     for scope in [handler, *handler.subprocesses.values()]
                 ):
-                    retried_task.data.update(metadata)
-                    comp.retry(metadata)
+                    retried_task.data.update(unapplied(retried_task.data))
+                    comp.retry(unapplied)
                     if retried_task.state == TaskState.ERROR:
                         retried_task._set_state(TaskState.READY)
                         refresh_data_store_task(retried_task)

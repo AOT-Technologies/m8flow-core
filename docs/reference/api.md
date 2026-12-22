@@ -309,10 +309,10 @@ tasks:
   tenant user's `username`, `email`, or `service_id`, or, if it contains `@`
   and matches nobody, the `username` before the `@`. Owners are resolved when
   a task runs and never join the tenant's lane group. Only the definition and
-  its scripts can set it: `lane_owners` in `task_payload`,
-  `submission_metadata`, facts, or process metadata is ignored. The value isn't
-  validated: malformed entries are ignored, and identifiers that match no
-  tenant user are skipped with a logged warning.
+  its scripts can set it: `lane_owners` in `task_payload`, `task_data`,
+  `submission_metadata`, `start_data`, facts, or process metadata is ignored.
+  The value isn't validated: malformed entries are ignored, and identifiers that
+  match no tenant user are skipped with a logged warning.
 - `initiator_lanes`: a list of lane names whose tasks go to the user who
   started the instance. Absent, `null`, or empty means no lane is an
   initiator lane. Lane names are compared after trimming outer whitespace,
@@ -345,13 +345,14 @@ It takes the following fields:
 | `tenant_id` | `str` | Yes | |
 | `bpmn_process_definition_id` | `int` | Yes | |
 | `process_initiator_id` | `int` | Yes | Needs the `process.start` permission |
-| `submission_metadata` | `dict[str, str] \| None` | No | Metadata stored at start |
+| `submission_metadata` | `dict[str, str] \| None` | No | Start values as text. Text that reads as a number, boolean, or other Python literal becomes that value in process data. Prefer `start_data` |
 | `summary` | `str \| None` | No | |
 | `process_version` | `int` | No | Default `1` |
 | `started_at` | `datetime \| None` | No | |
 | `bpmn_process_id` | `str \| None` | No | Required for a collaboration. Use the participant's process ID from `executable_process_ids` |
 | `call_activity_resolver` | `CallActivityResolver \| None` | No | Resolves external `calledElement` references in the starting tenant |
 | `collaboration_correlation_key` | `str \| None` | No | For a collaboration only. An exact, case-sensitive key of 1 to 255 characters containing at least one non-whitespace character. The library generates a unique key when omitted |
+| `start_data` | `dict[str, Any] \| None` | No | Start values that enter process data unchanged. Must be JSON serializable. Wins over `submission_metadata` for the same key. See [How stored values reach process data](#how-stored-values-reach-process-data) |
 
 Returns `ProcessInstanceModel`, already advanced to its first wait state or to
 completion.
@@ -370,11 +371,12 @@ Raises:
 - `AuthorizationError` if the initiator is outside the tenant or lacks the
   permission.
 - `ValidationError` if the stored definition is unusable or the process ID is
-  ambiguous, or the collaboration correlation key is invalid.
+  ambiguous, the collaboration correlation key is invalid, or `start_data`
+  isn't JSON serializable.
 - `NotFoundError` if a selected process ID is outside the executable participants.
 - `InvalidStateError` if a collaboration participant has no matching explicit start.
 - `StartConditionNotMetError` if every start event of the process is conditional
-  and the `submission_metadata` meets none of the conditions. An unset variable
+  and the start data meets none of the conditions. An unset variable
   counts as false. No instance is created. A condition that fails to evaluate
   for another reason raises `ValidationError`.
 - `ServiceTaskExecutionError` if the workflow reaches a service task and the
@@ -587,7 +589,12 @@ It takes the following fields:
 | `work_item_id` | `int` | Yes | |
 | `user_id` | `int` | Yes | |
 | `completed_at` | `datetime \| None` | No | |
-| `task_payload` | `dict[str, str] \| None` | No | Stored as process metadata, one row per key, with values as strings. For a task inside a multi-instance iteration, applied to that iteration only and not stored. |
+| `task_payload` | `dict[str, str] \| None` | No | Submitted values as text, converted like `submission_metadata`. Prefer `task_data`. |
+| `task_data` | `dict[str, Any] \| None` | No | Submitted values that enter process data unchanged. Must be JSON serializable. Wins over `task_payload` for the same key. |
+
+Both are also stored as process metadata, one row per key. For a task inside a
+multi-instance iteration, they are applied to that iteration only and not
+stored.
 
 Returns `WorkItemModel`.
 
@@ -599,6 +606,7 @@ Raises:
   take over the task before completing it as its current owner.
 - `InvalidStateError` if the work item is already completed or isn't claimed
   yet.
+- `ValidationError` if `task_data` isn't JSON serializable.
 - `ServiceTaskExecutionError` if the workflow advances into a service task and
   the connector fails.
 
@@ -620,6 +628,21 @@ It takes the following fields:
 Returns `ProcessInstanceMetadataModel`.
 
 Raises `NotFoundError` if the process instance doesn't exist.
+
+#### How stored values reach process data
+
+Metadata is a text copy for lookup and reporting. Submitted values are cut to
+255 characters there, and stay complete in process data.
+
+An upserted value enters process data at the next task completion or
+`RetryProcessInstanceCommand`, converted from text. Each stored value reaches a
+branch once, so it doesn't overwrite what a later step of that branch wrote.
+Upsert the key again to replace the value.
+
+In a parallel section, a branch also receives values submitted in the other
+branches when it completes its next task. If two branches hold different
+versions of the same object or list, the join merges them, and the latest
+stored value replaces the result at the next completion.
 
 ### `RecordProcessInstanceEventCommand`
 
@@ -932,7 +955,7 @@ the metadata `conditional_start_event`, `conditional_start_key`, and
 starts that feed each other is refused as a loop.
 
 Starting a definition by hand whose only start events are conditional needs
-start data (`submission_metadata`) that meets one of the conditions. Without it,
+start data (`start_data` or `submission_metadata`) that meets one of the conditions. Without it,
 `StartConditionNotMetError` is raised and no instance is created. A
 collaboration participant whose only start events are conditional can't be
 started by hand: that raises `ValidationError` with
@@ -1022,7 +1045,7 @@ the workflow runtime:
 
 | Function | Description |
 |---|---|
-| `advance_process_instance_workflow(session, *, tenant_id, process_instance_id, completed_task_guid, completed_at=None, task_payload=None)` | Restores an initialized workflow, records `task_payload` (inside a multi-instance iteration, applies it to that iteration only), completes the given runtime task GUID, advances the process, and saves the new state |
+| `advance_process_instance_workflow(session, *, tenant_id, process_instance_id, completed_task_guid, completed_at=None, task_payload=None, task_data=None)` | Restores an initialized workflow, records `task_payload` and `task_data` (inside a multi-instance iteration, applies them to that iteration only), completes the given runtime task GUID, advances the process, and saves the new state |
 | `validate_compensation_bpmn(source_bpmn_xml)` | Checks compensation bindings, embedded compensation event subprocesses, and Transaction Cancel Event placement in BPMN XML (`str` or `bytes`). Raises `ValidationError` for unsupported forms. Imports also check executable specs and optional DMN. |
 | `resolve_lane_assignment_id(lane_name, tenant_id=None)` | Converts a lane name into the stable positive integer that m8flow uses as a lane group ID. With `tenant_id`, the group is qualified as `<tenant_id>:<lane_name>`, so equal lane names in different tenants never share a group. |
 | `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant whose lane group they currently belong to and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |

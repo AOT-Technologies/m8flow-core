@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from copy import deepcopy
 from typing import Any, NoReturn, cast
 
@@ -16,6 +17,7 @@ from SpiffWorkflow.spiff.serializer.task_spec import SubWorkflowTaskConverter
 from SpiffWorkflow.spiff.specs.defaults import CallActivity as SpiffCallActivity
 
 from m8flow_core.errors import CallActivityResolutionError
+from m8flow_core.models.process_instance_metadata import APPLIED_METADATA_PREFIX
 
 BPMN = "{http://www.omg.org/spec/BPMN/20100524/MODEL}"
 
@@ -30,12 +32,13 @@ class MappedCallActivity(SpiffCallActivity):
 
     def copy_data(self, my_task: Any, subworkflow: Any) -> None:
         mappings = self.m8f_input_mappings
-        if mappings is None:
-            super().copy_data(my_task, subworkflow)
-            return
         start = subworkflow.get_next_task(
             subworkflow.task_tree, skip_subprocesses=True, spec_name="Start"
         )
+        if mappings is None:
+            super().copy_data(my_task, subworkflow)
+            _carry_applied_markers(my_task.data, start.data, list(start.data))
+            return
         values: dict[str, Any] = {}
         for mapping in mappings:
             source = mapping["source"]
@@ -57,11 +60,21 @@ class MappedCallActivity(SpiffCallActivity):
                 )
             values[child_input] = deepcopy(source_value)
         start.set_data(**values)
+        _carry_applied_markers(my_task.data, start.data, values)
 
     def update_data(self, my_task: Any, subworkflow: Any) -> None:
         mappings = self.m8f_output_mappings
         if mappings is None:
             super().update_data(my_task, subworkflow)
+            specification = subworkflow.spec.io_specification
+            if specification is not None and specification.data_outputs:
+                _carry_applied_markers(
+                    subworkflow.get_next_task(
+                        subworkflow.task_tree, skip_subprocesses=True, spec_name="End"
+                    ).data,
+                    my_task.data,
+                    [output.bpmn_id for output in specification.data_outputs],
+                )
             return
         end = subworkflow.get_next_task(
             subworkflow.task_tree, skip_subprocesses=True, spec_name="End"
@@ -85,6 +98,21 @@ class MappedCallActivity(SpiffCallActivity):
                 target_workflow.data_objects[target] = value
             else:
                 my_task.data[target] = value
+                _carry_applied_markers(end.data, my_task.data, [target])
+
+
+def _carry_applied_markers(
+    source: dict[str, Any], target: dict[str, Any], names: Iterable[str]
+) -> None:
+    """Mark mapped values as newer than the stored values ``source`` received.
+
+    Without the marker, the next completion would write the stored value over
+    the mapped one.
+    """
+    for name in names:
+        marker = f"{APPLIED_METADATA_PREFIX}{name}"
+        if marker in source:
+            target[marker] = deepcopy(source[marker])
 
 
 def _data_object_scope(workflow: Any, data_object_id: str) -> Any | None:

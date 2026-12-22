@@ -109,10 +109,10 @@ with engine.begin() as connection:
             tenant_id=TENANT_ID,
             work_item_id=submit_task.id,
             user_id=requester_user_id,
-            task_payload={
+            task_data={
                 "expense_date": "2026-04-01",
                 "expense_type": "Travel",
-                "amount": "1500",
+                "amount": 1500,
                 "description": "Trip to LA",
             },
         ),
@@ -145,19 +145,21 @@ shows both paths.
 
 ## Pass form values with the task
 
-Send the values a user enters in a form as `CompleteTaskCommand.task_payload`.
+Send the values a user enters in a form as `CompleteTaskCommand.task_data`.
+They enter process data with the types you pass, so `"123"` stays a string.
+`task_payload` takes text instead, and turns `"123"` into a number.
 For an inbox, run `ClaimTaskCommand` when the user starts work, then submit
 `CompleteTaskCommand` when the form is ready. Use `UnclaimTaskCommand` to
 return the task to its candidate group, or `ReassignTaskCommand` to hand it to
 another user. Read the assignee and `claimed_at` from the work item, and read
 assignment changes from `GetProcessInstanceEventsQuery`.
-The library stores each key as a process metadata row. Values are stored as
-strings, so convert numbers and booleans when you read them back. A task inside
-a multi-instance iteration is the exception: its payload is applied to that
-iteration only and leaves it through the loop's output mapping.
+The library also stores each key as a process metadata row, as text of at most
+255 characters. Use it to look values up, not as their source. A task inside
+a multi-instance iteration is the exception: its values are applied to that
+iteration only and leave it through the loop's output mapping.
 
-To seed metadata when the process starts, use
-`InitializeProcessInstanceFromDefinitionCommand.submission_metadata`.
+To pass values when the process starts, use
+`InitializeProcessInstanceFromDefinitionCommand.start_data`.
 
 ## Assign tasks through lanes
 
