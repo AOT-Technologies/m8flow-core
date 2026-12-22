@@ -235,7 +235,7 @@ def test_model_configuration_backfills_root_values_and_removes_old_rows(session)
     ) == {
         task.id: {"process": {"amount": 42}},
     }
-    with pytest.raises(ValueError, match="Expected valid BPMN XML"):
+    with pytest.raises(api.ValidationError, match="Expected valid BPMN XML"):
         search.configure_model(
             session,
             tenant_id=run.tenant.id,
@@ -255,6 +255,69 @@ def test_model_configuration_backfills_root_values_and_removes_old_rows(session)
         == {}
     )
     assert not search.list_fields(session, tenant_id=run.tenant.id)
+
+
+@pytest.mark.parametrize("configure_model", [False, True])
+@pytest.mark.parametrize("stored_source", [False, True])
+def test_invalid_configuration_xml_preserves_searchable_values(
+    session, configure_model, stored_source
+):
+    body = (
+        "<bpmn:extensionElements>"
+        '<searchVariable xmlns="https://m8flow.io/schema/bpmn/1.0" '
+        'name="amount" type="number"/></bpmn:extensionElements>'
+        '<bpmn:startEvent id="start"/>'
+        '<bpmn:scriptTask id="prep"><bpmn:script>amount = 42</bpmn:script>'
+        "</bpmn:scriptTask>"
+        '<bpmn:userTask id="review"/><bpmn:endEvent id="end"/>'
+        + _flows(("start", "prep"), ("prep", "review"), ("review", "end"))
+    )
+    run = _Run(session, body)
+    (task,) = run.pending()
+    definition = task.process_instance.bpmn_process_definition
+    original = definition.source_bpmn_xml
+    if configure_model:
+        configure = search.configure_model
+        options = {"process_model_identifier": definition.process_model_identifier}
+    else:
+        configure = search.configure_definition
+        options = {"definition_id": definition.id}
+
+    configure(session, tenant_id=run.tenant.id, declarations_xml=original, **options)
+    search.backfill_page(session, tenant_id=run.tenant.id)
+    session.flush()
+    fields = search.list_fields(session, tenant_id=run.tenant.id)
+    assert fields
+    columns = [{"scope": "process", "name": "amount"}]
+    expected = {task.id: {"process": {"amount": 42}}}
+
+    for invalid_xml in (
+        "<invalid",
+        "<searchVariable>",
+        "<!DOCTYPE bpmn:definitions>" + original,
+        '<?xml version="1.0" encoding="unknown"?>' + original,
+    ):
+        if stored_source:
+            definition.source_bpmn_xml = invalid_xml
+            session.flush()
+            declarations = original
+        else:
+            declarations = invalid_xml
+        with pytest.raises(api.ValidationError, match="Expected valid BPMN XML"):
+            configure(
+                session,
+                tenant_id=run.tenant.id,
+                declarations_xml=declarations,
+                **options,
+            )
+        session.flush()
+        assert search.list_fields(session, tenant_id=run.tenant.id) == fields
+        assert (
+            search.load_columns(
+                session, tenant_id=run.tenant.id, tasks=[task], columns=columns
+            )
+            == expected
+        )
 
 
 def test_variable_operator_matrix_in_both_scopes(session):

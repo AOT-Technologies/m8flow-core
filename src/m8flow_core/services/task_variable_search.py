@@ -34,6 +34,9 @@ from m8flow_core.models.task_search_variable import TaskSearchVariableModel as V
 from m8flow_core.models.work_item import WorkItemModel
 
 if TYPE_CHECKING:
+    # Type annotation only. All XML parsing uses defusedxml.
+    from xml.etree.ElementTree import Element  # nosec B405
+
     from sqlalchemy.orm import InstrumentedAttribute, Session
     from sqlalchemy.sql import ColumnElement, Select
     from sqlalchemy.sql.selectable import ScalarSelect
@@ -46,10 +49,25 @@ VALUE_TYPES = ("string", "number", "boolean", "date")
 BPMN_VERSION = "bpmn"
 
 
+def _parse_xml(xml: str, message: str) -> Element:
+    try:
+        root: Element = ElementTree.fromstring(xml.encode("utf-8"), forbid_dtd=True)
+    except (
+        ElementTree.ParseError,
+        DefusedXmlException,
+        LookupError,
+        ValueError,
+    ) as exc:
+        raise ValidationError(message) from exc
+    return root
+
+
 def read_declarations(xml: str) -> list[dict[str, str]]:
-    if "searchVariable" not in xml:
-        return []
-    root = ElementTree.fromstring(xml.encode("utf-8"))
+    root = _parse_xml(xml, "Expected valid BPMN XML for task variable declarations")
+    return _read_declarations(root)
+
+
+def _read_declarations(root: Element) -> list[dict[str, str]]:
     fields = []
     keys = set()
     for element in root.iter():
@@ -136,7 +154,9 @@ def _validate_declarations(
     original_bpmn = definition.source_bpmn_xml
     if original_bpmn is None:
         raise ValidationError("The process definition is missing its BPMN source")
-    original = ElementTree.fromstring(original_bpmn.encode("utf-8"))
+    original = _parse_xml(
+        original_bpmn, "Expected valid BPMN XML for the stored process definition"
+    )
     processes = {element.get("id") for element in original.iter(f"{BPMN}process")}
     tasks = {element.get("id") for element in original.iter(f"{BPMN}userTask")}
     if any(
@@ -175,16 +195,13 @@ def configure_model(
     declarations_xml: str,
 ) -> None:
     """Replace searchable fields for every existing and future version of a model."""
-    try:
-        declarations = ElementTree.fromstring(declarations_xml.encode("utf-8"))
-    except (ElementTree.ParseError, DefusedXmlException) as exc:
-        raise ValidationError(
-            "Expected valid BPMN XML for the model allowlist"
-        ) from exc
+    declarations = _parse_xml(
+        declarations_xml, "Expected valid BPMN XML for the model allowlist"
+    )
     process_ids = {node.get("id") for node in declarations.iter(f"{BPMN}process")}
     if declarations.tag != f"{BPMN}definitions" or not process_ids:
         raise ValidationError("Expected BPMN XML containing at least one process")
-    fields = read_declarations(declarations_xml)
+    fields = _read_declarations(declarations)
     definitions = list(
         session.scalars(
             select(BpmnProcessDefinitionModel).where(
@@ -201,9 +218,10 @@ def configure_model(
     known_processes = {
         node.get("id")
         for definition in definitions
-        for node in ElementTree.fromstring(definition.source_bpmn_xml or "").iter(
-            f"{BPMN}process"
-        )
+        for node in _parse_xml(
+            definition.source_bpmn_xml or "",
+            "Expected valid BPMN XML for the stored process definition",
+        ).iter(f"{BPMN}process")
     }
     if not process_ids.intersection(known_processes):
         raise ValidationError("The allowlist does not describe this model")

@@ -1226,6 +1226,8 @@ strings. An absent value satisfies no comparison.
 
 `configure_model` replaces the allowlist for a tenant/model across its versions.
 Pass BPMN XML with declarations linked to existing process and user-task IDs.
+Both `configure_model` and `configure_definition` raise `ValidationError` for
+malformed XML or XML containing a document type, including stored BPMN source.
 An empty model configuration disables model declarations. Configuration changes
 withdraw removed variables immediately. The writer indexes only task-local
 mapped values, including iteration items and values submitted to the declared

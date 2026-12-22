@@ -28,6 +28,8 @@ from SpiffWorkflow.bpmn.specs.event_definitions.multiple import MultipleEventDef
 from SpiffWorkflow.bpmn.specs.event_definitions.simple import NoneEventDefinition
 from SpiffWorkflow.bpmn.specs.event_definitions.timer import (
     CycleTimerEventDefinition,
+    DurationTimerEventDefinition,
+    TimeDateEventDefinition,
     TimerEventDefinition,
 )
 from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import BoundaryEvent
@@ -3473,6 +3475,7 @@ def _collect_timer_start_payloads_for_definition(
                     process_id, require_call_activity_specs=False
                 ),
             )
+            _validate_timer_start_events(workflow)
             _prime_collaboration_start_events(workflow)
             timers = _collect_timer_start_payloads(workflow, include_ready=True)
             payloads.extend(
@@ -3488,6 +3491,7 @@ def _collect_timer_start_payloads_for_definition(
     # Inspect top-level timer starts without executing any start path. This
     # avoids consuming a plain start or running due-start side effects such as
     # persistent data-store writes during definition import.
+    _validate_timer_start_events(workflow)
     _prime_collaboration_start_events(workflow)
     return _collect_timer_start_payloads(workflow, include_ready=True)
 
@@ -3515,6 +3519,56 @@ def _timer_definition(event_definition: object) -> TimerEventDefinition | None:
     return None
 
 
+def _validate_timer_start_events(workflow: BpmnWorkflow) -> None:
+    """Validate start timers through the same Spiff runtime they use."""
+    for task in workflow.get_tasks():
+        if task.workflow is not workflow or not isinstance(task.task_spec, StartEvent):
+            continue
+        timer_definition = _timer_definition(task.task_spec.event_definition)
+        if timer_definition is None:
+            continue
+
+        expression = timer_definition.expression
+        try:
+            if isinstance(timer_definition, CycleTimerEventDefinition):
+                if timer_definition is task.task_spec.event_definition:
+                    timer_definition.cycle_complete(task)
+                else:
+                    _prime_multiple_start_timer(task, timer_definition)
+                event_value = task.internal_data.get("event_value")
+                if isinstance(
+                    timer_definition, cron_timers.CronCycleTimerEventDefinition
+                ):
+                    continue
+                duration = (
+                    event_value.get("duration")
+                    if isinstance(event_value, Mapping)
+                    else None
+                )
+                if not isinstance(duration, (int, float)) or duration <= 0:
+                    raise ValueError(
+                        "Recurring timer start intervals need a positive duration"
+                    )
+            elif timer_definition is task.task_spec.event_definition:
+                timer_definition.has_fired(task)
+            else:
+                _prime_multiple_start_timer(task, timer_definition)
+        except Exception as exc:
+            if isinstance(timer_definition, TimeDateEventDefinition):
+                accepted_format = "an ISO 8601 date/time"
+            elif isinstance(timer_definition, DurationTimerEventDefinition):
+                accepted_format = "an ISO 8601 duration"
+            else:
+                accepted_format = (
+                    "an ISO 8601 repeating interval or a supported six- or "
+                    "seven-field Camunda cron expression"
+                )
+            raise ValidationError(
+                f"Invalid timer start expression {expression!r}; expected "
+                f"{accepted_format}."
+            ) from exc
+
+
 def _prime_multiple_start_timer(
     task: Task, timer_definition: TimerEventDefinition
 ) -> None:
@@ -3524,6 +3578,9 @@ def _prime_multiple_start_timer(
     event_value until core sets one the same way.
     """
     if task.internal_data.get("event_value") is not None:
+        return
+    if isinstance(timer_definition, cron_timers.CronCycleTimerEventDefinition):
+        timer_definition.cycle_complete(task)
         return
     if isinstance(timer_definition, CycleTimerEventDefinition):
         expression = task.workflow.script_engine.evaluate(
