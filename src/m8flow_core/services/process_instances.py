@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
@@ -262,6 +262,12 @@ def upsert_process_instance_metadata(
         )
         session.add(metadata)
     else:
+        # A repeated upsert is a new version, even with the same timestamp.
+        previous = metadata.updated_at
+        if previous.tzinfo is None:
+            previous = previous.replace(tzinfo=UTC)
+        if metadata.value == value and previous == updated_at:
+            updated_at += timedelta(microseconds=1)
         metadata.value = value
         metadata.updated_at = updated_at
         if created_at is not None:

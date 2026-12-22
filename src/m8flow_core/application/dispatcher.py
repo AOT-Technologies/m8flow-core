@@ -181,6 +181,7 @@ def execute_command(
                 user_id=command.user_id,
                 completed_at=command.completed_at,
                 task_payload=command.task_payload,
+                task_data=command.task_data,
             )
         if isinstance(command, RecordProcessInstanceEventCommand):
             return record_process_instance_event(
@@ -232,6 +233,7 @@ def execute_command(
                 bpmn_process_definition_id=command.bpmn_process_definition_id,
                 process_initiator_id=command.process_initiator_id,
                 submission_metadata=command.submission_metadata,
+                start_data=command.start_data,
                 summary=command.summary,
                 process_version=command.process_version,
                 started_at=command.started_at,

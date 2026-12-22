@@ -86,6 +86,7 @@ EXPECTED_COMMAND_FIELDS = {
         "user_id",
         "completed_at",
         "task_payload",
+        "task_data",
     ],
     CreateProcessInstanceCommand: [
         "tenant_id",
@@ -125,6 +126,7 @@ EXPECTED_COMMAND_FIELDS = {
         "bpmn_process_id",
         "call_activity_resolver",
         "collaboration_correlation_key",
+        "start_data",
     ],
     InitializeProcessInstanceWorkflowCommand: [
         "tenant_id",
