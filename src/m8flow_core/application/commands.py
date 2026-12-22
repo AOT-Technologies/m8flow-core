@@ -44,6 +44,7 @@ class RunSignalDeliveriesCommand:
     tenant_id: str
     limit: int = 100
     now: datetime | None = None
+    call_activity_resolver: CallActivityResolver | None = None
 
 
 @dataclass(frozen=True, slots=True)

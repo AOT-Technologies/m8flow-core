@@ -319,6 +319,12 @@ code and validate the tenant before dispatch. Use one runner per tenant and
 commit the runner transaction. See [Publish signals](publish-signals.md) for
 external publication, idempotency, payloads, retries, and suspension behavior.
 
+If Signal Starts can invoke external Call Activities, supply the host's
+tenant-scoped `call_activity_resolver` to the delivery command. The resolver
+receives the same parent and tenant context as manual process initialization.
+Importing or reconciling signal definitions does not require resolving those
+external calls.
+
 ## Correlated collaboration delivery
 
 BPMN property retrievals and receiver bindings can refine selection inside a

@@ -56,7 +56,8 @@ PREVIOUS_HEAD_REVISION = "merge_task_assignment_retry"
 START_INPUT_REVISION = "start_input_idempotency"
 INTERRUPTED_START_REVISION = "interrupted_start_marker"
 SERVICE_ACCOUNT_REVISION = "service_account_task_assignment"
-HEAD_REVISION = SERVICE_ACCOUNT_REVISION
+TASK_SEARCH_REVISION = "task_search_variables"
+HEAD_REVISION = "merge_start_task_search"
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
 
@@ -143,10 +144,12 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
 
     assert all(len(revision.revision) <= 32 for revision in revisions)
     assert {revision.revision: revision.down_revision for revision in revisions} == {
+        HEAD_REVISION: (SERVICE_ACCOUNT_REVISION, TASK_SEARCH_REVISION),
         SERVICE_ACCOUNT_REVISION: INTERRUPTED_START_REVISION,
         INTERRUPTED_START_REVISION: START_INPUT_REVISION,
         START_INPUT_REVISION: PREVIOUS_HEAD_REVISION,
         PREVIOUS_HEAD_REVISION: (TASK_ASSIGNMENT_REVISION, RETRY_MERGE_REVISION),
+        TASK_SEARCH_REVISION: PREVIOUS_HEAD_REVISION,
         TASK_ASSIGNMENT_REVISION: CONDITIONAL_START_REVISION,
         RETRY_MERGE_REVISION: (TASK_RETRY_REVISION, CONDITIONAL_START_REVISION),
         CONDITIONAL_START_REVISION: SIGNAL_START_REVISION,
@@ -197,6 +200,7 @@ _DATABASES = [
         START_INPUT_REVISION,
         INTERRUPTED_START_REVISION,
         SERVICE_ACCOUNT_REVISION,
+        TASK_SEARCH_REVISION,
     ),
 )
 def test_upgrade_from_existing_revision_matches_models_and_downgrade_removes_tables(

@@ -212,7 +212,12 @@ Revision `20261116_0006` adds a same-tenant reference to the instance's BPMN
 process. Revision `20261117_0007` adds the external message subscription and
 receipt tables. Revision `20261210_0008` persists partial Parallel Multiple
 Signal Starts. Revision `20261215_0009` adds conditional starts, and revision
-`20261215_0010` adds the manual task retry attempt table. The sample app
+`20261215_0010` adds the manual task retry attempt table. Revision
+`20261216_0010` adds task assignment audit details. Revision `20261221_0011`
+merges the assignment and retry histories, and `20261221_0012` adds the task
+search configuration and variable index tables. Revisions `20261222_0012`
+through `20261222_0014` add keyed-start and service-account fields;
+`20261222_0015` merges those changes with task search. The sample app
 enables foreign-key enforcement on its SQLite connections.
 Startup applies these revisions automatically.
 You can also run `uv run alembic upgrade head` from `sample_app/` before starting

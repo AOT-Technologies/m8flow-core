@@ -20,8 +20,13 @@ tenant ownership of an instance's definition and BPMN process. The
 `conditional_start_watcher` adds conditional starts and `task_retry_attempts`
 stores accepted manual task retry attempts. `m8f_merge_retry_heads` joins
 these branches. The `task_assignment` revision adds claim timestamps and
-assignment audit details. The current head, `merge_task_assignment_retry`,
-joins the assignment and retry migration histories. See
+assignment audit details. `merge_task_assignment_retry` joins the assignment
+and retry migration histories. `task_search_variables` adds the task search
+configuration and variable index tables. `start_input_idempotency`,
+`interrupted_start_marker`, and `service_account_task_assignment` add process
+start input and idempotency, interrupted-start tracking, and service-account
+assignment metadata. The current head, `merge_start_task_search`, joins these
+two migration histories. See
 [Upgrade to 1.0](../how-to/upgrade-to-1.0.md) for existing databases.
 
 Table and column names are part of the compatibility contract, because host
@@ -172,6 +177,19 @@ process model, key, and name. `fact_key` is an empty string for unkeyed facts.
 name.
 
 ## Tenant-scoped JSON payloads
+
+The `task_search_configuration` table stores the tenant/model allowlist.
+The `task_search_variable` table projects its scalar values for work items. Its
+key includes the tenant, process instance, scope, runtime task GUID, and
+variable name. A live process-scoped row uses an empty task GUID. Completion
+snapshots use the completed task GUID for both scopes. The instance foreign
+key cascades deletion of live and historical values. Configuration versions
+keep retired projections out of query results.
+
+The projection uses typed string, numeric, boolean, and UTC date columns.
+String equality checks an indexed digest and the full value. Pattern matching
+uses case-folded text. This projection is independent of the runtime data
+used to resume or retry a workflow.
 
 `json_data` has the composite primary key `(m8f_tenant_id, hash)`, so equal
 payloads in two tenants are two rows. Three columns refer to it by hash:

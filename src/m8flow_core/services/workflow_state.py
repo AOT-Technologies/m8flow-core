@@ -144,6 +144,7 @@ def _persist_workflow_recovery_state(
     process_instance: ProcessInstanceModel,
     workflow: BpmnWorkflow,
 ) -> None:
+    searchable = _lock_searchable_instance(session, process_instance)
     serialized_state = _serialize_runtime_workflow(workflow)
     process_instance.workflow_engine_version = _WORKFLOW_STATE_SERIALIZER_VERSION
     serialized_workflow = _serialize_workflow_dict(workflow)
@@ -152,6 +153,49 @@ def _persist_workflow_recovery_state(
         process_instance=process_instance,
         serialized_workflow=serialized_workflow,
         serialized_state=serialized_state,
+    )
+    if searchable:
+        _sync_searchable_variables(session, process_instance, workflow)
+
+
+def _lock_searchable_instance(session: Session, instance: ProcessInstanceModel) -> bool:
+    """Serialize variable projection and its source snapshot with the backfill."""
+    from m8flow_core.services.task_variable_search import configuration
+
+    _, fields = configuration(
+        session,
+        instance.bpmn_process_definition,
+        instance.m8f_tenant_id,
+        instance.process_model_identifier,
+    )
+    if fields:
+        with session.no_autoflush:
+            session.execute(
+                select(ProcessInstanceModel.id)
+                .where(
+                    ProcessInstanceModel.id == instance.id,
+                    ProcessInstanceModel.m8f_tenant_id == instance.m8f_tenant_id,
+                )
+                .with_for_update()
+            )
+    return bool(fields)
+
+
+def _sync_searchable_variables(
+    session: Session,
+    process_instance: ProcessInstanceModel,
+    workflow: BpmnWorkflow,
+) -> None:
+    from SpiffWorkflow.util.task import TaskState
+
+    from m8flow_core.services.compensation_runtime import runtime_tasks
+    from m8flow_core.services.task_variable_search import sync_projection
+
+    sync_projection(
+        session,
+        process_instance,
+        workflow,
+        runtime_tasks(workflow, state=TaskState.READY, manual=True),
     )
 
 

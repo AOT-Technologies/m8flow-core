@@ -54,6 +54,7 @@ from m8flow_core.services.call_activity_mappings import (
     MappedCallActivity,
     MappedCallActivityConverter,
     MappedCallActivityParser,
+    SignalMetadataCallActivityParser,
 )
 from m8flow_core.services.collaboration_events import (
     CollaborationCatchDefinition,
@@ -220,6 +221,77 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         return _NoopDMNEngine(decision_ref)
 
 
+class _SignalMetadataBpmnParser(_RuntimeSpiffBpmnParser):
+    """Parse the available scopes without requiring deployed external calls."""
+
+    OVERRIDE_PARSER_CLASSES = {
+        **_RuntimeSpiffBpmnParser.OVERRIDE_PARSER_CLASSES,
+        full_tag("callActivity"): (
+            SignalMetadataCallActivityParser,
+            MappedCallActivity,
+        ),
+    }
+
+    def get_subprocess_specs(
+        self, name: str, specs: Any = None, require_call_activity_specs: bool = False
+    ) -> Any:
+        # Spiff's recursive calls omit the flag. Override the default for every
+        # level so even calls inside embedded subprocesses can remain unresolved.
+        return super().get_subprocess_specs(
+            name, specs, require_call_activity_specs=False
+        )
+
+
+def _add_bpmn_and_select_process(
+    parser: _RuntimeSpiffBpmnParser,
+    source: bytes,
+    process_id: str | None,
+    collaboration: Mapping[str, Any] | None,
+) -> str:
+    parser.add_bpmn_str(
+        collaboration_parser_source(source) if collaboration else source,
+        filename="runtime-workflow.bpmn",
+    )
+    if process_id is not None:
+        return process_id
+    process_ids = parser.get_process_ids()
+    if len(process_ids) != 1:
+        raise ValidationError(
+            "A BPMN process id must be supplied when the file contains "
+            "multiple executable processes"
+        )
+    return process_ids[0]
+
+
+def _parse_signal_specs(
+    *,
+    bpmn_xml: str | bytes,
+    dmn_xml: str | bytes | None,
+    bpmn_process_id: str | None,
+    collaboration: Mapping[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Discover signal event specs without constructing an executable workflow."""
+    parser = _SignalMetadataBpmnParser(
+        validator=None,
+        use_noop_dmn_engine=dmn_xml is None,
+        manage_external_messages=collaboration is None,
+    )
+    selected_process_id = _add_bpmn_and_select_process(
+        parser, _coerce_xml_bytes(bpmn_xml), bpmn_process_id, collaboration
+    )
+    if dmn_xml is not None:
+        parser.add_dmn_str(_coerce_xml_bytes(dmn_xml), filename="runtime-workflow.dmn")
+    spec = parser.get_spec(selected_process_id)
+    subprocess_specs = {
+        name: child
+        for name, child in parser.get_subprocess_specs(selected_process_id).items()
+        if child is not None
+    }
+    adapt_signal_definitions(spec, subprocess_specs)
+    adapt_event_gateway_specs(spec, subprocess_specs)
+    return spec, subprocess_specs
+
+
 def _adapt_timer_cycle_literals(spec: Any) -> None:
     """Adapt cron cycles and unquoted ISO literals after parsing BPMN structure."""
 
@@ -310,7 +382,19 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
         script: str,
         external_context: Mapping[str, object] | None = None,
     ) -> object:
-        return super().execute(
+        from m8flow_core.services.task_variable_search import (
+            FIELDS,
+            record_process_changes,
+        )
+
+        workflow = getattr(task, "workflow", None)
+        task_data = getattr(task, "data", {})
+        previous = (
+            dict(task_data)
+            if workflow is not None and workflow.data.get(FIELDS)
+            else None
+        )
+        result = super().execute(
             task,
             script,
             external_context={
@@ -318,6 +402,9 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
                 "set_fact": _fact_setter(task),
             },
         )
+        if previous is not None:
+            record_process_changes(task, previous, getattr(task, "data", {}))
+        return result
 
     def evaluate(
         self,
@@ -379,7 +466,17 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
 
         try:
             result = resolve_service_task_registry().execute(request)
-            return json.dumps(result.payload)
+            serialized = json.dumps(result.payload)
+            variable = getattr(
+                getattr(task, "task_spec", None), "result_variable", None
+            )
+            if variable:
+                from m8flow_core.services.task_variable_search import (
+                    record_process_changes,
+                )
+
+                record_process_changes(task, {}, {variable: result.payload})
+            return serialized
         except ServiceTaskExecutionError:
             raise
         except Exception as exc:
@@ -407,20 +504,9 @@ def _build_workflow(
         manage_external_messages=collaboration is None,
     )
     source = _coerce_xml_bytes(bpmn_xml)
-    parser.add_bpmn_str(
-        collaboration_parser_source(source) if collaboration else source,
-        filename="runtime-workflow.bpmn",
+    selected_process_id = _add_bpmn_and_select_process(
+        parser, source, bpmn_process_id, collaboration
     )
-    if bpmn_process_id is None:
-        process_ids = parser.get_process_ids()
-        if len(process_ids) != 1:
-            raise ValidationError(
-                "A BPMN process id must be supplied when the file contains "
-                "multiple executable processes"
-            )
-        selected_process_id = process_ids[0]
-    else:
-        selected_process_id = bpmn_process_id
 
     called_process_sources = _load_called_process_definitions(
         parser,
@@ -467,6 +553,21 @@ def _build_workflow(
         subprocess_specs,
         script_engine=_service_task_script_engine(service_task_context),
     )
+    from m8flow_core.services.task_variable_search import (
+        FIELDS,
+        bind_configuration,
+        read_declarations,
+    )
+
+    if searchable := read_declarations(source.decode("utf-8")):
+        workflow.data[FIELDS] = searchable
+    if service_task_context is not None:
+        bind_configuration(
+            workflow,
+            data_store_session,
+            service_task_context.tenant_id,
+            service_task_context.process_definition_id,
+        )
     adapt_signal_definitions(spec, subprocess_specs)
     adapt_event_gateway_specs(spec, subprocess_specs)
     adapt_multi_instance_specs(spec, subprocess_specs)
@@ -719,6 +820,15 @@ def _restore_workflow(
         service_task_context,
     )
     workflow.script_engine = _service_task_script_engine(service_task_context)
+    if service_task_context is not None:
+        from m8flow_core.services.task_variable_search import bind_configuration
+
+        bind_configuration(
+            workflow,
+            data_store_session,
+            service_task_context.tenant_id,
+            service_task_context.process_definition_id,
+        )
     adapt_signal_definitions(workflow.spec, workflow.subprocess_specs)
     adapt_event_gateway_specs(workflow.spec, workflow.subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
