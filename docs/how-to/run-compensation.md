@@ -99,9 +99,11 @@ instance = api.execute_command(
 
 Cancel stops the main flow and closes its open work items. It then runs the
 handlers of every completed, uncompensated activity, in the root scope and in
-subprocesses that are still running, newest completion first. Handlers read
-the data of the scope's open tokens at the moment of cancel. A run that a BPMN
-throw already started finishes first.
+subprocesses that are still running, newest completion first. Each
+handler reads the data its activity had when it completed, plus any other
+variables that the scope's open tokens hold at the moment of cancel. If a
+variable changed after the activity completed, the handler gets the activity's
+value. A run that a BPMN throw already started finishes first.
 
 - Without handlers to run, the instance is `cancelled` at once.
 - With only automatic handlers, it is `cancelled` when the command returns.
@@ -111,9 +113,10 @@ throw already started finishes first.
   described under [Inspect progress and retry a failure](#inspect-progress-and-retry-a-failure);
   the retried undo still ends `cancelled`.
 
-`cancelled` is terminal: it can't be resumed, retried, suspended, or cancelled
-again. Terminate stays a hard stop: terminating any instance, including a
-`cancelling` one, runs no further handlers.
+`cancelled` is terminal: it can't be resumed, retried, suspended, or terminated,
+and cancelling it again changes nothing. Terminate stays a hard stop: terminating
+an active instance, including a `cancelling` one, runs no further handlers.
+`ErrorProcessInstanceCommand` refuses an instance that is being cancelled.
 
 ## Complete human handlers
 

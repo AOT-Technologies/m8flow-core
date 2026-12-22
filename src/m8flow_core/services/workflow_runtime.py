@@ -2153,6 +2153,7 @@ def _transition_process_instance_to_error_for_failed_workflow_task(
         process_instance_id=process_instance.id,
         user_id=None,
         errored_at=occurred_at,
+        execution_failed=True,
     )
     session.flush()
 
@@ -3425,7 +3426,19 @@ def finish_cancelled_process_instance(
         process_instance_id=process_instance.id,
         event_type=ProcessLifecycleEventType.process_instance_cancelled,
         occurred_at=occurred_at,
-        user_id=None,
+        # Who cancelled, not who or what finished the last undo step.
+        user_id=session.scalar(
+            select(ProcessInstanceEventModel.user_id)
+            .where(
+                ProcessInstanceEventModel.m8f_tenant_id
+                == process_instance.m8f_tenant_id,
+                ProcessInstanceEventModel.process_instance_id == process_instance.id,
+                ProcessInstanceEventModel.event_type
+                == ProcessLifecycleEventType.process_instance_cancel_requested.value,
+            )
+            .order_by(ProcessInstanceEventModel.id.desc())
+            .limit(1)
+        ),
     )
 
 

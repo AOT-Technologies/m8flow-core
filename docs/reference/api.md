@@ -664,7 +664,7 @@ matching command permission before it checks the state transition:
 | `SuspendProcessInstanceCommand` | `process.suspend` | Non-terminal → `suspended` | Terminal instances |
 | `ResumeProcessInstanceCommand` | `process.resume` | `suspended` → `running` | Terminal or non-suspended instances |
 | `RetryProcessInstanceCommand` | `process.retry` | `error` → `running` | Instances not in `error` |
-| `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete` and `error` instances |
+| `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete`, `error` and `cancelled` instances |
 | `CancelProcessInstanceCommand` | `process.cancel` | Active → `cancelling` → `cancelled` | `suspended`, `complete`, `error` and `terminated` instances |
 
 `RetryProcessInstanceCommand` reruns failed Service Tasks and resumes failed
@@ -756,7 +756,8 @@ completed, uncompensated activity in the root scope and in subprocesses that
 are still running, newest completion first. Without such handlers, the
 instance is `cancelled` at once. Otherwise it is `cancelling` while handlers
 wait for people or timers, and becomes `cancelled`, with a
-`process_instance_cancelled` event, once they all finish. A handler failure
+`process_instance_cancelled` event that names the user who cancelled, once they
+all finish. A handler failure
 raises `CompensationExecutionError` or `ServiceTaskExecutionError` and puts the
 instance in `error`, as for any compensation failure; `RetryProcessInstanceCommand`
 resumes the undo, which still ends `cancelled`. Terminating a `cancelling`
@@ -784,7 +785,8 @@ Raises:
 - `NotFoundError` if the process instance doesn't exist, or `user_id` is set
   and the user doesn't exist.
 - `AuthorizationError` if `user_id` is set and the user isn't in the tenant.
-- `InvalidStateError` for `complete`, `terminated` and `cancelled` instances.
+- `InvalidStateError` for `complete`, `terminated` and `cancelled` instances, and
+  for one that is being cancelled. Terminate that one instead.
 
 ### `ScheduleProcessInstanceRetryCommand`
 

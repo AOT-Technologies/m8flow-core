@@ -317,6 +317,7 @@ def _execute_delivery_group(
                 tenant_id=tenant_id,
                 process_instance_id=instance.id,
                 errored_at=timestamp,
+                execution_failed=True,
             )
         for delivery in group:
             delivery.last_error = str(exc)[:2000]

@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 from sqlalchemy import select
@@ -18,6 +20,7 @@ from m8flow_core import api
 from m8flow_core.models import (
     M8flowTenantModel,
     ProcessInstanceModel,
+    SchedulerJobModel,
     TaskModel,
     UserModel,
     WorkItemModel,
@@ -51,11 +54,17 @@ def operator(session: Session) -> int:
 
 
 def start(session: Session, user_id: int, model: str, **case: str) -> int:
+    return start_xml(
+        session, user_id, model, (FIXTURES / f"{model}.bpmn").read_text(), **case
+    )
+
+
+def start_xml(
+    session: Session, user_id: int, model: str, source: str, **case: str
+) -> int:
     definition = api.execute_command(
         session,
-        api.ImportBpmnProcessDefinitionCommand(
-            TENANT, model, user_id, (FIXTURES / f"{model}.bpmn").read_text()
-        ),
+        api.ImportBpmnProcessDefinitionCommand(TENANT, model, user_id, source),
     )
     instance = api.execute_command(
         session,
@@ -146,7 +155,7 @@ def test_cancel_undoes_completed_work_newest_first(session, operator):
     assert open_task_ids(session, instance_id) == []
     assert lifecycle_events(session, instance_id) == [
         ("process_instance_cancel_requested", operator),
-        ("process_instance_cancelled", None),
+        ("process_instance_cancelled", operator),
     ]
 
 
@@ -268,9 +277,7 @@ def test_suspended_instance_must_be_resumed_before_cancel(session, operator):
     assert undo_order(session, instance_id) == ["ReserveAccount", "CreateCustomer"]
 
 
-def test_cancelled_instance_cannot_be_resumed_retried_suspended_or_errored(
-    session, operator
-):
+def test_cancelled_instance_cannot_change_state_again(session, operator):
     instance_id = start(session, operator, "account-opening-cancel")
     cancel(session, operator, instance_id)
 
@@ -279,6 +286,7 @@ def test_cancelled_instance_cannot_be_resumed_retried_suspended_or_errored(
         api.RetryProcessInstanceCommand(TENANT, instance_id, operator),
         api.SuspendProcessInstanceCommand(TENANT, instance_id, operator),
         api.ErrorProcessInstanceCommand(TENANT, instance_id, operator),
+        api.TerminateProcessInstanceCommand(TENANT, instance_id, operator),
     ):
         with pytest.raises(api.InvalidStateError):
             api.execute_command(session, command)
@@ -368,4 +376,390 @@ def test_compensation_only_retry_needs_a_failed_undo_step(session, operator):
             api.RetryProcessInstanceCommand(
                 TENANT, instance_id, operator, compensation_only=True
             ),
+        )
+
+
+@pytest.mark.parametrize("suspended", [False, True])
+def test_cancelling_instance_cannot_be_errored(session, operator, suspended):
+    instance_id = start(session, operator, "card-issuance-human-undo")
+    cancel(session, operator, instance_id)
+    if suspended:
+        api.execute_command(
+            session, api.SuspendProcessInstanceCommand(TENANT, instance_id, operator)
+        )
+
+    with pytest.raises(api.InvalidStateError, match="being cancelled"):
+        api.execute_command(
+            session, api.ErrorProcessInstanceCommand(TENANT, instance_id, operator)
+        )
+
+    if suspended:
+        api.execute_command(
+            session, api.ResumeProcessInstanceCommand(TENANT, instance_id, operator)
+        )
+    assert status(session, instance_id) == "cancelling"
+    assert open_task_ids(session, instance_id) == ["RecallCard"]
+    finish(session, operator, instance_id, "RecallCard")
+    assert status(session, instance_id) == "cancelled"
+
+
+def test_cancelled_event_names_who_cancelled_not_who_finished_the_undo(
+    session, operator
+):
+    other = make_user(session, TENANT, "other", admin=True)
+    instance_id = start(session, operator, "card-issuance-human-undo")
+    cancel(session, other, instance_id)
+    finish(session, operator, instance_id, "RecallCard")
+
+    assert lifecycle_events(session, instance_id) == [
+        ("process_instance_cancel_requested", other),
+        ("process_instance_cancelled", other),
+    ]
+
+
+def process_xml(body: str, *flows: tuple[str, str]) -> str:
+    sequence = "".join(
+        f'<sequenceFlow id="flow_{i}" sourceRef="{a}" targetRef="{b}"/>'
+        for i, (a, b) in enumerate(flows)
+    )
+    return (
+        '<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+        'xmlns:spiff="http://spiffworkflow.org/bpmn/schema/1.0/core" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'id="defs" targetNamespace="urn:m8flow:process-cancel">'
+        '<process id="inline" isExecutable="true"><startEvent id="Opened"/>'
+        f'<userTask id="OpenCase"/>{body}{sequence}</process></definitions>'
+    )
+
+
+def undoable(activity: str, script: str, handler: str) -> str:
+    """A script task ``activity`` whose undo step is the element ``handler``."""
+    return (
+        f'<scriptTask id="{activity}"><script>{script}</script></scriptTask>'
+        f'<boundaryEvent id="{activity}_undo" attachedToRef="{activity}" '
+        'cancelActivity="false"><compensateEventDefinition/></boundaryEvent>'
+        f"{handler}"
+        f'<association id="{activity}_link" associationDirection="One" '
+        f'sourceRef="{activity}_undo" targetRef="Undo{activity}"/>'
+    )
+
+
+def undo_script(activity: str, script: str) -> str:
+    return (
+        f'<scriptTask id="Undo{activity}" isForCompensation="true">'
+        f"<script>{script}</script></scriptTask>"
+    )
+
+
+@pytest.mark.parametrize("join", [False, True], ids=["branch-ended", "at-join"])
+def test_undo_sees_data_of_a_branch_with_no_open_task(session, operator, join):
+    seat = undoable("BookSeat", "seat = 'A1'", undo_script("BookSeat", "freed = seat"))
+    merge = '<parallelGateway id="Merge"/>' if join else '<endEvent id="Merge"/>'
+    source = process_xml(
+        '<parallelGateway id="Split"/><userTask id="Approve"/>'
+        f'<endEvent id="Closed"/>{merge}{seat}',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "Split"),
+        ("Split", "BookSeat"),
+        ("BookSeat", "Merge"),
+        ("Split", "Approve"),
+        *(
+            [("Approve", "Merge"), ("Merge", "Closed")]
+            if join
+            else [("Approve", "Closed")]
+        ),
+    )
+    instance_id = start_xml(session, operator, "seat", source)
+    assert open_task_ids(session, instance_id) == ["Approve"]
+
+    assert cancel(session, operator, instance_id).status == "cancelled"
+    assert undo_order(session, instance_id) == ["BookSeat"]
+
+
+def test_undo_uses_its_own_branch_value_of_a_shared_variable(session, operator):
+    # Each undo step fails unless it gets the value its own activity left.
+    branches = "".join(
+        undoable(name, f"ref = '{name}'", undo_script(name, f"assert ref == '{name}'"))
+        + f'<userTask id="Wait{name}"/><endEvent id="Closed{name}"/>'
+        for name in ("Hotel", "Flight")
+    )
+    source = process_xml(
+        f'<parallelGateway id="Split"/>{branches}',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "Split"),
+        *(
+            pair
+            for name in ("Hotel", "Flight")
+            for pair in (
+                ("Split", name),
+                (name, f"Wait{name}"),
+                (f"Wait{name}", f"Closed{name}"),
+            )
+        ),
+    )
+    instance_id = start_xml(session, operator, "trip", source)
+
+    assert cancel(session, operator, instance_id).status == "cancelled"
+    assert sorted(undo_order(session, instance_id)) == ["Flight", "Hotel"]
+
+
+def test_undo_still_sees_data_set_after_its_activity(session, operator):
+    source = process_xml(
+        undoable("Book", "ref = 1", undo_script("Book", "assert (ref, code) == (1, 2)"))
+        + '<scriptTask id="Confirm"><script>code = 2</script></scriptTask>'
+        '<userTask id="Approve"/><endEvent id="Closed"/>',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "Book"),
+        ("Book", "Confirm"),
+        ("Confirm", "Approve"),
+        ("Approve", "Closed"),
+    )
+    instance_id = start_xml(session, operator, "book", source)
+
+    assert cancel(session, operator, instance_id).status == "cancelled"
+
+
+def test_cancel_without_undo_steps_removes_the_timer_job(session, operator):
+    source = process_xml(
+        '<userTask id="Approve"/><endEvent id="Closed"/><endEvent id="Late"/>'
+        '<boundaryEvent id="Reminder" attachedToRef="Approve"><timerEventDefinition>'
+        '<timeDuration xsi:type="tFormalExpression">"P1D"</timeDuration>'
+        "</timerEventDefinition></boundaryEvent>",
+        ("Opened", "OpenCase"),
+        ("OpenCase", "Approve"),
+        ("Approve", "Closed"),
+        ("Reminder", "Late"),
+    )
+    instance_id = start_xml(session, operator, "reminder", source)
+    jobs = select(SchedulerJobModel).where(
+        SchedulerJobModel.process_instance_id == instance_id
+    )
+    assert len(session.scalars(jobs).all()) == 1
+
+    assert cancel(session, operator, instance_id).status == "cancelled"
+    assert session.scalars(jobs).all() == []
+
+
+def test_cancel_stops_a_running_called_process(engine):
+    # A model can't combine undo steps with a call activity: import rejects it.
+    parent = process_xml(
+        '<callActivity id="CheckCredit" calledElement="credit"/><endEvent id="Closed"/>'
+        '<userTask id="Decide"/>',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "CheckCredit"),
+        ("CheckCredit", "Decide"),
+        ("Decide", "Closed"),
+    )
+    child = (
+        process_xml(
+            '<userTask id="ReviewScore"/><endEvent id="Scored"/>',
+            ("Opened", "OpenCase"),
+            ("OpenCase", "ReviewScore"),
+            ("ReviewScore", "Scored"),
+        )
+        .replace('id="inline"', 'id="credit"')
+        .replace('"OpenCase"', '"RequestScore"')
+    )
+    with Session(engine) as session, session.begin():
+        session.add(M8flowTenantModel(id=TENANT, name="Bank", slug=TENANT))
+        session.flush()
+        operator = make_user(session, TENANT, "operator", admin=True)
+        definition = api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(TENANT, "loan", operator, parent),
+        )
+        instance_id = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                TENANT,
+                definition.id,
+                operator,
+                call_activity_resolver=lambda _: api.CallActivityDefinition(
+                    process_id="credit", bpmn_xml=child
+                ),
+            ),
+        ).id
+        finish(session, operator, instance_id, "OpenCase")
+        finish(session, operator, instance_id, "RequestScore")
+
+    with Session(engine) as session, session.begin():
+        assert open_task_ids(session, instance_id) == ["ReviewScore"]
+        assert cancel(session, operator, instance_id).status == "cancelled"
+
+    with Session(engine) as session:
+        assert status(session, instance_id) == "cancelled"
+        assert open_task_ids(session, instance_id) == []
+        states = session.scalars(
+            select(TaskModel.state).where(TaskModel.process_instance_id == instance_id)
+        ).all()
+        assert set(states) <= {"COMPLETED", "CANCELLED"}
+
+
+def commit_start(engine, model: str) -> tuple[int, int]:
+    with Session(engine) as session, session.begin():
+        session.add(M8flowTenantModel(id=TENANT, name="Bank", slug=TENANT))
+        session.flush()
+        operator = make_user(session, TENANT, "operator", admin=True)
+        return operator, start(session, operator, model)
+
+
+def run_together(engine, *commands) -> list[object]:
+    """Run each command in its own transaction, starting at the same moment."""
+    barrier = Barrier(len(commands), timeout=10)
+
+    def run(command):
+        with Session(engine) as session:
+            barrier.wait()
+            try:
+                result = api.execute_command(session, command)
+                outcome = getattr(result, "status", "done")
+                session.commit()
+            except api.InvalidStateError as exc:
+                session.rollback()
+                return exc
+            return outcome
+
+    with ThreadPoolExecutor(len(commands)) as workers:
+        return list(workers.map(run, commands))
+
+
+@pytest.fixture()
+def postgres(engine):
+    if engine.dialect.name != "postgresql":
+        pytest.skip("SQLite has no row locks")
+    return engine
+
+
+@pytest.mark.parametrize(
+    ("model", "final"),
+    [("card-issuance-human-undo", "cancelling"), ("kyc-review-no-undo", "cancelled")],
+)
+def test_concurrent_cancels_undo_once(postgres, model, final):
+    operator, instance_id = commit_start(postgres, model)
+    command = api.CancelProcessInstanceCommand(TENANT, instance_id, operator)
+
+    assert run_together(postgres, command, command) == [final, final]
+
+    with Session(postgres) as session:
+        events = [name for name, _ in lifecycle_events(session, instance_id)]
+        assert events.count("process_instance_cancel_requested") == 1
+        assert events.count("process_instance_cancelled") == (final == "cancelled")
+        undone = undo_order(session, instance_id)
+        assert undone == (["ChargeFee"] if final == "cancelling" else [])
+
+
+@pytest.mark.parametrize("model", ["card-issuance-human-undo", "kyc-review-no-undo"])
+@pytest.mark.parametrize("other", ["complete", "claim", "terminate"])
+def test_cancel_and_another_command_do_not_deadlock(postgres, model, other):
+    operator, instance_id = commit_start(postgres, model)
+    with Session(postgres) as session, session.begin():
+        item_id = open_items(session, instance_id)[0].id
+        if other == "complete":
+            api.execute_command(
+                session, api.ClaimTaskCommand(TENANT, item_id, operator)
+            )
+    command = {
+        "complete": api.CompleteTaskCommand(TENANT, item_id, operator),
+        "claim": api.ClaimTaskCommand(TENANT, item_id, operator),
+        "terminate": api.TerminateProcessInstanceCommand(TENANT, instance_id, operator),
+    }[other]
+
+    # Any other error, such as a deadlock, propagates and fails the test.
+    outcomes = run_together(
+        postgres,
+        api.CancelProcessInstanceCommand(TENANT, instance_id, operator),
+        command,
+    )
+
+    with Session(postgres) as session:
+        final = status(session, instance_id)
+        if isinstance(outcomes[0], api.InvalidStateError):
+            assert final in {"complete", "terminated"}  # the other one went first
+        elif other == "terminate":
+            assert final in {"cancelled", "terminated"}
+        else:
+            assert final in {"cancelling", "cancelled"}
+        assert [
+            item for item in open_task_ids(session, instance_id) if item != "RecallCard"
+        ] == []
+
+
+def test_failed_service_task_undo_is_kept_and_retried_once(engine):
+    """Its failure is saved while the cancel holds the instance's row lock."""
+
+    class PaymentConnector:
+        connector_key = "payment"
+
+        def __init__(self) -> None:
+            self.fail = True
+            self.calls = 0
+
+        def list_commands(self):
+            return (api.ServiceTaskCommandDefinition("payment", "Refund"),)
+
+        def execute(self, request):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("Payment provider unavailable")
+            return api.ServiceTaskResult(payload={"refunded": True})
+
+    source = process_xml(
+        undoable(
+            "Charge",
+            "paid = True",
+            '<serviceTask id="UndoCharge" isForCompensation="true"><extensionElements>'
+            '<spiff:serviceTaskOperator id="payment/Refund" resultVariable="refund">'
+            "<spiff:parameters/></spiff:serviceTaskOperator>"
+            "</extensionElements></serviceTask>",
+        )
+        + '<userTask id="Approve"/><endEvent id="Closed"/>',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "Charge"),
+        ("Charge", "Approve"),
+        ("Approve", "Closed"),
+    )
+    connector = PaymentConnector()
+    registry = api.ServiceTaskRegistry(connectors=(connector,))
+    with api.service_task_registry_scope(registry):
+        with Session(engine) as session:
+            session.add(M8flowTenantModel(id=TENANT, name="Bank", slug=TENANT))
+            session.flush()
+            operator = make_user(session, TENANT, "operator", admin=True)
+            instance_id = start_xml(session, operator, "charge", source)
+            session.commit()
+            with pytest.raises(api.ServiceTaskExecutionError):
+                cancel(session, operator, instance_id)
+            session.commit()
+
+        connector.fail = False
+        with Session(engine) as session:
+            assert status(session, instance_id) == "error"
+            api.execute_command(
+                session,
+                api.RetryProcessInstanceCommand(
+                    TENANT, instance_id, operator, compensation_only=True
+                ),
+            )
+            session.commit()
+            assert status(session, instance_id) == "cancelled"
+    assert connector.calls == 2
+
+
+@pytest.mark.parametrize("undo_failed", [False, True])
+def test_errored_instance_cannot_be_terminated(session, operator, undo_failed):
+    if undo_failed:
+        instance_id = start(
+            session, operator, "loan-disbursement-failing-undo", gateway_outage="yes"
+        )
+        with pytest.raises(api.CompensationExecutionError):
+            cancel(session, operator, instance_id)
+    else:
+        instance_id = start(session, operator, "account-opening-cancel")
+        api.execute_command(
+            session, api.ErrorProcessInstanceCommand(TENANT, instance_id, operator)
+        )
+
+    with pytest.raises(api.InvalidStateError, match="Cannot terminate"):
+        api.execute_command(
+            session, api.TerminateProcessInstanceCommand(TENANT, instance_id, operator)
         )

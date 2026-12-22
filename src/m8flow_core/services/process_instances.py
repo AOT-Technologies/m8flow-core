@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 from SpiffWorkflow.util.task import TaskState
@@ -327,7 +328,14 @@ def error_process_instance(
     process_instance_id: int,
     user_id: int | None = None,
     errored_at: datetime | None = None,
+    execution_failed: bool = False,
 ) -> ProcessInstanceModel:
+    """Mark an instance as ``error``.
+
+    ``execution_failed`` is for the runtime reporting a failure of its own,
+    which is also how a failed undo step puts a ``cancelling`` instance in
+    ``error``.
+    """
     if user_id is not None:
         ensure_user_belongs_to_tenant(
             session,
@@ -348,6 +356,11 @@ def error_process_instance(
         raise InvalidStateError("Cannot mark a terminated process instance as errored")
     if process_instance.status == ProcessInstanceStatus.cancelled.value:
         raise InvalidStateError("Cannot mark a cancelled process instance as errored")
+    if not execution_failed and _cancel_was_started(process_instance):
+        # A retry would reopen the main flow that the cancel stopped.
+        raise InvalidStateError(
+            "Cannot mark a process instance that is being cancelled as errored"
+        )
 
     occurred_at = _resolve_timestamp(errored_at)
     from m8flow_core.services.message_registry import retire_instance_messages
@@ -374,6 +387,13 @@ def error_process_instance(
     )
     session.flush()
     return process_instance
+
+
+def _cancel_was_started(process_instance: ProcessInstanceModel) -> bool:
+    """Whether a cancel started its undo, whatever the status is since."""
+    state = json.loads(process_instance.workflow_state_json or "{}")
+    runs = state.get("m8f_compensation", {}).get("runs", {})
+    return any(run.get("cancel_instance") for run in runs.values())
 
 
 def schedule_process_instance_retry(

@@ -310,7 +310,7 @@ class CompensationCoordinator:
         selected: list[dict[str, Any]] = []
         for tree in trees:
             scope = self.scope(tree)
-            # Handlers read the scope's latest data: that of its open tokens.
+            # Handlers read their activity's data over that of the open tokens.
             data: dict[str, Any] = {}
             for token in tree.get_tasks(
                 state=TaskState.READY | TaskState.WAITING | TaskState.STARTED
@@ -398,11 +398,14 @@ class CompensationCoordinator:
         scope = self.state["scopes"][record["scope_id"]]
         # Inline compensation uses the completed parent's immutable snapshot.
         # Missing kind preserves the data semantics of existing boundary handlers.
-        snapshot = (
-            record["data"]
-            if record.get("handler_kind") == "event_subprocess"
-            else scope["data"]
-        )
+        if record.get("handler_kind") == "event_subprocess":
+            snapshot = record["data"]
+        elif self.state["runs"][record["throw_task_guid"]].get("cancel_instance"):
+            # No single token holds the data of every branch, so each handler
+            # gets what its own activity left, plus anything set elsewhere.
+            snapshot = {**scope["data"], **record["data"]}
+        else:
+            snapshot = scope["data"]
         data = self.serializer.registry.restore(deepcopy(snapshot))
         handler.data.update(deepcopy(data))
         handler.task_tree.data.update(data)

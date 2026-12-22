@@ -56,7 +56,8 @@ and what each version part means.
   `process_instance_cancel_requested` and `process_instance_cancelled` events,
   and the `process.cancel` permission (`PROCESS_CANCEL_COMMAND`), granted to the
   V1 `admin` role. A failed undo step recovers with `RetryProcessInstanceCommand`
-  and still ends `cancelled`. Terminate is unchanged. No schema change.
+  and still ends `cancelled`. Terminate refuses a `cancelled` instance and
+  otherwise works as before. No schema change.
 - Added `RetryProcessInstanceCommand.compensation_only` (default `False`). With
   `True`, the retry runs only when a compensation handler failed, and raises
   `InvalidStateError` otherwise.

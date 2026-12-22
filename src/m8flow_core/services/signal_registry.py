@@ -770,15 +770,40 @@ def bind_signal_runtime(
     workflow._m8f_signal_publisher = publish
 
 
+def lock_process_instance(session: Session, instance: ProcessInstanceModel) -> None:
+    """Lock the instance's row until the transaction ends, and reload it.
+
+    Not for a path that saves service-task failures in an independent session:
+    that session would wait for this lock. ``key_share`` lets other transactions
+    still insert rows that reference the instance, such as a task-claim event.
+    """
+    session.flush()
+    session.scalar(
+        select(ProcessInstanceModel)
+        .where(
+            ProcessInstanceModel.m8f_tenant_id == instance.m8f_tenant_id,
+            ProcessInstanceModel.id == instance.id,
+        )
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
+    if instance.bpmn_process is not None:
+        session.refresh(instance.bpmn_process)
+
+
 def lock_event_instance(
     session: Session,
     instance: ProcessInstanceModel,
 ) -> ProcessInstanceModel:
-    """Serialize mutations of signal and message recipients.
+    """Serialize mutations of signal, message, and compensation instances.
 
-    Non-signal service workflows retain their independent failure-persistence
+    Other service workflows retain their independent failure-persistence
     path, which cannot run while their caller holds a process-row lock.
     """
+    if '"m8f_compensation"' in (instance.workflow_state_json or ""):
+        # Compensation failures are always saved in the caller's session.
+        lock_process_instance(session, instance)
+        return instance
     definition = instance.bpmn_process_definition
     source = definition.source_bpmn_xml if definition is not None else None
     has_signal = bool(source and "signalEventDefinition" in source)

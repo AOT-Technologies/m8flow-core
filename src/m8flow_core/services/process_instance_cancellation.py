@@ -19,6 +19,7 @@ from m8flow_core.models.process_instance import (
     ProcessInstanceStatus,
 )
 from m8flow_core.models.process_instance_event import ProcessLifecycleEventType
+from m8flow_core.models.scheduler_job import SchedulerJobType
 from m8flow_core.services.authorization import (
     PROCESS_CANCEL_COMMAND,
     require_command_authorization,
@@ -30,7 +31,14 @@ from m8flow_core.services.process_instances import (
     _resolve_timestamp,
     record_process_instance_event,
 )
-from m8flow_core.services.signal_registry import retire_instance_signals
+from m8flow_core.services.scheduler_jobs import (
+    build_scheduler_job_key,
+    delete_scheduler_job,
+)
+from m8flow_core.services.signal_registry import (
+    lock_process_instance,
+    retire_instance_signals,
+)
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.work_items import WorkItemState
 from m8flow_core.services.workflow_runtime import (
@@ -66,6 +74,7 @@ def cancel_process_instance(
     process_instance = _load_process_instance(
         session, tenant_id=tenant_id, process_instance_id=process_instance_id, lock=True
     )
+    lock_process_instance(session, process_instance)
     require_command_authorization(
         session,
         tenant_id=tenant_id,
@@ -139,6 +148,14 @@ def _cancel_without_compensation(
         state=WorkItemState.CANCELLED,
         occurred_at=occurred_at,
         user_id=user_id,
+    )
+    delete_scheduler_job(
+        session,
+        tenant_id=process_instance.m8f_tenant_id,
+        job_key=build_scheduler_job_key(
+            job_type=SchedulerJobType.intermediate_timer,
+            process_instance_id=process_instance.id,
+        ),
     )
     record_process_instance_event(
         session,
