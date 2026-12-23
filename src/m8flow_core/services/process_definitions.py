@@ -178,7 +178,15 @@ def import_bpmn_process_definition(
         m8f_tenant_id=tenant_id,
         process_xml_digest=resolved_process_xml_digest,
         bpmn_identifier=resolved_process_definition_identifier,
+        process_model_identifier=bpmn_identifier,
+        bpmn_version_control_type=bpmn_version_control_type,
+        bpmn_version_control_identifier=bpmn_version_control_identifier,
         properties_json=validation_properties,
+    )
+    # The timer preflight builds the workflow, so it needs the same decision
+    # sources (and, for a resolver, the session) as every later build.
+    attach_import_decision_sources(
+        validation_definition, decision_sources, session=session
     )
     # Preflight timer starts through the runtime before any import state changes.
     # Reuse these payloads when synchronizing jobs below so import and runtime

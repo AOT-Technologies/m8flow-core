@@ -55,9 +55,10 @@ and what each version part means.
   installs a `DecisionSourceResolver` (`set_default_decision_source_resolver` or
   `decision_source_resolver_scope`) that supplies the same sources whenever core
   builds a workflow from the stored definition. `CallActivityDefinition` gains
-  an optional `decision_sources` field for called processes. Missing,
-  duplicate, chained (DRD) and non-table decisions fail with the new
-  `DecisionResolutionError`. Without decision sources, every definition runs
+  an optional `decision_sources` field for called processes; processes can
+  share a decision from the same document. Missing, conflicting (one id from
+  two different documents), chained (DRD) and non-table decisions fail with
+  the new `DecisionResolutionError`. Without decision sources, every definition runs
   exactly as before, including the single `source_dmn_xml` document and the
   no-op engine when a definition has no DMN.
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited

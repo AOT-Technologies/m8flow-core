@@ -31,6 +31,7 @@ from m8flow_core.services.decision_sources import (
 )
 
 _REGISTERED_IDS_ATTRIBUTE = "_m8f_decision_ids"
+_REGISTERED_DOCUMENTS_ATTRIBUTE = "_m8f_decision_documents"
 _UNSUPPORTED_DECISION_CHILDREN = frozenset({"informationRequirement"})
 
 
@@ -81,16 +82,22 @@ def add_decision_sources(
 ) -> None:
     """Register every decision in ``sources`` on ``parser``.
 
-    With ``sources=None`` this does nothing. A decision id already registered
-    on the parser (from any source, including a call-activity child) is an
-    error, as is a decision that is missing from its document or is not a
-    plain decision table.
+    With ``sources=None`` this does nothing. The same decision from the same
+    document, for example one shared by a parent and its call-activity
+    children, is registered once. A decision id already registered from a
+    different document (or through the single-DMN path) is an error, as is a
+    decision that is missing from its document or is not a plain decision
+    table.
     """
     normalized = normalize_decision_sources(sources)
     if not normalized:
         return
     documents: dict[tuple[str | None, bytes], tuple[Any, dict[str, str]]] = {}
     registered = registered_decision_ids(parser)
+    documents_by_id: dict[str, bytes] = getattr(
+        parser, _REGISTERED_DOCUMENTS_ATTRIBUTE, {}
+    )
+    setattr(parser, _REGISTERED_DOCUMENTS_ATTRIBUTE, documents_by_id)
     for decision_id, source in normalized.items():
         xml = (
             source.dmn_xml.encode("utf-8")
@@ -108,6 +115,8 @@ def add_decision_sources(
             )
         _reject_unsupported(element, decision_id, source.file_name)
         if decision_id in parser.dmn_parsers:
+            if documents_by_id.get(decision_id) == xml:
+                continue  # the same decision, shared: already registered
             raise DecisionResolutionError(
                 f"Decision id {decision_id!r}{_in_file(source.file_name)} is "
                 "defined more than once"
@@ -118,6 +127,7 @@ def add_decision_sources(
         parser.dmn_parsers[decision_id] = dmn_parser
         parser.dmn_parsers_by_name[dmn_parser.get_name()] = dmn_parser
         registered.add(decision_id)
+        documents_by_id[decision_id] = xml
 
 
 def require_called_decisions(

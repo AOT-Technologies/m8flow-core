@@ -212,6 +212,42 @@ def test_call_activity_child_with_its_own_sources(parent_sources) -> None:
     assert outputs(workflow) == (15, "low")
 
 
+def test_two_children_share_one_decision() -> None:
+    """Two different called processes use the same decision from one document."""
+    parent = (
+        scenario("parent.bpmn")
+        .replace(
+            'targetRef="end" />',
+            'targetRef="call_child2" />',
+            1,
+        )
+        .replace(
+            '<bpmn:endEvent id="end" />',
+            '<bpmn:callActivity id="call_child2" calledElement="dmn_child2" />'
+            '<bpmn:endEvent id="end" />'
+            '<bpmn:sequenceFlow id="Flow_call_child2_end" sourceRef="call_child2" '
+            'targetRef="end" />',
+        )
+    )
+    child = scenario("child.bpmn")
+
+    def resolver(context):
+        return api.CallActivityDefinition(
+            process_id=context.called_element,
+            bpmn_xml=child.replace("dmn_child", context.called_element),
+            decision_sources=two_files("dmn2_risk"),
+        )
+
+    workflow = run(
+        parent,
+        two_files("dmn2_discount"),
+        call_activity_resolver=resolver,
+        call_activity_context=call_context(),
+    )
+    assert workflow.completed
+    assert outputs(workflow) == (15, "low")
+
+
 # -------------------------------------------------------- import and start
 
 

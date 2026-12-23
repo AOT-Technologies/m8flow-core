@@ -482,8 +482,9 @@ Sources reach a workflow build in two ways:
 With sources, `source_dmn_xml` isn't loaded and every Business Rule Task gets a
 real engine. Each called decision must have a source. These fail with
 `DecisionResolutionError`: a called decision without a source, a decision id
-registered twice (including between a parent and a called process), a decision
-that isn't in its document, a decision that requires other decisions (DRD), and
+registered from two different documents (including between a parent and a
+called process; the same document shared by several processes is registered
+once), a decision that isn't in its document, a decision that requires other decisions (DRD), and
 a decision that isn't a decision table. Exceptions raised by the resolver are
 wrapped in `DecisionResolutionError`.
 

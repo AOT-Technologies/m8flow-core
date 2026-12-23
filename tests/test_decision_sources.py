@@ -553,22 +553,31 @@ def test_child_sources_evaluate_even_when_parent_has_no_dmn() -> None:
     assert workflow.last_task.data["risk_level"] == "high"
 
 
-def test_parent_and_child_with_the_same_decision_id_fail_clearly() -> None:
+def _parent_and_child_sharing_risk(child_dmn: str):
+    return _build_workflow(
+        bpmn_xml=_parent_bpmn(parent_decision="dmn2_risk"),
+        dmn_xml=None,
+        bpmn_process_id="parent",
+        call_activity_resolver=lambda _c: api.CallActivityDefinition(
+            CHILD_ID,
+            CHILD_BPMN,
+            decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", child_dmn)},
+        ),
+        call_activity_context=_call_context(),
+        decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)},
+    )
+
+
+def test_parent_and_child_can_share_a_decision_from_the_same_document() -> None:
+    workflow = _parent_and_child_sharing_risk(RISK_DMN)
+    workflow.do_engine_steps()
+    assert workflow.completed
+    assert workflow.last_task.data["risk_level"] == "high"
+
+
+def test_same_decision_id_from_a_different_document_fails_clearly() -> None:
     with pytest.raises(api.DecisionResolutionError, match="more than once"):
-        _build_workflow(
-            bpmn_xml=_parent_bpmn(parent_decision="dmn2_risk"),
-            dmn_xml=None,
-            bpmn_process_id="parent",
-            call_activity_resolver=lambda _c: api.CallActivityDefinition(
-                CHILD_ID,
-                CHILD_BPMN,
-                decision_sources={
-                    "dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)
-                },
-            ),
-            call_activity_context=_call_context(),
-            decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)},
-        )
+        _parent_and_child_sharing_risk(BOTH_DMN)
 
 
 # ------------------------------------------------------- import, start, resolver
@@ -703,3 +712,33 @@ def test_every_runtime_parser_construction_can_receive_decision_sources() -> Non
             if "add_decision_sources" not in source:
                 offenders.append(f"{path.name}:{function.name}")
     assert offenders == []
+
+
+def test_timer_start_import_uses_the_explicit_sources(session: Session) -> None:
+    """Import preflights timer starts on a temporary definition; it must see the
+    explicit sources, not fall back to the single stored DMN."""
+    tenant, user = _seed(session)
+    definition = _import(
+        session,
+        tenant,
+        user,
+        order_bpmn(timer_start=True),
+        source_dmn_xml=DISCOUNT_DMN,
+        decision_sources=two_file_sources(),
+    )
+    assert definition.id is not None
+
+
+def test_import_preflight_gives_the_resolver_a_session(session: Session) -> None:
+    """A host that relies on its resolver alone at import still gets the session."""
+    tenant, user = _seed(session)
+    sessions: list[object] = []
+
+    def resolver(context):
+        sessions.append(context.session)
+        return two_file_sources()
+
+    with api.decision_source_resolver_scope(resolver):
+        _import(session, tenant, user, order_bpmn(timer_start=True))
+    assert sessions
+    assert all(s is session for s in sessions)

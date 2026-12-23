@@ -57,8 +57,10 @@ class DecisionResolutionContext:
     """What core knows about the definition it is about to build.
 
     ``session`` is the session the definition belongs to, already scoped to
-    the tenant, so a resolver can read its own rows in the same transaction. It
-    is ``None`` for a definition that isn't attached to a session.
+    the tenant, so a resolver can read its own rows in the same transaction.
+    During an import it is the import's session, even for the not-yet-stored
+    definition that import validation builds. It is ``None`` only for a
+    definition built outside both.
     """
 
     tenant_id: str
@@ -88,6 +90,7 @@ _ACTIVE_DECISION_SOURCE_RESOLVER: ContextVar[DecisionSourceResolver | None] = (
 # run inside the import (signal validation, timer collection) use the sources
 # the host passed explicitly. Never persisted.
 _IMPORT_SOURCES_ATTRIBUTE = "_m8f_import_decision_sources"
+_IMPORT_SESSION_ATTRIBUTE = "_m8f_import_session"
 
 
 def set_default_decision_source_resolver(
@@ -160,9 +163,19 @@ def normalize_decision_sources(
 
 
 def attach_import_decision_sources(
-    definition: Any, sources: Mapping[str, DecisionSource] | None
+    definition: Any,
+    sources: Mapping[str, DecisionSource] | None,
+    *,
+    session: Any = None,
 ) -> None:
+    """Give builds during an import the host's explicit sources and session.
+
+    ``session`` is for a definition that is not stored yet (import validation),
+    so a resolver still receives the import's session.
+    """
     setattr(definition, _IMPORT_SOURCES_ATTRIBUTE, sources)
+    if session is not None:
+        setattr(definition, _IMPORT_SESSION_ATTRIBUTE, session)
 
 
 def decision_sources_for_definition(
@@ -184,7 +197,8 @@ def decision_sources_for_definition(
         bpmn_version_control_identifier=definition.bpmn_version_control_identifier,
         called_decision_ids=called_decision_ids(definition.source_bpmn_xml),
         bpmn_xml=definition.source_bpmn_xml,
-        session=object_session(definition),
+        session=object_session(definition)
+        or getattr(definition, _IMPORT_SESSION_ATTRIBUTE, None),
     )
     try:
         result = resolver(context)
