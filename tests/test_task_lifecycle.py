@@ -621,3 +621,99 @@ def test_task_claim_and_complete_marks_future_task_completed(session) -> None:
     assert completed_task.completed is False
     assert completed_task.actual_owner_id is None
     assert completed_task.claimed_at is None
+
+
+def test_directory_lane_revocation_and_reconciliation(session) -> None:
+    from sqlalchemy import delete
+
+    tenant, group, instance, item, ids = _seed_assignment_queue(session)
+    tenant.directory_managed_lanes = True
+    api.execute_command(session, api.ClaimTaskCommand(tenant.id, item.id, ids["asha"]))
+    claimed_at = item.claimed_at
+    session.execute(
+        delete(UserGroupAssignmentModel).where(
+            UserGroupAssignmentModel.group_id == group.id,
+            UserGroupAssignmentModel.user_id == ids["asha"],
+        )
+    )
+    assert (
+        api.get_pending_tasks(session, tenant_id=tenant.id, user_id=ids["asha"]) == []
+    )
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.ClaimTaskCommand(tenant.id, item.id, ids["asha"])
+        )
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.CompleteTaskCommand(tenant.id, item.id, ids["asha"])
+        )
+    command = api.ReconcileTaskOwnerCommand(
+        tenant.id, item.id, ids["asha"], claimed_at, "owner_not_in_group"
+    )
+    assert api.execute_command(session, command) is True
+    assert api.execute_command(session, command) is False
+    assert item.actual_owner_id is None and item.claimed_at is None
+    events = api.get_process_instance_events(
+        session, tenant_id=tenant.id, process_instance_id=instance.id
+    )
+    assert events[-1].user_id is None
+    assert events[-1].assignment["comment"] == "Released: user removed from task group"
+    session.add(UserGroupAssignmentModel(group_id=group.id, user_id=ids["auditor"]))
+    session.flush()
+    assert api.get_pending_tasks(
+        session, tenant_id=tenant.id, user_id=ids["auditor"]
+    ) == [item]
+
+
+def test_new_reassign_permissions_and_explicit_owner(session) -> None:
+    tenant, _, _, item, ids = _seed_assignment_queue(session)
+    tenant.directory_managed_lanes = True
+    for user, command in (
+        ("asha", api.TASK_REASSIGN_COMMAND),
+        ("asha", api.TASK_GROUP_REASSIGN_COMMAND),
+        ("tenant_admin", api.TASK_ANY_REASSIGN_COMMAND),
+    ):
+        grant_permission_to_user(
+            session,
+            user_id=ids[user],
+            permission="execute",
+            command=command,
+            resource_type="tenant",
+            resource_id=tenant.id,
+        )
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session,
+            api.ReassignTaskCommand(tenant.id, item.id, ids["asha"], ids["auditor"]),
+        )
+    api.execute_command(
+        session, api.ReassignTaskCommand(tenant.id, item.id, ids["asha"], ids["ravi"])
+    )
+    assert not item.owner_assigned_outside_lane
+    api.execute_command(
+        session,
+        api.ReassignTaskCommand(
+            tenant.id, item.id, ids["tenant_admin"], ids["auditor"]
+        ),
+    )
+    assert item.owner_assigned_outside_lane
+    assert api.get_pending_tasks(
+        session, tenant_id=tenant.id, user_id=ids["auditor"]
+    ) == [item]
+    assert not api.execute_command(
+        session,
+        api.ReconcileTaskOwnerCommand(
+            tenant.id, item.id, ids["auditor"], item.claimed_at, "owner_not_in_group"
+        ),
+    )
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.TakeOverTaskCommand(tenant.id, item.id, ids["tenant_admin"])
+        )
+    assert api.execute_command(
+        session,
+        api.ReconcileTaskOwnerCommand(
+            tenant.id, item.id, ids["auditor"], item.claimed_at, "owner_inactive"
+        ),
+    )
+    assert not item.owner_assigned_outside_lane

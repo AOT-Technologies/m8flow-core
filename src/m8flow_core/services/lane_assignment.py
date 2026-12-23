@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from m8flow_core.errors import NotFoundError, ValidationError
 from m8flow_core.models.group import GroupModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
@@ -344,10 +345,12 @@ def _enroll_lane_owners(
     owners_by_lane: Mapping[str, list[UserModel]],
 ) -> dict[str, GroupModel | None]:
     groups: dict[str, GroupModel | None] = {}
+    tenant = session.get(M8flowTenantModel, tenant_id)
+    directory_managed = tenant is not None and tenant.directory_managed_lanes
     for lane, owners in owners_by_lane.items():
         group = find_or_create_lane_group(session, tenant_id=tenant_id, lane=lane)
         groups[lane] = group
-        if group is not None:
+        if group is not None and not directory_managed:
             _add_group_members(session, group=group, users=owners)
     return groups
 
@@ -427,8 +430,10 @@ def assign_work_item_potential_owners(
             tenant_id=tenant_id,
             owners_by_lane=owners_by_lane,
         )
-        for user in owners_by_lane.get(lane, []):
-            owners[user.id] = WorkItemUserAddedBy.lane_owner
+        tenant = session.get(M8flowTenantModel, tenant_id)
+        if tenant is None or not tenant.directory_managed_lanes:
+            for user in owners_by_lane.get(lane, []):
+                owners[user.id] = WorkItemUserAddedBy.lane_owner
 
         group = (
             groups[lane]

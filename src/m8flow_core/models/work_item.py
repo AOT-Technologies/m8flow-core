@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from m8flow_core.models.base import Base
@@ -37,6 +37,9 @@ class WorkItemModel(M8fTenantScopedMixin, TenantScoped, Base):
     )
     task_status: Mapped[str] = mapped_column(String(50), nullable=False)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    owner_assigned_outside_lane: Mapped[bool] = mapped_column(
+        Boolean, server_default=false(), nullable=False
+    )
     completed: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False, index=True
     )

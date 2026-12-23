@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from sqlalchemy import DateTime, Enum, String
+from sqlalchemy import Boolean, DateTime, Enum, String, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from m8flow_core.models.base import Base
@@ -31,6 +31,9 @@ class M8flowTenantModel(Base):
         Enum(TenantStatus),
         default=TenantStatus.ACTIVE,
         nullable=False,
+    )
+    directory_managed_lanes: Mapped[bool] = mapped_column(
+        Boolean, server_default=false(), nullable=False
     )
     created_by: Mapped[str] = mapped_column(
         String(255),

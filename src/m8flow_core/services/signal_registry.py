@@ -428,7 +428,14 @@ def retire_instance_signals(session: Session, instance: ProcessInstanceModel) ->
 def _ensure_registry(session: Session, tenant_id: str, timestamp: datetime) -> None:
     from m8flow_core.models.tenant import M8flowTenantModel
 
-    if session.get(M8flowTenantModel, tenant_id) is None:
+    # Older host migrations invoke this reconciliation before later tenant
+    # columns exist. Only the tenant identity is required here.
+    if (
+        session.scalar(
+            select(M8flowTenantModel.id).where(M8flowTenantModel.id == tenant_id)
+        )
+        is None
+    ):
         raise NotFoundError(f"Tenant {tenant_id!r} was not found")
     state = session.get(SignalRegistryStateModel, tenant_id)
     if state is not None and state.version == 2:

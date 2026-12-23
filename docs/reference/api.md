@@ -543,13 +543,16 @@ and returns the updated `WorkItemModel`.
   permission on the task. It clears ownership and `claimed_at` and returns the
   task to `READY` for its original candidates.
 - `ReassignTaskCommand` also accepts `assignee_id` and an optional `comment`
-  of at most 2,000 characters and always requires `task.reassign` on the task
-  and tenant-scoped `task.override`. The current owner must release the task
-  before reassignment, even when they hold both permissions.
-  Reassigning outside the original lane group also requires tenant-scoped
-  `task.reassign_cross_group`. The basic `admin` role includes both
-  `task.reassign` and `task.override`, but not `task.reassign_cross_group`.
-  Grant that permission separately for each tenant.
+  of at most 2,000 characters. It requires task-scoped `task.reassign`
+  and one of these tenant-scoped grants.
+
+  - `task.reassign_group` permits reassignment between current members of the task lane.
+  - `task.reassign_any` permits reassignment to any verified tenant member, including no-lane tasks.
+  - The legacy `task.override` grant permits reassignment within the task lane.
+    Outside the lane it also requires `task.reassign_cross_group`.
+
+  The current owner must release the task before reassignment. The basic
+  `admin` role retains its legacy same-lane grant.
 - `TakeOverTaskCommand` assigns another user's claim to the caller with
   `task.override`. Taking over from outside the lane group also requires
   `task.reassign_cross_group`.
@@ -569,6 +572,25 @@ Missing records raise `NotFoundError`. Permission or tenant failures raise
 `AuthorizationError`. Tasks that are completed, unclaimed (for unclaim and
 takeover), or changed by a competing write raise `InvalidStateError` when the requested transition cannot
 proceed.
+
+### `ReconcileTaskOwnerCommand`
+
+Trusted embedders can release a stale open claim using the tenant and work
+item IDs, expected owner ID, expected claim timestamp, and a reason of
+`owner_not_in_group`, `owner_inactive`, or `owner_removed`.
+Core rechecks the claim after locking. Inactivity and tenant removal require
+authoritative directory evidence supplied by the caller. The group reason
+rechecks current membership in core. Successful release returns True and
+records a system-authored task_unclaimed event with reason in its comment.
+A changed, completed, already released or still eligible claim returns False.
+
+For SQL worklists, `task_candidate_condition(user_id)` is a correlated
+condition on WorkItemModel. Always scope the outer query to the tenant and
+verify its membership. Lane tasks use current group membership or an explicit
+cross-lane owner. No-lane tasks retain direct assignment eligibility.
+Standalone embedders may retain legacy direct candidates. Directory-managed
+tenants set `directory_managed_lanes` so imported lane owner configuration
+cannot restore group memberships removed by the identity provider.
 
 ### `CompleteTaskCommand`
 

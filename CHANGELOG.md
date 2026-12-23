@@ -18,6 +18,11 @@ and what each version part means.
 
 ### Changed
 
+- Task eligibility now follows current lane group membership. Add delegated
+  and tenant-wide reassignment grants, explicit outside-lane owner provenance,
+  and idempotent automatic release for ineligible owners with audit history.
+  Backfill legacy open claim timestamps.
+
 - **Behavior change:** Overdue recurring cron timers inside a running process
   (intermediate catches, boundary timers, and event-subprocess timer starts)
   fire once, then calculate the next boundary from the current time. Missed

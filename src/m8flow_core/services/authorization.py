@@ -65,6 +65,8 @@ TASK_UNCLAIM_COMMAND = "task.unclaim"
 TASK_REASSIGN_COMMAND = "task.reassign"
 TASK_OVERRIDE_COMMAND = "task.override"
 TASK_CROSS_GROUP_COMMAND = "task.reassign_cross_group"
+TASK_GROUP_REASSIGN_COMMAND = "task.reassign_group"
+TASK_ANY_REASSIGN_COMMAND = "task.reassign_any"
 PROCESS_START_COMMAND = "process.start"
 PROCESS_CREATE_COMMAND = "process.create"
 PROCESS_DEFINITION_IMPORT_COMMAND = "process_definition.import"
@@ -264,6 +266,13 @@ COMMAND_AUTHORIZATION_SPECS_BY_KEY[TASK_CROSS_GROUP_COMMAND] = CommandAuthorizat
     permission=PermissionAction.execute.value,
     resource_type=RESOURCE_TENANT,
 )
+
+for _command_key in (TASK_GROUP_REASSIGN_COMMAND, TASK_ANY_REASSIGN_COMMAND):
+    COMMAND_AUTHORIZATION_SPECS_BY_KEY[_command_key] = CommandAuthorizationSpec(
+        command_key=_command_key,
+        permission=PermissionAction.execute.value,
+        resource_type=RESOURCE_TENANT,
+    )
 
 V1_BASIC_ROLE_COMMAND_KEYS: dict[str, tuple[str, ...]] = {
     ROLE_USER: (
@@ -941,6 +950,8 @@ __all__ = [
     "TASK_REASSIGN_COMMAND",
     "TASK_OVERRIDE_COMMAND",
     "TASK_CROSS_GROUP_COMMAND",
+    "TASK_GROUP_REASSIGN_COMMAND",
+    "TASK_ANY_REASSIGN_COMMAND",
     "V1_BASIC_ROLE_COMMAND_KEYS",
     "actor_user_id_from_command",
     "add_user_to_group",

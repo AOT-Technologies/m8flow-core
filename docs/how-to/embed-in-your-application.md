@@ -150,7 +150,7 @@ For an inbox, run `ClaimTaskCommand` when the user starts work, then submit
 `CompleteTaskCommand` when the form is ready. Use `UnclaimTaskCommand` to
 return the task to its candidate group, or `ReassignTaskCommand` to hand it to
 another user. Read the assignee and `claimed_at` from the work item, and read
-assignment changes from `GetProcessInstanceEventsQuery`.
+assignment changes from `GetProcessInstanceEventsQuery`. For directory-managed tenants, persist authoritative group membership, enable `directory_managed_lanes`, and call `ReconcileTaskOwnerCommand` for confirmed ineligible claims.
 The library stores each key as a process metadata row. Values are stored as
 strings, so convert numbers and booleans when you read them back. A task inside
 a multi-instance iteration is the exception: its payload is applied to that
