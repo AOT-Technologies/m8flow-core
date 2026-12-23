@@ -40,6 +40,8 @@ from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 from SpiffWorkflow.task import Task
 from SpiffWorkflow.util.task import TaskFilter, TaskState
 from sqlalchemy import delete, exists, select, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, CursorResult, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -3494,22 +3496,64 @@ def _upsert_task_definition_from_payload(
             f"Task definition {task_identifier!r} is missing its typename"
         )
     if task_definition is None:
-        task_definition = TaskDefinitionModel(
-            m8f_tenant_id=tenant_id,
-            bpmn_process_definition_id=process_definition_id,
-            bpmn_identifier=task_identifier,
-            bpmn_name=task_name if isinstance(task_name, str) else None,
-            typename=task_typename,
-            properties_json=serialized_payload,
-            created_at=occurred_at,
-            updated_at=occurred_at,
-        )
-        session.add(task_definition)
-    else:
-        task_definition.bpmn_name = task_name if isinstance(task_name, str) else None
-        task_definition.typename = task_typename
-        task_definition.properties_json = serialized_payload
-        task_definition.updated_at = occurred_at
+        values = {
+            "m8f_tenant_id": tenant_id,
+            "bpmn_process_definition_id": process_definition_id,
+            "bpmn_identifier": task_identifier,
+            "bpmn_name": task_name if isinstance(task_name, str) else None,
+            "typename": task_typename,
+            "properties_json": serialized_payload,
+            "created_at": occurred_at,
+            "updated_at": occurred_at,
+        }
+        dialect_name = session.get_bind().dialect.name
+        if dialect_name == "postgresql":
+            session.execute(
+                postgresql_insert(TaskDefinitionModel)
+                .values(**values)
+                .on_conflict_do_nothing(
+                    index_elements=[
+                        TaskDefinitionModel.m8f_tenant_id,
+                        TaskDefinitionModel.bpmn_process_definition_id,
+                        TaskDefinitionModel.bpmn_identifier,
+                    ]
+                )
+            )
+        elif dialect_name == "sqlite":
+            session.execute(
+                sqlite_insert(TaskDefinitionModel)
+                .values(**values)
+                .on_conflict_do_nothing(
+                    index_elements=[
+                        TaskDefinitionModel.m8f_tenant_id,
+                        TaskDefinitionModel.bpmn_process_definition_id,
+                        TaskDefinitionModel.bpmn_identifier,
+                    ]
+                )
+            )
+        else:
+            task_definition = TaskDefinitionModel(**values)
+            session.add(task_definition)
+            session.flush()
+
+        if task_definition is None:
+            task_definition = session.scalar(
+                select(TaskDefinitionModel).where(
+                    TaskDefinitionModel.m8f_tenant_id == tenant_id,
+                    TaskDefinitionModel.bpmn_process_definition_id
+                    == process_definition_id,
+                    TaskDefinitionModel.bpmn_identifier == task_identifier,
+                )
+            )
+        if task_definition is None:
+            raise InvalidStateError(
+                f"Task definition {task_identifier!r} could not be persisted"
+            )
+
+    task_definition.bpmn_name = task_name if isinstance(task_name, str) else None
+    task_definition.typename = task_typename
+    task_definition.properties_json = serialized_payload
+    task_definition.updated_at = occurred_at
 
     session.flush()
     return task_definition

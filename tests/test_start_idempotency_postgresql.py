@@ -12,14 +12,17 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier, local
+from typing import Any
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
 from m8flow_core.db import build_session_factory
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.task_definition import TaskDefinitionModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.work_item import WorkItemModel
@@ -142,6 +145,79 @@ def test_eight_concurrent_starts_with_one_key_create_one_instance(
             )
         )
         == 1
+    )
+
+
+def test_concurrent_distinct_key_starts_seed_new_model_task_definitions_once(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _postgres_only(engine)
+    tenant, user, definition_id = _seed(session, "distinct-key-concurrent")
+    assert (
+        session.scalar(
+            select(func.count())
+            .select_from(TaskDefinitionModel)
+            .where(
+                TaskDefinitionModel.m8f_tenant_id == tenant.id,
+                TaskDefinitionModel.bpmn_process_definition_id == definition_id,
+            )
+        )
+        == 0
+    )
+
+    from m8flow_core.services import workflow_runtime
+
+    original_upsert = workflow_runtime._upsert_task_definition_from_payload
+    first_definition_lookups = Barrier(6)
+    thread_state = local()
+
+    def synchronize_first_definition_lookup(
+        *args: Any, **kwargs: Any
+    ) -> TaskDefinitionModel:
+        if not getattr(thread_state, "waited", False):
+            thread_state.waited = True
+            first_definition_lookups.wait(timeout=30)
+        return original_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(
+        workflow_runtime,
+        "_upsert_task_definition_from_payload",
+        synchronize_first_definition_lookup,
+    )
+    session_factory = build_session_factory(engine)
+
+    def start_once(worker_number: int) -> tuple[int, bool, bool]:
+        with session_factory() as worker:
+            result = _start(
+                worker,
+                tenant_id=tenant.id,
+                user_id=user.id,
+                definition_id=definition_id,
+                key=f"distinct-key-{worker_number}",
+            )
+            worker.commit()
+            return (
+                result.instance.id,
+                result.created,
+                result.instance.workflow_state_json is not None,
+            )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(start_once, range(6)))
+
+    assert len({instance_id for instance_id, _, _ in results}) == 6
+    assert all(created for _, created, _ in results)
+    assert all(has_workflow_state for _, _, has_workflow_state in results)
+    assert (
+        session.scalar(
+            select(func.count())
+            .select_from(TaskDefinitionModel)
+            .where(
+                TaskDefinitionModel.m8f_tenant_id == tenant.id,
+                TaskDefinitionModel.bpmn_process_definition_id == definition_id,
+            )
+        )
+        > 0
     )
 
 
