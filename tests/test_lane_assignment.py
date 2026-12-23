@@ -332,25 +332,41 @@ def test_lane_named_like_initiator_with_empty_group_has_no_owners(
 # -- Scenarios 6 to 10: lane owners -------------------------------------------
 
 
-def test_lane_owners_join_lane_group_at_import(session: Session) -> None:
+@pytest.mark.parametrize("source", ["definition", "script"])
+def test_lane_owners_get_only_the_task_they_are_named_for(
+    session: Session, source: str
+) -> None:
     alice = _user(session, "alice", admin=True)
-    manager = _user(session, "manager")
-    reviewer = _user(session, "reviewer")
+    _user(session, "james")
+    kim = _user(session, "kim")
+    _join(session, _lane_group(session, "Finance"), kim)
+    named = {"Finance": ["james"]}
+    in_script = source == "script"
 
-    _import(
+    first = _run(
         session,
+        _bpmn("Finance", script=f"lane_owners = {named}" if in_script else None),
+        None if in_script else {"lane_owners": named},
         alice,
-        _bpmn("Manager"),
-        properties_json={
-            "lane_owners": {
-                "Manager": ["manager", "reviewer"],
-                "Not In BPMN": ["manager"],
-            }
-        },
+    )
+    later = _start(
+        session,
+        _import(
+            session,
+            alice,
+            _bpmn("Finance", process_id="Process_later"),
+            properties_json=None,
+            bpmn_identifier="later",
+        ),
+        alice,
     )
 
-    assert _group_member_ids(session, "Manager") == {manager.id, reviewer.id}
-    assert _group_member_ids(session, "not in bpmn") == {manager.id}
+    assert _owners(session, first) == {
+        ("james", "lane_owner"),
+        ("kim", "lane_assignment"),
+    }
+    assert _owners(session, later) == {("kim", "lane_assignment")}
+    assert _group_member_ids(session, "Finance") == {kim.id}
 
 
 def test_owner_key_case_is_normalized(session: Session) -> None:
@@ -492,8 +508,8 @@ def test_same_lane_in_two_tenants_uses_separate_groups(session: Session) -> None
 
 def test_script_lane_owners_replace_definition_lane_owners(session: Session) -> None:
     alice = _user(session, "alice", admin=True)
-    james = _user(session, "james")
-    kim = _user(session, "kim")
+    _user(session, "james")
+    _user(session, "kim")
     finance = _lane_group(session, "Finance")
 
     work_item = _run(
@@ -503,12 +519,8 @@ def test_script_lane_owners_replace_definition_lane_owners(session: Session) -> 
         alice,
     )
 
-    # kim joined the group at import, so she is assigned as a group member.
-    assert _owners(session, work_item) == {
-        ("james", "lane_owner"),
-        ("kim", "lane_assignment"),
-    }
-    assert _group_member_ids(session, "Finance") == {james.id, kim.id}
+    assert _owners(session, work_item) == {("james", "lane_owner")}
+    assert _group_member_ids(session, "Finance") == set()
     assert finance.id == work_item.lane_assignment_id
 
 

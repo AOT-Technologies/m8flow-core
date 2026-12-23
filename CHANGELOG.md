@@ -18,6 +18,16 @@ and what each version part means.
 
 ### Changed
 
+- **Behavior change:** Users named in `lane_owners` no longer join the tenant's
+  lane group, at import or when a task runs. They own the tasks they are named
+  for and stop receiving every later task in that lane. Existing group
+  memberships are not removed: prune them from your directory sync, or add
+  users to the lane group yourself if you relied on the enrolment. A named
+  owner who is active in another tenant when the task runs is skipped, and
+  `assign_pending_tasks_for_user` no longer adds them later unless they are in
+  the lane group. Reassigning to, or takeover by, a named owner still needs no
+  `task.reassign_cross_group`.
+
 - **Behavior change:** Overdue recurring cron timers inside a running process
   (intermediate catches, boundary timers, and event-subprocess timer starts)
   fire once, then calculate the next boundary from the current time. Missed

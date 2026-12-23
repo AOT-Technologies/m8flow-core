@@ -170,14 +170,14 @@ a mapping from lane name to a list of user identifiers (username, email, or
 properties_json = {"lane_owners": {"Manager": ["manager1"], "Finance": ["finance1"]}}
 ```
 
-Import also adds each owner to the tenant's lane group for that lane, so later
-tasks in the same lane, from any definition in the tenant, reach them too.
-Owners that match no user in the tenant are skipped with a logged warning.
+Named owners receive this definition's tasks only. To give someone every task
+in a lane, add them to the tenant's lane group instead. Owners that match no
+user in the tenant are skipped with a logged warning.
 
 A script task in the BPMN can also set `lane_owners` at run time, as the
 `conditional-approval.bpmn` and `parallel_review_poc.bpmn` fixtures do. A
 `lane_owners` mapping in the task's data replaces the definition's mapping for
-that task.
+that task and later tasks of the same instance, until a script changes it.
 
 A task with no lane goes to the user who started the instance. To send a
 lane's tasks to that user too, list the lane in `initiator_lanes`:

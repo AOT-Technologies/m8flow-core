@@ -212,7 +212,17 @@ def _authorize_assignee(
             )
         )
     )
-    if not in_group:
+    # A named lane owner is eligible for this task without being in the group.
+    named_owner = session.scalar(
+        select(
+            exists().where(
+                WorkItemUserModel.work_item_id == item.id,
+                WorkItemUserModel.user_id == assignee_id,
+                WorkItemUserModel.added_by == WorkItemUserAddedBy.lane_owner,
+            )
+        )
+    )
+    if not in_group and not named_owner:
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
 
 
