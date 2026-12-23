@@ -585,6 +585,7 @@ def test_repeated_key_does_not_resume_a_suspended_interrupted_start(
     instance.execution_started_at = None
     instance.status = api.ProcessInstanceStatus.suspended.value
     session.flush()
+    session.commit()
 
     monkeypatch.setattr(
         runtime, "initialize_process_instance_workflow", original_initializer

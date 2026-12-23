@@ -10,7 +10,7 @@ import hashlib
 import json
 import logging
 import math
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn, cast
 from uuid import UUID, uuid4
@@ -254,6 +254,16 @@ def initialize_process_instance_workflow(
             parent_process_definition_id=process_instance.bpmn_process_definition_id,
         ),
     )
+    if process_instance.start_key is not None and not (
+        _claim_start_execution_before_first_step(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            occurred_at=occurred_at,
+        )
+    ):
+        session.refresh(process_instance)
+        return process_instance
     _seed_runtime_definitions(
         session,
         tenant_id=tenant_id,
@@ -283,30 +293,15 @@ def initialize_process_instance_workflow(
         for task in workflow.get_tasks(state=TaskState.READY | TaskState.WAITING):
             if task.workflow is workflow and task.task_spec.name in signal_starts:
                 task.cancel()
-    before_execution: Callable[[], bool] | None = None
-    if process_instance.start_key is not None:
-
-        def claim_before_first_step() -> bool:
-            return _claim_start_execution_before_first_step(
-                session,
-                tenant_id=tenant_id,
-                process_instance=process_instance,
-                occurred_at=occurred_at,
-            )
-
-        before_execution = claim_before_first_step
     try:
-        claimed = _run_workflow_with_service_task_failure_handling(
+        _run_workflow_with_service_task_failure_handling(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
             autonomous_failure_state_persistence=True,
-            before_execution=before_execution,
         )
-        if not claimed:
-            return process_instance
     except WorkflowTaskException as exc:
         _transition_failed_workflow_task_if_needed(
             session,
@@ -377,7 +372,8 @@ def initialize_process_instance_from_definition(
         submission_metadata=submission_metadata,
     )
     if start_key is not None:
-        assert start_caller_id is not None
+        if start_caller_id is None:
+            raise ValidationError("A start_caller_id is required when start_key is set")
         existing = _find_start_key(
             session,
             tenant_id=tenant_id,
@@ -469,7 +465,10 @@ def initialize_process_instance_from_definition(
     except IntegrityError as exc:
         if start_key is None or not _is_start_key_unique_violation(exc):
             raise
-        assert start_caller_id is not None
+        if start_caller_id is None:
+            raise ValidationError(
+                "A start_caller_id is required when start_key is set"
+            ) from exc
         existing = _find_start_key(
             session,
             tenant_id=tenant_id,
@@ -861,6 +860,16 @@ def _start_collaboration_participant(
         workflow._m8f_timer_start_occurrence_task_spec_name = (  # type: ignore[attr-defined]
             start_event_id
         )
+    if start_key is not None and not (
+        _claim_start_execution_before_first_step(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            occurred_at=occurred_at,
+        )
+    ):
+        session.refresh(process_instance)
+        return process_instance
     _seed_runtime_definitions(
         session,
         tenant_id=tenant_id,
@@ -888,29 +897,14 @@ def _start_collaboration_participant(
             workflow,
             selected_start_event_name=start_event_id,
         )
-    before_execution: Callable[[], bool] | None = None
-    if start_key is not None:
-
-        def claim_before_first_step() -> bool:
-            return _claim_start_execution_before_first_step(
-                session,
-                tenant_id=tenant_id,
-                process_instance=process_instance,
-                occurred_at=occurred_at,
-            )
-
-        before_execution = claim_before_first_step
     try:
-        claimed = _run_workflow_with_service_task_failure_handling(
+        _run_workflow_with_service_task_failure_handling(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
-            before_execution=before_execution,
         )
-        if not claimed:
-            return process_instance
     except (ServiceTaskExecutionError, CompensationExecutionError):
         if not timer_start and conditional_data is None:
             raise
@@ -2064,8 +2058,7 @@ def _run_workflow_with_service_task_failure_handling(
     workflow: BpmnWorkflow,
     occurred_at: datetime,
     autonomous_failure_state_persistence: bool = False,
-    before_execution: Callable[[], bool] | None = None,
-) -> bool:
+) -> None:
     from m8flow_core.services.conditional_starts import bind_fact_runtime
     from m8flow_core.services.signal_registry import bind_signal_runtime
 
@@ -2084,8 +2077,6 @@ def _run_workflow_with_service_task_failure_handling(
             workflow, "_m8f_manual_retry_limits_by_scope", {}
         )
         comp = coordinator(workflow)
-        if before_execution is not None and not before_execution():
-            return False
         if comp:
             comp.run(
                 retry_limits=retry_limits,
@@ -2097,7 +2088,6 @@ def _run_workflow_with_service_task_failure_handling(
                 retry_limits,
                 retry_limits_by_scope=retry_limits_by_scope,
             )
-        return True
     except (
         ServiceTaskExecutionError,
         CompensationExecutionError,

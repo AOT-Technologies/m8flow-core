@@ -46,6 +46,10 @@ def upgrade() -> None:
             ],
         )
         batch.create_index(_DMN_HASH_INDEX, ["dmn_xml_hash"], unique=False)
+
+    # Keep the server default in place during SQLite's batch table copy so
+    # pre-existing version rows receive the empty-DMN hash.
+    with op.batch_alter_table(_TABLE) as batch:
         batch.alter_column("dmn_xml_hash", server_default=None)
 
 

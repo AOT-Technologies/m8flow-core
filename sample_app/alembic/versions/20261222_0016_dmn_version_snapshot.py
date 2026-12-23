@@ -61,7 +61,9 @@ def upgrade() -> None:
             )
         if _DMN_HASH_INDEX not in indexes:
             batch.create_index(_DMN_HASH_INDEX, ["dmn_xml_hash"], unique=False)
-        if hash_added:
+
+    if hash_added:
+        with op.batch_alter_table(_TABLE) as batch:
             batch.alter_column("dmn_xml_hash", server_default=None)
 
 
