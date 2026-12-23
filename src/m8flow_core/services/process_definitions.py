@@ -245,9 +245,16 @@ def import_bpmn_process_definition(
         if definition is not None and definition.source_bpmn_xml == source_bpmn_xml_text
         else None
     )
+    # Read before host properties replace the stored ones, which would drop it.
+    needed_decision_sources = (
+        definition is not None
+        and DECISION_SOURCES_PROPERTY_KEY in (definition.properties_json or {})
+    )
     resolved_properties_json = dict(properties_json or {})
     resolved_properties_json.pop(FIELDS, None)
     resolved_properties_json.pop(COLLABORATION_PROPERTY_KEY, None)
+    # Core owns the marker; a host can't set or clear it through properties.
+    resolved_properties_json.pop(DECISION_SOURCES_PROPERTY_KEY, None)
     effective_properties_json = (
         resolved_properties_json
         if properties_json is not None or definition is None
@@ -315,25 +322,23 @@ def import_bpmn_process_definition(
             }
         # Record that this definition needs decision sources, so a later build
         # without a resolver fails instead of running its rules as no-ops. Only
-        # a re-import with a single source_dmn_xml returns it to today's path; a
-        # re-import with neither, say from a process without a resolver, keeps
-        # the marker.
-        if decision_sources is not None:
-            definition.properties_json = {
-                **definition.properties_json,
-                DECISION_SOURCES_PROPERTY_KEY: sorted(
-                    called_decision_ids(source_bpmn_xml_text)
-                ),
-            }
-        elif (
-            source_dmn_xml is not None
-            and DECISION_SOURCES_PROPERTY_KEY in definition.properties_json
-        ):
-            definition.properties_json = {
-                key: value
-                for key, value in definition.properties_json.items()
-                if key != DECISION_SOURCES_PROPERTY_KEY
-            }
+        # a re-import with a single source_dmn_xml returns it to today's path.
+        # Any other re-import keeps what the definition had, whether or not it
+        # passes properties_json, and from a process with or without a resolver.
+        needs_decision_sources = decision_sources is not None or (
+            needed_decision_sources and source_dmn_xml is None
+        )
+        properties = {
+            key: value
+            for key, value in definition.properties_json.items()
+            if key != DECISION_SOURCES_PROPERTY_KEY
+        }
+        if needs_decision_sources:
+            properties[DECISION_SOURCES_PROPERTY_KEY] = sorted(
+                called_decision_ids(source_bpmn_xml_text)
+            )
+        if properties != definition.properties_json:
+            definition.properties_json = properties
 
         searchable = (
             prior_searchable

@@ -784,6 +784,35 @@ def test_reimport_without_sources_keeps_the_marker(session: Session) -> None:
         _start(session, tenant, user, definition)
 
 
+def test_reimport_with_properties_keeps_the_marker(session: Session) -> None:
+    """Host properties replace the stored ones, but never the core-owned marker."""
+    tenant, user = _seed(session)
+    bpmn = order_bpmn()
+    _import(session, tenant, user, bpmn, decision_sources=two_file_sources())
+    definition = _import(
+        session, tenant, user, bpmn, properties_json={"host_setting": 1}
+    )
+    assert definition.properties_json["host_setting"] == 1
+    assert definition.properties_json["__m8f_decision_sources"] == [
+        "dmn2_discount",
+        "dmn2_risk",
+    ]
+    with pytest.raises(api.DecisionResolutionError, match="no decision source"):
+        _start(session, tenant, user, definition)
+
+
+def test_host_properties_cannot_set_the_marker(session: Session) -> None:
+    tenant, user = _seed(session)
+    definition = _import(
+        session,
+        tenant,
+        user,
+        order_bpmn(),
+        properties_json={"__m8f_decision_sources": ["dmn2_discount"]},
+    )
+    assert "__m8f_decision_sources" not in definition.properties_json
+
+
 def test_reimport_with_a_single_dmn_returns_to_todays_path(session: Session) -> None:
     tenant, user = _seed(session)
     bpmn = order_bpmn(decisions=("dmn2_discount",))
