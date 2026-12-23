@@ -27,8 +27,9 @@ A definition must meet the following rules:
 - Collaborations with one participant and its lane set are supported.
 - A cross-pool collaboration requires at least two executable participants.
   A file with one executable pool next to black-box or non-executable pools
-  imports as a single-process definition. A collaboration with no executable
-  pool is rejected.
+  imports as a single-process definition. The message events, Receive Tasks and
+  correlation subscriptions of its non-executable pools are ignored. A
+  collaboration with no executable pool is rejected.
 
 ## Supported elements
 
