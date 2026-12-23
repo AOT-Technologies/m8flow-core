@@ -205,6 +205,35 @@ def test_a_retry_does_not_change_the_value_other_branches_receive(
     assert step_data(instance, "check")["seen"] == [1]
 
 
+def test_a_retry_leaves_the_process_row_unsaved_until_the_service_call(
+    session, actor
+) -> None:
+    """A second failure is saved on another connection, which needs that row.
+
+    If the retry saves the row first, PostgreSQL makes that connection wait for
+    the retry's own lock forever.
+    """
+    unsaved = []
+
+    class Recorder(Connector):
+        def execute(self, request: api.ServiceTaskRequest) -> api.ServiceTaskResult:
+            unsaved.append(instance in session.dirty)
+            return super().execute(request)
+
+    connector = Connector(fail=True)
+    xml = chain(*tasks("ask"), ("call", SERVICE))
+    instance = start(session, actor, xml)
+    with connected(connector), pytest.raises(api.ServiceTaskExecutionError):
+        finish(session, actor, "ask", task_data={"value": 100})
+    session.commit()
+    with connected(Recorder(fail=False)):
+        api.execute_command(
+            session, api.RetryProcessInstanceCommand(actor[0], instance.id, actor[1])
+        )
+
+    assert unsaved == [True]
+
+
 def test_script_change_after_a_loop_survives(session, actor) -> None:
     loop = (
         '<userTask id="ask" name="ask"><standardLoopCharacteristics loopMaximum="2"/>'
