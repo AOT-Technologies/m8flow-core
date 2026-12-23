@@ -130,6 +130,35 @@ def add_decision_sources(
         documents_by_id[decision_id] = xml
 
 
+def add_single_dmn(parser: Any, dmn_xml: bytes, *, filename: str) -> None:
+    """Load a whole DMN document the single-DMN way, without replacing sources.
+
+    Spiff's ``add_dmn_str`` silently replaces a decision id that is already
+    registered. A decision registered by :func:`add_decision_sources`, for
+    example by a call-activity child, must not be replaced by a different
+    document; the same document is allowed.
+    """
+    registered = registered_decision_ids(parser)
+    before = {
+        decision_id: parser.dmn_parsers.get(decision_id) for decision_id in registered
+    }
+    parser.add_dmn_str(dmn_xml, filename=filename)
+    documents_by_id: dict[str, bytes] = getattr(
+        parser, _REGISTERED_DOCUMENTS_ATTRIBUTE, {}
+    )
+    replaced = sorted(
+        decision_id
+        for decision_id, dmn_parser in before.items()
+        if parser.dmn_parsers.get(decision_id) is not dmn_parser
+        and documents_by_id.get(decision_id) != dmn_xml
+    )
+    if replaced:
+        raise DecisionResolutionError(
+            f"Decision id {', '.join(repr(r) for r in replaced)} in {filename} is "
+            "defined more than once"
+        )
+
+
 def require_called_decisions(
     parser: Any, called: frozenset[str] | set[str], *, context: str
 ) -> None:
@@ -192,6 +221,7 @@ def _in_file(file_name: str | None) -> str:
 __all__ = [
     "SingleDecisionDmnParser",
     "add_decision_sources",
+    "add_single_dmn",
     "registered_decision_ids",
     "require_called_decisions",
 ]

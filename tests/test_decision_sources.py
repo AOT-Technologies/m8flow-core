@@ -23,7 +23,7 @@ from m8flow_core import api
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
-from m8flow_core.services.decision_parser import add_decision_sources
+from m8flow_core.services.decision_parser import add_decision_sources, add_single_dmn
 from m8flow_core.services.workflow_engine import (
     _WORKFLOW_SERIALIZER,
     _build_workflow,
@@ -35,6 +35,9 @@ FIXTURES = Path(__file__).with_name("fixtures") / "decisions"
 DISCOUNT_DMN = (FIXTURES / "discount.dmn").read_text(encoding="utf-8")
 RISK_DMN = (FIXTURES / "risk.dmn").read_text(encoding="utf-8")
 BOTH_DMN = (FIXTURES / "order-rules.dmn").read_text(encoding="utf-8")
+# The same decision id as RISK_DMN, in a different document. The single-DMN path
+# registers only a document's first decision, so this one must start with it.
+OTHER_RISK_DMN = RISK_DMN.replace('name="Order risk"', 'name="Other order risk"')
 
 PROCESS_ID = "order_rules"
 SPIFF_NS = "http://spiffworkflow.org/bpmn/schema/1.0/core"
@@ -570,6 +573,53 @@ def test_parent_and_child_can_share_a_decision_from_the_same_document() -> None:
 def test_same_decision_id_from_a_different_document_fails_clearly() -> None:
     with pytest.raises(api.DecisionResolutionError, match="more than once"):
         _parent_and_child_sharing_risk(BOTH_DMN)
+
+
+def _parent_dmn_and_child_sources(parent_dmn: str):
+    return _build_workflow(
+        bpmn_xml=_parent_bpmn(parent_decision="dmn2_risk"),
+        dmn_xml=parent_dmn,
+        bpmn_process_id="parent",
+        call_activity_resolver=lambda _c: api.CallActivityDefinition(
+            CHILD_ID,
+            CHILD_BPMN,
+            decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)},
+        ),
+        call_activity_context=_call_context(),
+    )
+
+
+def test_parent_single_dmn_cannot_replace_a_child_source() -> None:
+    """The parent's DMN loads after the child's sources; it must not replace them."""
+    with pytest.raises(
+        api.DecisionResolutionError, match="'dmn2_risk'.*more than once"
+    ):
+        _parent_dmn_and_child_sources(OTHER_RISK_DMN)
+
+
+def test_parent_single_dmn_may_repeat_the_child_source_document() -> None:
+    workflow = _parent_dmn_and_child_sources(RISK_DMN)
+    workflow.do_engine_steps()
+    assert workflow.completed
+    assert workflow.last_task.data["risk_level"] == "high"
+
+
+def test_single_dmn_cannot_replace_a_registered_source() -> None:
+    """Covers a later child's dmn_xml too, which loads through the same function."""
+    parser = _RuntimeSpiffBpmnParser(validator=None, use_noop_dmn_engine=False)
+    add_decision_sources(
+        parser, {"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)}
+    )
+    with pytest.raises(api.DecisionResolutionError, match="more than once"):
+        add_single_dmn(parser, OTHER_RISK_DMN.encode("utf-8"), filename="child.dmn")
+
+
+def test_single_dmns_still_replace_each_other_as_before() -> None:
+    """Without decision sources, the single-DMN path is unchanged."""
+    parser = _RuntimeSpiffBpmnParser(validator=None, use_noop_dmn_engine=False)
+    add_single_dmn(parser, RISK_DMN.encode("utf-8"), filename="a.dmn")
+    add_single_dmn(parser, BOTH_DMN.encode("utf-8"), filename="b.dmn")
+    assert "dmn2_risk" in parser.dmn_parsers
 
 
 # ------------------------------------------------------- import, start, resolver

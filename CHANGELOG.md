@@ -60,7 +60,10 @@ and what each version part means.
   two different documents), chained (DRD) and non-table decisions fail with
   the new `DecisionResolutionError`, as does a build of a definition imported
   with decision sources when no resolver supplies them. An import without
-  `decision_sources` asks the active resolver, and validates what it returns. Without decision sources, every definition runs
+  `decision_sources` asks the active resolver, and validates what it returns.
+  A single `dmn_xml` document can't replace a decision that a call-activity
+  child or parent registered from decision sources; that fails with
+  `DecisionResolutionError` too. Without decision sources, every definition runs
   exactly as before, including the single `source_dmn_xml` document and the
   no-op engine when a definition has no DMN.
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited

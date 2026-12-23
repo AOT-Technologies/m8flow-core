@@ -84,6 +84,7 @@ from m8flow_core.services.data_stores import (
 )
 from m8flow_core.services.decision_parser import (
     add_decision_sources,
+    add_single_dmn,
     registered_decision_ids,
     require_called_decisions,
 )
@@ -543,7 +544,8 @@ def _build_workflow(
             context="runtime workflow",
         )
     elif dmn_xml is not None:
-        parser.add_dmn_str(
+        add_single_dmn(
+            parser,
             _coerce_xml_bytes(dmn_xml),
             filename="runtime-workflow.dmn",
         )
@@ -813,7 +815,8 @@ def _load_called_process_definitions(
                             context=f"called process {called_element!r}",
                         )
                     elif definition.dmn_xml is not None:
-                        parser.add_dmn_str(
+                        add_single_dmn(
+                            parser,
                             _coerce_xml_bytes(definition.dmn_xml),
                             filename=f"called-process-{called_element}.dmn",
                         )
