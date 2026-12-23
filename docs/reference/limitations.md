@@ -34,9 +34,12 @@ process model, and key. A caller is required when a key is supplied and should
 remain stable across client replacement. A repeated request in that scope with
 the same digest returns the stored instance. `execution_started_at`
 marks when workflow execution may have begun. If it is set while workflow state
-is missing, core returns the instance without running it again; hosts should
-surface this state for recovery or investigation. Core does not determine
-whether an external step completed before a crash.
+is missing, the start can still be initializing or may have been interrupted.
+The instance may still have status `not_started`. Core returns it without
+running the workflow again; hosts should surface the start as pending or
+indeterminate, then investigate before recovery. Core does not determine
+whether an external step completed before a crash and has no automatic recovery
+command for this state.
 
 Signal, message, compensation, and multi-participant collaboration starts keep
 their instance and workflow work in the caller's transaction. If that

@@ -387,10 +387,15 @@ not that external calls run only once.
 For an interrupted keyed start, inspect the returned instance's
 `execution_started_at` and `workflow_state_json`. A non-null
 `execution_started_at` with no workflow state means execution was claimed but
-its state was not saved. Reusing the key returns that instance without running
-the workflow again. Core resumes a missing workflow state only when the
-instance status is `not_started`; suspended and other statuses remain unchanged.
-Core has no automatic recovery command for this state; the host must investigate
+its state was not saved. During a concurrent start, this can also mean that the
+winning request is still initializing. The instance may still have status
+`not_started`; callers should treat this marker-and-no-state combination as
+pending or indeterminate, not as proof that the start failed. Reusing the key
+returns that instance without running the workflow again. Core resumes a
+missing workflow state only when the instance status is `not_started` and the
+execution marker is unset; suspended and other statuses remain unchanged. Core
+has no automatic recovery command for a claimed start without saved state. The
+host must first determine whether execution is still active and investigate
 possible external effects before deciding how to proceed.
 
 `start_input` is stored as JSON on the process instance and reaches workflow
