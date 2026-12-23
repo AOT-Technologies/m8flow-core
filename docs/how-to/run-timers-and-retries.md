@@ -99,7 +99,7 @@ pollers. Use the same poll loop for modeled messages.
 
 The sender's transaction stores each message as a `collaboration_message`
 job. Delivery starts the modeled participant or resumes the unique waiting
-instance with the same tenant, deployment version, target event, and
+instance with the same tenant, process definition, target event, and
 correlation key. A job with no match or multiple matches stays queued for
 another attempt after five seconds. Its `payload_json.delivery_status` is
 `waiting_for_recipient` or `ambiguous_recipient`.

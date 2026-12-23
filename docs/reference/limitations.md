@@ -150,9 +150,11 @@ Missing:
 ## Messaging and correlation
 
 The library supports direct modeled Message Flows between top-level Message
-Events in executable pools of the same collaboration version. Delivery uses
-the scheduler. Intermediate catches use the shared collaboration group key
-and can refine recipient selection with modeled BPMN correlation properties.
+Events in executable pools of the same collaboration definition. Delivery uses
+the scheduler and each participant's stored workflow state. A DMN-only snapshot
+difference does not prevent participants from exchanging messages. Intermediate
+catches use the shared collaboration group key and can refine recipient
+selection with modeled BPMN correlation properties.
 
 The library supports tenant-scoped BPMN signal publication. Hosts run one
 signal delivery loop per tenant; multi-worker signal delivery and external

@@ -139,10 +139,13 @@ declaration contains one `messagePath`. Local qualified references resolve in
 their XML namespace scope.
 
 The shared `collaboration_correlation_key` is a grouping boundary. Modeled
-internal messages first select the same tenant, deployment, BPMN version,
-process, destination and group, then compare the incoming property values with
-the receiving task's bindings. A missing or ambiguous recipient keeps the job
-pending. An unkeyed receiver retains the existing group-and-route behavior.
+internal messages first select the same tenant, definition, process,
+destination and group, then compare the incoming property values with the
+receiving task's bindings. The participant's stored workflow state determines
+which catch is waiting; participants can exchange messages when their stored
+snapshots differ only in DMN content. A missing or ambiguous recipient keeps
+the job pending. An unkeyed receiver retains the existing group-and-route
+behavior.
 An exclusive event-based gateway can receive these messages through a modeled
 Message Flow. The scheduler applies the bindings to the gateway's waiting
 activation, and that activation is eligible only while its race is unresolved.
