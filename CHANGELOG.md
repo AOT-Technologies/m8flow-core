@@ -49,6 +49,17 @@ and what each version part means.
   holds. Owners release their tasks before reassignment, supervisors take over
   before completion, and conflicting claims raise `InvalidStateError`.
 
+- Business Rule Tasks can use decisions from several DMN documents, and from
+  documents that hold several decisions. A host passes `decision_sources`
+  (decision id to `DecisionSource`) to `ImportBpmnProcessDefinitionCommand`, and
+  installs a `DecisionSourceResolver` (`set_default_decision_source_resolver` or
+  `decision_source_resolver_scope`) that supplies the same sources whenever core
+  builds a workflow from the stored definition. `CallActivityDefinition` gains
+  an optional `decision_sources` field for called processes. Missing,
+  duplicate, chained (DRD) and non-table decisions fail with the new
+  `DecisionResolutionError`. Without decision sources, every definition runs
+  exactly as before, including the single `source_dmn_xml` document and the
+  no-op engine when a definition has no DMN.
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
   instance, plus `GetTaskRetryAvailabilityQuery` for authorization-aware
@@ -79,6 +90,11 @@ and what each version part means.
   [Start processes when a condition becomes true](docs/how-to/start-processes-on-conditions.md).
 
 ### Fixed
+
+- A Business Rule Task whose `calledDecisionId` has surrounding whitespace, for
+  example from a pretty-printed BPMN file, now finds its decision. Before, it
+  failed to start with "No DMN Diagram available" naming a decision that the
+  DMN does define.
 
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.

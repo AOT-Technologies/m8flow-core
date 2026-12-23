@@ -233,6 +233,26 @@ ORM models directly:
 - [BPMN support](bpmn-support.md)
 - [Public API reference](api.md)
 
+## DMN decisions
+
+Covered: decision tables from one DMN document per definition, or from any
+number of documents and decisions through [decision sources](api.md#decision-sources).
+
+Missing:
+
+- **Decision requirement graphs (DRDs)**, literal-expression decisions and
+  business knowledge models. Each decision must be a standalone decision table.
+- **FEEL.** Input and output cells are Python expressions evaluated by the
+  SpiffWorkflow script engine.
+- **Hit policies other than `UNIQUE` and `COLLECT`.** Other policies behave as
+  "first match"; `COLLECT` has no aggregation.
+- **Decision versions on running instances.** Decision tables are copied into
+  the instance state at start, so changing a decision affects only instances
+  started afterwards. `task_definition.properties_json.decision_table` shows the
+  table from the most recent sync for that definition; when instances of one
+  definition use different decision sources, the host must record which
+  version each instance used.
+
 ## Compensation recovery boundary
 
 Restart skips committed handler completions. Compensation does not independently

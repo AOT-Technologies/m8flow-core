@@ -112,6 +112,7 @@ EXPECTED_COMMAND_FIELDS = {
         "created_at",
         "updated_at",
         "activate_signal_starts",
+        "decision_sources",
     ],
     InitializeProcessInstanceFromDefinitionCommand: [
         "tenant_id",

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" xmlns:dmndi="https://www.omg.org/spec/DMN/20191111/DMNDI/" xmlns:dc="http://www.omg.org/spec/DMN/20180521/DC/" id="Definitions_dmn2_discount" name="Order discount" namespace="http://m8flow.org/dmn-testing">
+  <decision id="dmn2_discount" name="Order discount">
+    <decisionTable id="DecisionTable_dmn2_discount" hitPolicy="FIRST">
+      <input id="in_customer" label="Customer type"><inputExpression id="in_customer_expr" typeRef="string"><text>customer_type</text></inputExpression></input><input id="in_amount" label="Order amount"><inputExpression id="in_amount_expr" typeRef="number"><text>amount</text></inputExpression></input>
+      <output id="out_discount" label="Discount %" name="discount_percent" typeRef="integer" />
+      <rule id="Rule_dmn2_discount_1"><description>gold, 1000 or more: 15%</description><inputEntry id="R1_in1"><text>"gold"</text></inputEntry><inputEntry id="R1_in2"><text>&gt;= 1000</text></inputEntry><outputEntry id="R1_out1"><text>15</text></outputEntry></rule>
+      <rule id="Rule_dmn2_discount_2"><description>gold, below 1000: 10%</description><inputEntry id="R2_in1"><text>"gold"</text></inputEntry><inputEntry id="R2_in2"><text></text></inputEntry><outputEntry id="R2_out1"><text>10</text></outputEntry></rule>
+      <rule id="Rule_dmn2_discount_3"><description>regular, 5000 or more: 5%</description><inputEntry id="R3_in1"><text>"regular"</text></inputEntry><inputEntry id="R3_in2"><text>&gt;= 5000</text></inputEntry><outputEntry id="R3_out1"><text>5</text></outputEntry></rule>
+      <rule id="Rule_dmn2_discount_4"><description>everything else: no discount</description><inputEntry id="R4_in1"><text></text></inputEntry><inputEntry id="R4_in2"><text></text></inputEntry><outputEntry id="R4_out1"><text>0</text></outputEntry></rule>
+    </decisionTable>
+  </decision>
+  <dmndi:DMNDI><dmndi:DMNDiagram><dmndi:DMNShape dmnElementRef="dmn2_discount"><dc:Bounds height="80" width="180" x="160" y="100" /></dmndi:DMNShape></dmndi:DMNDiagram></dmndi:DMNDI>
+</definitions>

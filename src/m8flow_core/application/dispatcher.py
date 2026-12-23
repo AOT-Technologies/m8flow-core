@@ -222,6 +222,7 @@ def execute_command(
                 created_at=command.created_at,
                 updated_at=command.updated_at,
                 activate_signal_starts=command.activate_signal_starts,
+                decision_sources=command.decision_sources,
             )
         if isinstance(command, InitializeProcessInstanceFromDefinitionCommand):
             return initialize_process_instance_from_definition(

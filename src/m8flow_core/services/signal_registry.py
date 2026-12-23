@@ -20,7 +20,7 @@ from uuid import uuid4
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from m8flow_core.errors import NotFoundError, ValidationError
+from m8flow_core.errors import DecisionResolutionError, NotFoundError, ValidationError
 from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.signals import (
@@ -30,6 +30,7 @@ from m8flow_core.models.signals import (
     SignalStartProgressModel,
     SignalSubscriptionModel,
 )
+from m8flow_core.services.decision_sources import decision_sources_for_definition
 from m8flow_core.services.signal_runtime import (
     RuntimeSignalDefinition,
     _runtime_signal_definitions,
@@ -167,6 +168,7 @@ def validate_signal_source(
     process_id: str | None = None,
     *,
     collaboration: Mapping[str, Any] | None = None,
+    decision_sources: Mapping[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]] | None:
     """Validate signal references and names before definition rows are written."""
     from defusedxml import ElementTree
@@ -186,7 +188,10 @@ def validate_signal_source(
             dmn_xml=dmn_xml,
             bpmn_process_id=process_id,
             collaboration=collaboration,
+            decision_sources=decision_sources,
         )
+    except DecisionResolutionError:
+        raise
     except Exception as exc:
         raise ValidationError(f"Signal BPMN definition is invalid: {exc}") from exc
     if collaboration and any(
@@ -236,6 +241,7 @@ def _register_definition_starts(
         source,
         definition.source_dmn_xml,
         definition.bpmn_identifier,
+        decision_sources=decision_sources_for_definition(definition),
     )
     if parsed is None:
         return
@@ -735,6 +741,7 @@ def bind_signal_runtime(
                 dmn_xml=definition.source_dmn_xml,
                 bpmn_process_id=workflow.spec.name,
                 collaboration=definition.collaboration_metadata,
+                decision_sources=decision_sources_for_definition(definition),
             )
             definitions = {
                 (spec.name, task_spec.name): task_spec.event_definition

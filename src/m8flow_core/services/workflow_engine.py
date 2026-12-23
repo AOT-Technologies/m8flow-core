@@ -42,6 +42,7 @@ from sqlalchemy.orm import Session
 
 from m8flow_core.errors import (
     CallActivityResolutionError,
+    DecisionResolutionError,
     ServiceTaskExecutionError,
     ValidationError,
 )
@@ -80,6 +81,15 @@ from m8flow_core.services.cron_timers import (
 from m8flow_core.services.data_stores import (
     PersistentDataStore,
     bind_data_store_specs,
+)
+from m8flow_core.services.decision_parser import (
+    add_decision_sources,
+    registered_decision_ids,
+    require_called_decisions,
+)
+from m8flow_core.services.decision_sources import (
+    DecisionSource,
+    called_decision_ids,
 )
 from m8flow_core.services.error_escalation_runtime import (
     install_scoped_error_escalation_throw,
@@ -216,7 +226,12 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         return spec
 
     def get_engine(self, decision_ref: str, node: object) -> Any:
-        if not self._use_noop_dmn_engine:
+        # A pretty-printed calledDecisionId carries surrounding whitespace that
+        # Spiff keeps; called_decision_ids() and the host both strip it.
+        decision_ref = decision_ref.strip()
+        if not self._use_noop_dmn_engine or decision_ref in registered_decision_ids(
+            self
+        ):
             return super().get_engine(decision_ref, node)
         return _NoopDMNEngine(decision_ref)
 
@@ -269,17 +284,20 @@ def _parse_signal_specs(
     dmn_xml: str | bytes | None,
     bpmn_process_id: str | None,
     collaboration: Mapping[str, Any] | None = None,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Discover signal event specs without constructing an executable workflow."""
     parser = _SignalMetadataBpmnParser(
         validator=None,
-        use_noop_dmn_engine=dmn_xml is None,
+        use_noop_dmn_engine=dmn_xml is None and decision_sources is None,
         manage_external_messages=collaboration is None,
     )
     selected_process_id = _add_bpmn_and_select_process(
         parser, _coerce_xml_bytes(bpmn_xml), bpmn_process_id, collaboration
     )
-    if dmn_xml is not None:
+    if decision_sources is not None:
+        add_decision_sources(parser, decision_sources)
+    elif dmn_xml is not None:
         parser.add_dmn_str(_coerce_xml_bytes(dmn_xml), filename="runtime-workflow.dmn")
     spec = parser.get_spec(selected_process_id)
     subprocess_specs = {
@@ -497,10 +515,13 @@ def _build_workflow(
     call_activity_resolver: CallActivityResolver | None = None,
     call_activity_context: CallActivityContext | None = None,
     collaboration: Mapping[str, Any] | None = None,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
 ) -> BpmnWorkflow:
+    # With decision sources the stored single DMN is not loaded and every
+    # Business Rule Task gets a real engine; without them nothing changes.
     parser = _RuntimeSpiffBpmnParser(
         validator=None,
-        use_noop_dmn_engine=dmn_xml is None,
+        use_noop_dmn_engine=dmn_xml is None and decision_sources is None,
         manage_external_messages=collaboration is None,
     )
     source = _coerce_xml_bytes(bpmn_xml)
@@ -514,7 +535,14 @@ def _build_workflow(
         resolver=call_activity_resolver,
         context=call_activity_context,
     )
-    if dmn_xml is not None:
+    if decision_sources is not None:
+        add_decision_sources(parser, decision_sources)
+        require_called_decisions(
+            parser,
+            called_decision_ids(source),
+            context="runtime workflow",
+        )
+    elif dmn_xml is not None:
         parser.add_dmn_str(
             _coerce_xml_bytes(dmn_xml),
             filename="runtime-workflow.dmn",
@@ -777,12 +805,19 @@ def _load_called_process_definitions(
                             f"Resolved BPMN does not contain executable process "
                             f"{definition.process_id!r}"
                         )
-                    if definition.dmn_xml is not None:
+                    if definition.decision_sources is not None:
+                        add_decision_sources(parser, definition.decision_sources)
+                        require_called_decisions(
+                            parser,
+                            called_decision_ids(definition.bpmn_xml),
+                            context=f"called process {called_element!r}",
+                        )
+                    elif definition.dmn_xml is not None:
                         parser.add_dmn_str(
                             _coerce_xml_bytes(definition.dmn_xml),
                             filename=f"called-process-{called_element}.dmn",
                         )
-                except CallActivityResolutionError:
+                except (CallActivityResolutionError, DecisionResolutionError):
                     raise
                 except Exception as exc:
                     raise CallActivityResolutionError(

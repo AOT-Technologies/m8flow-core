@@ -107,6 +107,11 @@ from m8flow_core.services.compensation_runtime import (
     runtime_tasks,
 )
 from m8flow_core.services.data_stores import has_data_stores, refresh_data_store_task
+from m8flow_core.services.decision_parser import add_decision_sources
+from m8flow_core.services.decision_sources import (
+    DecisionSource,
+    decision_sources_for_definition,
+)
 from m8flow_core.services.event_subprocess_runtime import (
     advance_event_subprocesses,
     pending_timer,
@@ -213,6 +218,7 @@ def initialize_process_instance_workflow(
     bpmn_process_id: str | None = None,
     started_at: datetime | None = None,
     call_activity_resolver: CallActivityResolver | None = None,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
 ) -> ProcessInstanceModel:
     process_instance = _load_process_instance(
         session,
@@ -233,6 +239,7 @@ def initialize_process_instance_workflow(
     workflow = _build_workflow(
         bpmn_xml=bpmn_xml,
         dmn_xml=dmn_xml,
+        decision_sources=decision_sources,
         bpmn_process_id=bpmn_process_id,
         data_store_session=session,
         service_task_context=_service_task_execution_context(
@@ -392,6 +399,7 @@ def initialize_process_instance_from_definition(
         bpmn_process_id=selected_process_id,
         started_at=started_at,
         call_activity_resolver=call_activity_resolver,
+        decision_sources=decision_sources_for_definition(process_definition),
     )
 
 
@@ -449,6 +457,7 @@ def _initialize_process_instance_from_timer_start_definition(
     workflow = _build_workflow(
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
+        decision_sources=decision_sources_for_definition(process_definition),
         bpmn_process_id=selected_process_id,
         data_store_session=session,
         service_task_context=_service_task_execution_context(
@@ -612,6 +621,7 @@ def _start_collaboration_participant(
     workflow = _build_workflow(
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
+        decision_sources=decision_sources_for_definition(process_definition),
         bpmn_process_id=selected_process_id,
         data_store_session=session,
         service_task_context=_service_task_execution_context(
@@ -974,6 +984,7 @@ def _initialize_process_instance_from_conditional_start(
     workflow = _build_workflow(
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
+        decision_sources=decision_sources_for_definition(process_definition),
         bpmn_process_id=selected_process_id,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
@@ -3454,12 +3465,15 @@ def _collect_timer_start_payloads_for_definition(
         return []
 
     collaboration = process_definition.collaboration_metadata
+    decision_sources = decision_sources_for_definition(process_definition)
     if collaboration is not None:
         parser = _RuntimeSpiffBpmnParser(validator=None)
         parser.add_bpmn_str(
             collaboration_parser_source(_coerce_xml_bytes(source_bpmn_xml))
         )
-        if process_definition.source_dmn_xml is not None:
+        if decision_sources is not None:
+            add_decision_sources(parser, decision_sources)
+        elif process_definition.source_dmn_xml is not None:
             parser.add_dmn_str(_coerce_xml_bytes(process_definition.source_dmn_xml))
         payloads: list[dict[str, Any]] = []
         for process_id in collaboration["executable_process_ids"]:
@@ -3486,6 +3500,7 @@ def _collect_timer_start_payloads_for_definition(
     workflow = _build_workflow(
         bpmn_xml=source_bpmn_xml,
         dmn_xml=process_definition.source_dmn_xml,
+        decision_sources=decision_sources,
         bpmn_process_id=None,
     )
     # Inspect top-level timer starts without executing any start path. This

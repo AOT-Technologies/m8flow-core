@@ -1,0 +1,705 @@
+#
+# SPDX-FileCopyrightText: 2026 AOT Technologies
+# SPDX-License-Identifier: Apache-2.0
+#
+
+"""Business Rule Tasks fed by several DMN documents (decision sources)."""
+
+from __future__ import annotations
+
+import ast
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
+from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
+from SpiffWorkflow.spiff.serializer.config import SPIFF_CONFIG
+from SpiffWorkflow.util.task import TaskState
+from sqlalchemy.orm import Session
+
+from m8flow_core import api
+from m8flow_core.models.tenant import M8flowTenantModel
+from m8flow_core.models.user import UserModel
+from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
+from m8flow_core.services.decision_parser import add_decision_sources
+from m8flow_core.services.workflow_engine import (
+    _WORKFLOW_SERIALIZER,
+    _build_workflow,
+    _restore_workflow,
+    _RuntimeSpiffBpmnParser,
+)
+
+FIXTURES = Path(__file__).with_name("fixtures") / "decisions"
+DISCOUNT_DMN = (FIXTURES / "discount.dmn").read_text(encoding="utf-8")
+RISK_DMN = (FIXTURES / "risk.dmn").read_text(encoding="utf-8")
+BOTH_DMN = (FIXTURES / "order-rules.dmn").read_text(encoding="utf-8")
+
+PROCESS_ID = "order_rules"
+SPIFF_NS = "http://spiffworkflow.org/bpmn/schema/1.0/core"
+
+
+def _brt(task_id: str, decision_id: str) -> str:
+    return (
+        f'<bpmn:businessRuleTask id="{task_id}"><bpmn:extensionElements>'
+        f"<spiffworkflow:calledDecisionId>{decision_id}"
+        "</spiffworkflow:calledDecisionId></bpmn:extensionElements>"
+        "</bpmn:businessRuleTask>"
+    )
+
+
+def _flow(source: str, target: str) -> str:
+    return (
+        f'<bpmn:sequenceFlow id="f_{source}_{target}" '
+        f'sourceRef="{source}" targetRef="{target}"/>'
+    )
+
+
+def order_bpmn(
+    *,
+    amount: int = 1500,
+    customer_type: str = "gold",
+    decisions: tuple[str, ...] = ("dmn2_discount", "dmn2_risk"),
+    wait_first: bool = False,
+    signal: bool = False,
+    timer_start: bool = False,
+    process_id: str = PROCESS_ID,
+) -> str:
+    """start -> set order -> [wait] -> one BRT per decision -> [signal] -> end."""
+    start = (
+        '<bpmn:startEvent id="start"><bpmn:timerEventDefinition>'
+        '<bpmn:timeCycle xsi:type="bpmn:tFormalExpression">"R/PT24H"'
+        "</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:startEvent>"
+        if timer_start
+        else '<bpmn:startEvent id="start"/>'
+    )
+    nodes = [start]
+    chain = ["start", "set_order"]
+    nodes.append(
+        '<bpmn:scriptTask id="set_order"><bpmn:script>'
+        f"amount = {amount}\ncustomer_type = {customer_type!r}"
+        "</bpmn:script></bpmn:scriptTask>"
+    )
+    if wait_first:
+        nodes.append('<bpmn:userTask id="wait"/>')
+        chain.append("wait")
+    for index, decision_id in enumerate(decisions):
+        nodes.append(_brt(f"decide_{index}", decision_id))
+        chain.append(f"decide_{index}")
+    if signal:
+        nodes.append(
+            '<bpmn:intermediateThrowEvent id="notify">'
+            '<bpmn:signalEventDefinition signalRef="sig"/>'
+            "</bpmn:intermediateThrowEvent>"
+        )
+        chain.append("notify")
+    nodes.append('<bpmn:endEvent id="end"/>')
+    chain.append("end")
+    flows = "".join(_flow(a, b) for a, b in zip(chain, chain[1:], strict=False))
+    signal_decl = '<bpmn:signal id="sig" name="order_decided"/>' if signal else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"'
+        f' xmlns:spiffworkflow="{SPIFF_NS}"'
+        ' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="defs">'
+        f'{signal_decl}<bpmn:process id="{process_id}" isExecutable="true">'
+        f"{''.join(nodes)}{flows}</bpmn:process></bpmn:definitions>"
+    )
+
+
+def two_file_sources() -> dict[str, api.DecisionSource]:
+    return {
+        "dmn2_discount": api.DecisionSource(
+            "dmn2_discount", DISCOUNT_DMN, file_name="discount.dmn"
+        ),
+        "dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN, file_name="risk.dmn"),
+    }
+
+
+def one_file_sources() -> dict[str, api.DecisionSource]:
+    return {
+        decision_id: api.DecisionSource(
+            decision_id, BOTH_DMN, file_name="order-rules.dmn"
+        )
+        for decision_id in ("dmn2_discount", "dmn2_risk")
+    }
+
+
+def _seed(session: Session) -> tuple[M8flowTenantModel, UserModel]:
+    tenant = M8flowTenantModel(id="dmn-tenant", name="DMN", slug="dmn-tenant")
+    user = UserModel(
+        username="rules",
+        email="rules@example.com",
+        service="http://localhost/realms/dmn-tenant",
+        service_id="rules",
+        display_name="Rules",
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+    session.add_all([tenant, user])
+    session.flush()
+    ensure_v1_role(
+        session, tenant_id=tenant.id, role_name=ROLE_ADMIN, user_ids=[user.id]
+    )
+    return tenant, user
+
+
+def _import(session, tenant, user, bpmn, **kwargs):
+    return api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="rules/order-rules",
+            user_id=user.id,
+            source_bpmn_xml=bpmn,
+            bpmn_version_control_type="m8flow_release",
+            bpmn_version_control_identifier="1:1",
+            **kwargs,
+        ),
+    )
+
+
+def _start(session, tenant, user, definition, **kwargs):
+    return api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            **kwargs,
+        ),
+    )
+
+
+def _data(instance) -> dict:
+    return json.loads(instance.workflow_state_json)["data"]
+
+
+def _forget_import_sources(definition) -> None:
+    """Make later builds rely on the resolver, as in a new request."""
+    api_attr = "_m8f_import_decision_sources"
+    if hasattr(definition, api_attr):
+        delattr(definition, api_attr)
+
+
+# --------------------------------------------------------------------- engine
+
+
+@pytest.mark.parametrize(
+    "sources", [two_file_sources, one_file_sources], ids=["two-files", "one-file"]
+)
+@pytest.mark.parametrize(
+    ("amount", "customer_type", "expected"),
+    [
+        (1500, "gold", (15, "low", False)),
+        (2500, "new", (0, "medium", True)),
+        (12000, "regular", (5, "high", True)),
+    ],
+)
+def test_build_runs_every_decision(sources, amount, customer_type, expected) -> None:
+    workflow = _build_workflow(
+        bpmn_xml=order_bpmn(amount=amount, customer_type=customer_type),
+        dmn_xml=None,
+        bpmn_process_id=PROCESS_ID,
+        decision_sources=sources(),
+    )
+    workflow.do_engine_steps()
+    assert workflow.completed
+    data = workflow.last_task.data
+    assert (data["discount_percent"], data["risk_level"], data["needs_review"]) == (
+        expected
+    )
+
+
+def test_stock_single_dmn_path_is_unchanged_and_still_fails() -> None:
+    """Without sources the old single-document path runs exactly as before."""
+    with pytest.raises(Exception, match='No DMN Diagram available with id "dmn2_risk"'):
+        _build_workflow(
+            bpmn_xml=order_bpmn(),
+            dmn_xml=DISCOUNT_DMN,
+            bpmn_process_id=PROCESS_ID,
+        )
+    # No DMN and no sources keeps the no-op engine: decisions are skipped.
+    workflow = _build_workflow(
+        bpmn_xml=order_bpmn(), dmn_xml=None, bpmn_process_id=PROCESS_ID
+    )
+    workflow.do_engine_steps()
+    assert workflow.completed
+    assert "discount_percent" not in workflow.last_task.data
+
+
+def test_sources_replace_the_stored_single_dmn() -> None:
+    """The stored DMN is not loaded on the new path, so it can't clash."""
+    workflow = _build_workflow(
+        bpmn_xml=order_bpmn(),
+        dmn_xml=DISCOUNT_DMN,
+        bpmn_process_id=PROCESS_ID,
+        decision_sources=two_file_sources(),
+    )
+    workflow.do_engine_steps()
+    assert workflow.last_task.data["risk_level"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("sources", "message"),
+    [
+        (
+            lambda: {
+                "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+            },
+            "No decision source for 'dmn2_risk'",
+        ),
+        (
+            lambda: {"dmn2_risk": api.DecisionSource("dmn2_risk", DISCOUNT_DMN)},
+            "Decision 'dmn2_risk' is not defined",
+        ),
+        (
+            lambda: {"other": api.DecisionSource("dmn2_risk", RISK_DMN)},
+            "does not match its decision_id",
+        ),
+    ],
+    ids=["missing-called-decision", "decision-not-in-document", "key-mismatch"],
+)
+def test_bad_sources_fail_clearly(sources, message) -> None:
+    with pytest.raises(api.DecisionResolutionError, match=message):
+        _build_workflow(
+            bpmn_xml=order_bpmn(),
+            dmn_xml=None,
+            bpmn_process_id=PROCESS_ID,
+            decision_sources=sources(),
+        )
+
+
+def _dmn(decision_body: str, decision_id: str = "lit") -> str:
+    return (
+        '<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" '
+        'id="d" name="d" namespace="x">'
+        f'<decision id="{decision_id}" name="{decision_id}">{decision_body}'
+        "</decision></definitions>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("<literalExpression><text>1</text></literalExpression>", "not a decision"),
+        (
+            '<informationRequirement id="ir"><requiredDecision href="#x"/>'
+            '</informationRequirement><decisionTable id="t"/>',
+            "depends on other decisions",
+        ),
+    ],
+    ids=["literal-expression", "drd"],
+)
+def test_unsupported_decisions_are_rejected(body, message) -> None:
+    parser = _RuntimeSpiffBpmnParser(validator=None)
+    with pytest.raises(api.DecisionResolutionError, match=message):
+        add_decision_sources(parser, {"lit": api.DecisionSource("lit", _dmn(body))})
+
+
+def test_duplicate_decision_id_is_rejected() -> None:
+    parser = _RuntimeSpiffBpmnParser(validator=None)
+    add_decision_sources(
+        parser, {"dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)}
+    )
+    with pytest.raises(api.DecisionResolutionError, match="more than once"):
+        add_decision_sources(
+            parser,
+            {"dmn2_discount": api.DecisionSource("dmn2_discount", BOTH_DMN)},
+        )
+
+
+def test_state_restores_with_stock_spiff_and_core_serializers() -> None:
+    """Embedded tables: both restores evaluate every decision after the wait."""
+    parser = _RuntimeSpiffBpmnParser(validator=None, use_noop_dmn_engine=False)
+    parser.add_bpmn_str(order_bpmn(wait_first=True).encode())
+    add_decision_sources(parser, one_file_sources())
+    stock = BpmnWorkflowSerializer(BpmnWorkflowSerializer.configure(SPIFF_CONFIG))
+    workflow = BpmnWorkflow(parser.get_spec(PROCESS_ID))
+    workflow.do_engine_steps()
+    state = stock.serialize_json(workflow)
+    assert "DecisionTable_dmn2_discount" in state
+    assert "DecisionTable_dmn2_risk" in state
+    assert '"typename": "BusinessRuleTask"' in state
+
+    restored = stock.deserialize_json(state)
+    _complete_wait(restored)
+    assert restored.last_task.data["risk_level"] == "low"
+
+    core_workflow = _build_workflow(
+        bpmn_xml=order_bpmn(wait_first=True, amount=2500, customer_type="new"),
+        dmn_xml=None,
+        bpmn_process_id=PROCESS_ID,
+        decision_sources=two_file_sources(),
+    )
+    core_workflow.do_engine_steps()
+    restored = _restore_workflow(_WORKFLOW_SERIALIZER.serialize_json(core_workflow))
+    _complete_wait(restored)
+    assert restored.last_task.data["risk_level"] == "medium"
+
+
+def _complete_wait(workflow) -> None:
+    for task in workflow.get_tasks(state=TaskState.READY):
+        if task.task_spec.bpmn_id == "wait":
+            task.run()
+    workflow.do_engine_steps()
+    assert workflow.completed
+
+
+# ---------------------------------------------------------- embedded subprocess
+
+SUB_PROCESS_ID = "order_in_subprocess"
+
+
+def subprocess_bpmn(*, wait_first: bool = False, amount: int = 1500) -> str:
+    """set order -> subProcess[ [wait] -> discount BRT -> subProcess[ risk BRT ] ]."""
+    wait = '<bpmn:userTask id="wait"/>' if wait_first else ""
+    waits = ["wait"] if wait_first else []
+    sub_chain = ["sub_start", *waits, "decide_discount", "inner", "sub_end"]
+    inner = (
+        '<bpmn:subProcess id="inner"><bpmn:startEvent id="inner_start"/>'
+        f'{_brt("decide_risk", "dmn2_risk")}<bpmn:endEvent id="inner_end"/>'
+        f"{_flow('inner_start', 'decide_risk')}{_flow('decide_risk', 'inner_end')}"
+        "</bpmn:subProcess>"
+    )
+    sub = (
+        '<bpmn:subProcess id="sub"><bpmn:startEvent id="sub_start"/>'
+        f"{wait}{_brt('decide_discount', 'dmn2_discount')}{inner}"
+        '<bpmn:endEvent id="sub_end"/>'
+        + "".join(_flow(a, b) for a, b in zip(sub_chain, sub_chain[1:], strict=False))
+        + "</bpmn:subProcess>"
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"'
+        f' xmlns:spiffworkflow="{SPIFF_NS}" id="s">'
+        f'<bpmn:process id="{SUB_PROCESS_ID}" isExecutable="true">'
+        '<bpmn:startEvent id="start"/>'
+        '<bpmn:scriptTask id="set_order"><bpmn:script>'
+        f"amount = {amount}\ncustomer_type = 'gold'</bpmn:script></bpmn:scriptTask>"
+        f'{sub}<bpmn:endEvent id="end"/>'
+        f"{_flow('start', 'set_order')}{_flow('set_order', 'sub')}{_flow('sub', 'end')}"
+        "</bpmn:process></bpmn:definitions>"
+    )
+
+
+def test_called_decision_ids_include_nested_subprocesses() -> None:
+    assert api.called_decision_ids(subprocess_bpmn()) == frozenset(
+        {"dmn2_discount", "dmn2_risk"}
+    )
+
+
+@pytest.mark.parametrize(
+    "sources", [two_file_sources, one_file_sources], ids=["two-files", "one-file"]
+)
+def test_decisions_inside_nested_subprocesses_run(sources) -> None:
+    workflow = _build_workflow(
+        bpmn_xml=subprocess_bpmn(),
+        dmn_xml=None,
+        bpmn_process_id=SUB_PROCESS_ID,
+        decision_sources=sources(),
+    )
+    workflow.do_engine_steps()
+    assert workflow.completed
+    data = workflow.last_task.data
+    assert (data["discount_percent"], data["risk_level"]) == (15, "low")
+
+
+def test_missing_source_inside_a_subprocess_fails_clearly() -> None:
+    with pytest.raises(
+        api.DecisionResolutionError, match="No decision source for 'dmn2_risk'"
+    ):
+        _build_workflow(
+            bpmn_xml=subprocess_bpmn(),
+            dmn_xml=None,
+            bpmn_process_id=SUB_PROCESS_ID,
+            decision_sources={
+                "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+            },
+        )
+
+
+def test_subprocess_state_restores_and_runs_both_decisions() -> None:
+    workflow = _build_workflow(
+        bpmn_xml=subprocess_bpmn(wait_first=True, amount=12000),
+        dmn_xml=None,
+        bpmn_process_id=SUB_PROCESS_ID,
+        decision_sources=two_file_sources(),
+    )
+    workflow.do_engine_steps()
+    assert not workflow.completed  # waiting inside the subprocess
+    restored = _restore_workflow(_WORKFLOW_SERIALIZER.serialize_json(workflow))
+    _complete_wait(restored)
+    assert restored.last_task.data["risk_level"] == "high"
+
+
+def test_subprocess_import_and_start_through_resolver(session: Session) -> None:
+    tenant, user = _seed(session)
+    definition = _import(
+        session, tenant, user, subprocess_bpmn(), decision_sources=two_file_sources()
+    )
+    _forget_import_sources(definition)
+    seen: list[frozenset[str]] = []
+
+    def resolver(context):
+        seen.append(context.called_decision_ids)
+        return two_file_sources()
+
+    with api.decision_source_resolver_scope(resolver):
+        instance = _start(session, tenant, user, definition)
+    assert instance.status == api.ProcessInstanceStatus.complete
+    data = _data(instance)
+    assert (data["discount_percent"], data["risk_level"]) == (15, "low")
+    assert seen[0] == frozenset({"dmn2_discount", "dmn2_risk"})
+
+
+def test_subprocess_import_rejects_a_missing_nested_decision(session: Session) -> None:
+    tenant, user = _seed(session)
+    with pytest.raises(api.DecisionResolutionError, match="dmn2_risk"):
+        _import(
+            session,
+            tenant,
+            user,
+            subprocess_bpmn(),
+            decision_sources={
+                "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+            },
+        )
+
+
+# --------------------------------------------------------------- call activity
+
+CHILD_ID = "risk_check"
+
+
+def _parent_bpmn(parent_decision: str = "dmn2_discount") -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"'
+        f' xmlns:spiffworkflow="{SPIFF_NS}" id="p">'
+        '<bpmn:process id="parent" isExecutable="true">'
+        '<bpmn:startEvent id="start"/>'
+        '<bpmn:scriptTask id="set_order"><bpmn:script>'
+        'amount = 12000\ncustomer_type = "regular"</bpmn:script></bpmn:scriptTask>'
+        f"{_brt('decide_discount', parent_decision)}"
+        f'<bpmn:callActivity id="call" calledElement="{CHILD_ID}"/>'
+        '<bpmn:endEvent id="end"/>'
+        f"{_flow('start', 'set_order')}{_flow('set_order', 'decide_discount')}"
+        f"{_flow('decide_discount', 'call')}{_flow('call', 'end')}"
+        "</bpmn:process></bpmn:definitions>"
+    )
+
+
+CHILD_BPMN = order_bpmn(decisions=("dmn2_risk",), process_id=CHILD_ID).replace(
+    '<bpmn:scriptTask id="set_order"><bpmn:script>amount = 1500\n'
+    "customer_type = 'gold'</bpmn:script></bpmn:scriptTask>",
+    '<bpmn:scriptTask id="set_order"><bpmn:script>pass</bpmn:script></bpmn:scriptTask>',
+)
+
+
+def _call_context() -> api.CallActivityContext:
+    return api.CallActivityContext(
+        tenant_id="t",
+        called_element="",
+        parent_process_instance_id=None,
+        parent_process_definition_id=None,
+    )
+
+
+def test_call_activity_child_uses_its_own_decision_sources() -> None:
+    def resolver(_context):
+        return api.CallActivityDefinition(
+            CHILD_ID,
+            CHILD_BPMN,
+            decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)},
+        )
+
+    workflow = _build_workflow(
+        bpmn_xml=_parent_bpmn(),
+        dmn_xml=None,
+        bpmn_process_id="parent",
+        call_activity_resolver=resolver,
+        call_activity_context=_call_context(),
+        decision_sources={
+            "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+        },
+    )
+    workflow.do_engine_steps()
+    assert workflow.completed
+    assert workflow.last_task.data["discount_percent"] == 5
+    assert workflow.last_task.data["risk_level"] == "high"
+
+
+def test_child_sources_evaluate_even_when_parent_has_no_dmn() -> None:
+    """A parent with no DMN no longer turns the child's decisions into no-ops."""
+    parent = _parent_bpmn().replace(_brt("decide_discount", "dmn2_discount"), "")
+    parent = parent.replace(
+        _flow("set_order", "decide_discount") + _flow("decide_discount", "call"),
+        _flow("set_order", "call"),
+    )
+    workflow = _build_workflow(
+        bpmn_xml=parent,
+        dmn_xml=None,
+        bpmn_process_id="parent",
+        call_activity_resolver=lambda _c: api.CallActivityDefinition(
+            CHILD_ID,
+            CHILD_BPMN,
+            decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)},
+        ),
+        call_activity_context=_call_context(),
+    )
+    workflow.do_engine_steps()
+    assert workflow.last_task.data["risk_level"] == "high"
+
+
+def test_parent_and_child_with_the_same_decision_id_fail_clearly() -> None:
+    with pytest.raises(api.DecisionResolutionError, match="more than once"):
+        _build_workflow(
+            bpmn_xml=_parent_bpmn(parent_decision="dmn2_risk"),
+            dmn_xml=None,
+            bpmn_process_id="parent",
+            call_activity_resolver=lambda _c: api.CallActivityDefinition(
+                CHILD_ID,
+                CHILD_BPMN,
+                decision_sources={
+                    "dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)
+                },
+            ),
+            call_activity_context=_call_context(),
+            decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)},
+        )
+
+
+# ------------------------------------------------------- import, start, resolver
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [{}, {"signal": True}, {"timer_start": True}],
+    ids=["plain", "with-signal", "with-timer-start"],
+)
+def test_import_with_sources_then_start_through_resolver(
+    session: Session, variant
+) -> None:
+    tenant, user = _seed(session)
+    definition = _import(
+        session,
+        tenant,
+        user,
+        order_bpmn(**variant),
+        decision_sources=two_file_sources(),
+    )
+    _forget_import_sources(definition)
+    contexts: list[api.DecisionResolutionContext] = []
+
+    def resolver(context):
+        contexts.append(context)
+        return two_file_sources()
+
+    if variant.get("timer_start"):
+        return  # timer starts are driven by the scheduler; import is the check
+    with api.decision_source_resolver_scope(resolver):
+        instance = _start(session, tenant, user, definition)
+    assert instance.status == api.ProcessInstanceStatus.complete
+    data = _data(instance)
+    assert (data["discount_percent"], data["risk_level"]) == (15, "low")
+    assert contexts[0].tenant_id == tenant.id
+    assert contexts[0].process_model_identifier == "rules/order-rules"
+    assert contexts[0].bpmn_version_control_identifier == "1:1"
+    assert contexts[0].called_decision_ids == frozenset({"dmn2_discount", "dmn2_risk"})
+    assert contexts[0].bpmn_xml == definition.source_bpmn_xml
+    assert contexts[0].session is session
+
+
+def test_import_without_sources_keeps_todays_behaviour(session: Session) -> None:
+    """Import still passes, and the start fails with today's error."""
+    tenant, user = _seed(session)
+    definition = _import(
+        session, tenant, user, order_bpmn(), source_dmn_xml=DISCOUNT_DMN
+    )
+    with pytest.raises(Exception, match="No DMN Diagram available"):
+        _start(session, tenant, user, definition)
+
+
+def test_resolver_returning_none_keeps_todays_behaviour(session: Session) -> None:
+    tenant, user = _seed(session)
+    definition = _import(session, tenant, user, order_bpmn())
+    with api.decision_source_resolver_scope(lambda _context: None):
+        instance = _start(session, tenant, user, definition)
+    assert instance.status == api.ProcessInstanceStatus.complete
+    assert "discount_percent" not in _data(instance)
+
+
+def test_import_rejects_sources_missing_a_called_decision(session: Session) -> None:
+    tenant, user = _seed(session)
+    with pytest.raises(api.DecisionResolutionError, match="dmn2_risk"):
+        _import(
+            session,
+            tenant,
+            user,
+            order_bpmn(),
+            decision_sources={
+                "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+            },
+        )
+
+
+def test_resolver_errors_are_reported_as_decision_errors(session: Session) -> None:
+    tenant, user = _seed(session)
+    definition = _import(session, tenant, user, order_bpmn())
+
+    def broken(_context):
+        raise RuntimeError("library store is down")
+
+    with (
+        api.decision_source_resolver_scope(broken),
+        pytest.raises(api.DecisionResolutionError, match="library store is down"),
+    ):
+        _start(session, tenant, user, definition)
+
+
+def test_default_resolver_can_be_installed_and_removed(session: Session) -> None:
+    tenant, user = _seed(session)
+    definition = _import(session, tenant, user, order_bpmn())
+    api.set_default_decision_source_resolver(lambda _context: two_file_sources())
+    try:
+        instance = _start(session, tenant, user, definition)
+    finally:
+        api.set_default_decision_source_resolver(None)
+    assert _data(instance)["risk_level"] == "low"
+
+
+def test_called_decision_ids_reads_every_business_rule_task() -> None:
+    assert api.called_decision_ids(order_bpmn()) == frozenset(
+        {"dmn2_discount", "dmn2_risk"}
+    )
+    assert api.called_decision_ids(b"<not-xml") == frozenset()
+    assert api.called_decision_ids(None) == frozenset()
+
+
+# --------------------------------------------------------- guard for new paths
+
+_PARSER_HOOK_EXEMPT = {
+    # Reads process ids only; never builds a spec, so it needs no decisions.
+    ("workflow_runtime.py", "_select_process_identifier"),
+}
+
+
+def test_every_runtime_parser_construction_can_receive_decision_sources() -> None:
+    """A new place that builds specs must thread decision sources through."""
+    services = Path(__file__).parents[1] / "src" / "m8flow_core" / "services"
+    offenders = []
+    for path in sorted(services.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for function in ast.walk(tree):
+            if not isinstance(function, ast.FunctionDef):
+                continue
+            source = ast.get_source_segment(path.read_text(encoding="utf-8"), function)
+            if source is None or "_RuntimeSpiffBpmnParser(" not in source:
+                continue
+            if (path.name, function.name) in _PARSER_HOOK_EXEMPT:
+                continue
+            if "add_decision_sources" not in source:
+                offenders.append(f"{path.name}:{function.name}")
+    assert offenders == []

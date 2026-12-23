@@ -34,6 +34,16 @@ from m8flow_core.services.collaborations import (
     lock_collaboration_definition,
     read_collaboration,
 )
+from m8flow_core.services.decision_parser import (
+    add_decision_sources,
+    require_called_decisions,
+)
+from m8flow_core.services.decision_sources import (
+    DecisionSource,
+    attach_import_decision_sources,
+    called_decision_ids,
+    normalize_decision_sources,
+)
 from m8flow_core.services.lane_assignment import (
     enroll_definition_lane_owners,
     validate_initiator_lanes,
@@ -64,7 +74,9 @@ def import_bpmn_process_definition(
     created_at: datetime | None = None,
     updated_at: datetime | None = None,
     activate_signal_starts: bool = True,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
 ) -> BpmnProcessDefinitionModel:
+    decision_sources = normalize_decision_sources(decision_sources)
     ensure_user_belongs_to_tenant(
         session,
         tenant_id=tenant_id,
@@ -108,6 +120,7 @@ def import_bpmn_process_definition(
         bpmn_xml=parser_source,
         dmn_xml_text=source_dmn_xml_text,
         participant_ids=participant_ids,
+        decision_sources=decision_sources,
     )
     if collaboration is None and len(process_ids) != 1:
         raise ValidationError(
@@ -126,6 +139,7 @@ def import_bpmn_process_definition(
             source_dmn_xml_text,
             process_id,
             collaboration=collaboration,
+            decision_sources=decision_sources,
         )
     resolved_process_xml_digest = (
         process_xml_digest if process_xml_digest is not None else actual_digest
@@ -256,6 +270,7 @@ def import_bpmn_process_definition(
         elif created_at is not None:
             definition.updated_at = created_at
     definition.process_model_identifier = bpmn_identifier
+    attach_import_decision_sources(definition, decision_sources)
     if (
         not activate_signal_starts
         or MANAGED_SIGNAL_STARTS in definition.properties_json
@@ -393,6 +408,7 @@ def _validate_bpmn_source(
     bpmn_xml: bytes,
     dmn_xml_text: str | None,
     participant_ids: list[str] | None,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
 ) -> list[str]:
     """Parse the BPMN (and optional DMN) source to verify it is well-formed.
 
@@ -401,28 +417,46 @@ def _validate_bpmn_source(
     """
     parser = _RuntimeSpiffBpmnParser(
         validator=None,
-        use_noop_dmn_engine=dmn_xml_text is None,
+        use_noop_dmn_engine=dmn_xml_text is None and decision_sources is None,
         manage_external_messages=participant_ids is None,
     )
+    declared_process_ids: list[str] | None = None
     try:
         parser.add_bpmn_str(
             bpmn_xml,
             filename="import-validation.bpmn",
         )
-        if dmn_xml_text is not None:
+        if decision_sources is not None:
+            add_decision_sources(parser, decision_sources)
+            require_called_decisions(
+                parser, called_decision_ids(bpmn_xml), context="import"
+            )
+        elif dmn_xml_text is not None:
             parser.add_dmn_str(
                 dmn_xml_text.encode("utf-8"),
                 filename="import-validation.dmn",
             )
         for process_id in participant_ids or ():
             parser.get_spec(process_id)
+        if decision_sources is not None and participant_ids is None:
+            # Decision sources are new: parse every process fully so a broken
+            # decision table fails the import, not the first start. Take the
+            # ids first: get_spec registers each embedded subProcess as a
+            # process parser, so get_process_ids() grows as specs are parsed.
+            declared_process_ids = list(parser.get_process_ids())
+            for process_id in declared_process_ids:
+                parser.get_spec(process_id)
     except ValidationError:
         raise
     except Exception as exc:
         raise ValidationError(f"BPMN/DMN source is not parseable: {exc}") from exc
 
     try:
-        process_ids = parser.get_process_ids()
+        process_ids = (
+            declared_process_ids
+            if declared_process_ids is not None
+            else parser.get_process_ids()
+        )
     except Exception as exc:
         raise ValidationError(
             f"BPMN source does not declare any usable process: {exc}"

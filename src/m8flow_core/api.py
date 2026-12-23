@@ -86,6 +86,7 @@ from m8flow_core.errors import (
     CompensationExecutionError,
     DataStoreConflictError,
     DataStoreExecutionError,
+    DecisionResolutionError,
     InvalidStateError,
     MessageDeliveryConflictError,
     NonRetryableTaskError,
@@ -157,6 +158,14 @@ from m8flow_core.services.data_stores import (
     data_store_provider_scope,
     set_default_data_store_provider_factory,
     validate_data_store_bpmn,
+)
+from m8flow_core.services.decision_sources import (
+    DecisionResolutionContext,
+    DecisionSource,
+    DecisionSourceResolver,
+    called_decision_ids,
+    decision_source_resolver_scope,
+    set_default_decision_source_resolver,
 )
 from m8flow_core.services.lane_assignment import resolve_lane_assignment_id
 from m8flow_core.services.manual_task_retries import (
@@ -444,6 +453,13 @@ __all__ = [
     "CallActivityDefinition",
     "CallActivityResolutionError",
     "CallActivityResolver",
+    "DecisionResolutionContext",
+    "DecisionResolutionError",
+    "DecisionSource",
+    "DecisionSourceResolver",
+    "called_decision_ids",
+    "decision_source_resolver_scope",
+    "set_default_decision_source_resolver",
     "CompensationExecutionError",
     "CompensationStatus",
     "get_process_instance_compensations",

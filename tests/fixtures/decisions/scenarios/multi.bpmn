@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" id="Definitions_dmn_multi" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="dmn_multi" name="dmn_multi" isExecutable="true">
+    <bpmn:startEvent id="start" />
+    <bpmn:scriptTask id="set_order" name="Set order">
+      <bpmn:script>amount = 1500
+customer_type = "gold"</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:businessRuleTask id="decide_discount" name="dmn2_discount">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_discount</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+    </bpmn:businessRuleTask>
+    <bpmn:businessRuleTask id="decide_risk" name="dmn2_risk">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_risk</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+    </bpmn:businessRuleTask>
+    <bpmn:endEvent id="end" />
+    <bpmn:sequenceFlow id="Flow_start_set_order" sourceRef="start" targetRef="set_order" />
+    <bpmn:sequenceFlow id="Flow_set_order_decide_discount" sourceRef="set_order" targetRef="decide_discount" />
+    <bpmn:sequenceFlow id="Flow_decide_discount_decide_risk" sourceRef="decide_discount" targetRef="decide_risk" />
+    <bpmn:sequenceFlow id="Flow_decide_risk_end" sourceRef="decide_risk" targetRef="end" />
+  </bpmn:process>
+</bpmn:definitions>

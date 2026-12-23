@@ -7,8 +7,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from m8flow_core.services.decision_sources import DecisionSource
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,11 +31,15 @@ class CallActivityDefinition:
 
     ``process_id`` must exactly match BPMN ``calledElement``. XML may contain
     multiple executable processes, but the named process must be present.
+
+    ``decision_sources``, when given, replaces ``dmn_xml``: every decision the
+    child calls is registered from its own DMN document.
     """
 
     process_id: str
     bpmn_xml: str | bytes
     dmn_xml: str | bytes | None = None
+    decision_sources: Mapping[str, DecisionSource] | None = None
 
 
 CallActivityResolver = Callable[
