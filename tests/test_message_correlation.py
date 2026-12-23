@@ -569,6 +569,66 @@ def test_invalid_message_model_rejected_on_import(session, actor, invalid):
         deploy(session, actor, invalid)
 
 
+def _with_sender_process(body: str, flag: str = "false") -> str:
+    """Draw the sender of the payment message as a pool with its own process."""
+    return (
+        BPMN.replace(
+            '<participant id="sender" ',
+            '<participant id="sender" processRef="payment_system" ',
+        )
+        .replace('sourceRef="sender"', 'sourceRef="sender_event"')
+        .replace(
+            "</definitions>",
+            f'<process id="payment_system" isExecutable="{flag}">{body}</process>'
+            "</definitions>",
+        )
+    )
+
+
+@pytest.mark.parametrize("flag", ["false", "0"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        '<endEvent id="sender_event">'
+        '<messageEventDefinition messageRef="tns:payment_message"/></endEvent>',
+        '<intermediateThrowEvent id="sender_event">'
+        '<messageEventDefinition messageRef="tns:payment_message"/>'
+        "</intermediateThrowEvent>",
+        '<startEvent id="sender_event">'
+        '<messageEventDefinition messageRef="tns:payment_message"/></startEvent>',
+        '<receiveTask id="sender_event" instantiate="true"/>',
+        '<startEvent id="sender_event"/>'
+        '<correlationSubscription correlationKeyRef="tns:payment_key"/>',
+    ],
+    ids=[
+        "message-end",
+        "message-throw",
+        "message-start",
+        "instantiating-receive",
+        "unbound-subscription",
+    ],
+)
+def test_message_setup_of_a_non_executable_pool_is_ignored(session, actor, body, flag):
+    definition = deploy(session, actor, _with_sender_process(body, flag))
+    assert definition.collaboration_metadata is None
+    instance = start(session, actor, definition, 17)
+    assert instance.status == "waiting"
+
+    receipt = api.execute_command(session, message(actor, "payment", 17))
+    assert receipt.process_instance_id == instance.id
+    assert instance.status == "complete"
+
+
+def test_a_message_throw_in_the_only_executable_pool_is_still_rejected(session, actor):
+    source = _with_sender_process('<startEvent id="sender_event"/>').replace(
+        '<endEvent id="end"/>',
+        '<endEvent id="end">'
+        '<messageEventDefinition messageRef="tns:payment_message"/></endEvent>',
+    )
+    with pytest.raises(api.ValidationError, match="supported only as Intermediate"):
+        deploy(session, actor, source)
+
+
 def test_correlation_key_inside_conversation_is_not_read(session, actor):
     # Conversations are modeling-only; keys must sit directly on the collaboration.
     nested = BPMN.replace(

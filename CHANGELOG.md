@@ -112,6 +112,12 @@ and what each version part means.
 - Keyed starts whose definitions are still uncommitted now claim execution in
   the caller's transaction instead of returning an uninitialized instance.
 
+- BPMN files with one executable pool next to black-box or non-executable pools
+  import as single-process definitions again. Before, import required a Receive
+  Task or a correlated message in the executable pool. Message events, Receive
+  Tasks and correlation subscriptions in non-executable processes are no longer
+  validated, and their conditional start events are no longer registered.
+
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.
 

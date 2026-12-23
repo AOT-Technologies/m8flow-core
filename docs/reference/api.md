@@ -248,7 +248,8 @@ instance. If both starts are present, a manual start uses the None Start path.
 
 Stores BPMN XML, and optional DMN XML, as a process definition. One definition
 can represent a BPMN collaboration with two or more executable participants.
-Validation runs before anything is stored.
+A file whose collaboration has one executable participant is stored as a
+single-process definition. Validation runs before anything is stored.
 
 It takes the following fields:
 

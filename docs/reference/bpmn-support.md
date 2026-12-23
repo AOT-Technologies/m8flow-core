@@ -26,8 +26,10 @@ A definition must meet the following rules:
   `source_dmn_xml`.
 - Collaborations with one participant and its lane set are supported.
 - A cross-pool collaboration requires at least two executable participants.
-  A single executable process can also use black-box pools to model external
-  senders when its message catches declare BPMN correlation keys.
+  A file with one executable pool next to black-box or non-executable pools
+  imports as a single-process definition. The message events, Receive Tasks and
+  correlation subscriptions of its non-executable pools are ignored. A
+  collaboration with no executable pool is rejected.
 
 ## Supported elements
 
