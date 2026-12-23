@@ -4092,8 +4092,9 @@ def _unapplied_metadata(
     """
     pending = _submitted_values(None, submitted)
     # Reload the rows: the database may round the time or drop its offset, and
-    # later transactions see only what it stored.
-    session.flush()
+    # later transactions see only what it stored. Every upsert flushes, so do not
+    # flush here: that would lock the process row, which a failed retry updates
+    # on a second connection.
     rows = session.scalars(
         select(ProcessInstanceMetadataModel)
         .where(
