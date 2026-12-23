@@ -1048,3 +1048,42 @@ def test_start_from_definition_asks_the_resolver_once(session: Session) -> None:
     with api.decision_source_resolver_scope(resolver):
         _start(session, tenant, user, definition)
     assert len(calls) == 1
+
+
+def test_signal_start_registration_never_asks_for_decision_sources(
+    session: Session,
+) -> None:
+    """Registering a signal start reads only signals, so no resolver is needed."""
+    from sqlalchemy import select
+
+    from m8flow_core.models.signals import SignalSubscriptionModel
+    from m8flow_core.services.signal_registry import _register_definition_starts
+
+    tenant, user = _seed(session)
+    bpmn = order_bpmn(signal=True).replace(
+        '<bpmn:startEvent id="start"/>',
+        '<bpmn:startEvent id="start">'
+        '<bpmn:signalEventDefinition signalRef="sig"/></bpmn:startEvent>',
+    )
+    definition = _import(
+        session, tenant, user, bpmn, decision_sources=two_file_sources()
+    )
+    calls: list[object] = []
+
+    def resolver(context):
+        calls.append(context)
+        return two_file_sources()
+
+    with api.decision_source_resolver_scope(resolver):
+        _register_definition_starts(session, definition, datetime.now(UTC))
+    assert calls == []
+    # Without a resolver, the marked definition still registers its start.
+    _register_definition_starts(session, definition, datetime.now(UTC))
+    session.flush()
+    starts = session.scalars(
+        select(SignalSubscriptionModel).where(
+            SignalSubscriptionModel.definition_id == definition.id,
+            SignalSubscriptionModel.kind == "start",
+        )
+    ).all()
+    assert [s.signal_name for s in starts] == ["order_decided"]

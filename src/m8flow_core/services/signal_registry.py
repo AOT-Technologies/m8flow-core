@@ -30,7 +30,6 @@ from m8flow_core.models.signals import (
     SignalStartProgressModel,
     SignalSubscriptionModel,
 )
-from m8flow_core.services.decision_sources import decision_sources_for_definition
 from m8flow_core.services.signal_runtime import (
     RuntimeSignalDefinition,
     _runtime_signal_definitions,
@@ -238,16 +237,12 @@ def _register_definition_starts(
     if source is None or definition.collaboration_metadata is not None:
         return
     if "signalEventDefinition" not in source:
-        # No signals: don't ask for decision sources. A definition that needs
-        # them would fail here in a process without a resolver, and stop the
-        # signal registry for every other definition of the tenant.
         return
-    parsed = validate_signal_source(
-        source,
-        definition.source_dmn_xml,
-        definition.bpmn_identifier,
-        decision_sources=decision_sources_for_definition(definition),
-    )
+    # Only the signal start events are read here, and no decision runs, so parse
+    # without DMN. Import already validated the decisions. Asking for decision
+    # sources would fail in a process without a resolver and stop the signal
+    # registry for every other definition of the tenant.
+    parsed = validate_signal_source(source, None, definition.bpmn_identifier)
     if parsed is None:
         return
     spec, _ = parsed
@@ -741,12 +736,12 @@ def bind_signal_runtime(
         if legacy:
             from m8flow_core.services.workflow_engine import _parse_signal_specs
 
+            # Only signal event definitions are read, so no DMN is needed.
             parsed_spec, parsed_subprocess_specs = _parse_signal_specs(
                 bpmn_xml=source,
-                dmn_xml=definition.source_dmn_xml,
+                dmn_xml=None,
                 bpmn_process_id=workflow.spec.name,
                 collaboration=definition.collaboration_metadata,
-                decision_sources=decision_sources_for_definition(definition),
             )
             definitions = {
                 (spec.name, task_spec.name): task_spec.event_definition
