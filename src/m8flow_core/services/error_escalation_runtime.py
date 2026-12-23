@@ -35,10 +35,10 @@ from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.specs.event_definitions import (
     ErrorEventDefinition as ParsedErrorEventDefinition,
 )
-from SpiffWorkflow.util.deep_merge import DeepMerge
 from SpiffWorkflow.util.task import TaskState
 
 from m8flow_core.services.signal_runtime import SignalStartParser
+from m8flow_core.services.value_version_runtime import merge_data
 
 _INTERRUPTING_EXTENSION = "m8f_interrupting"
 
@@ -338,10 +338,10 @@ def _start_matching_event_subprocess(
         # the scope's end, so it would finish without completing the scope.
         task_spec._predict(handler, mask=TaskState.NOT_FINISHED_MASK)
         thrower_data = deepcopy(thrower.data)
-        handler.data = DeepMerge.merge(handler.data, deepcopy(thrower_data))
+        merge_data(handler.data, deepcopy(thrower_data), top.data)
         subprocess = top.subprocesses[handler.id]
         for task in subprocess.get_tasks():
-            task.data = DeepMerge.merge(task.data, deepcopy(thrower_data))
+            merge_data(task.data, deepcopy(thrower_data), top.data)
         # BPMN 2.0: an error always interrupts its scope.
         if isinstance(event.event_definition, ErrorEventDefinition) or matching[
             0
