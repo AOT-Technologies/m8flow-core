@@ -59,6 +59,10 @@ THROWERS = [
 def _time_limit():
     """A handler that catches its own error used to loop forever."""
 
+    if not hasattr(signal, "SIGALRM"):  # Windows: the other CI jobs keep the limit
+        yield
+        return
+
     def stop(*_args):
         raise TimeoutError("the engine did not stop")
 
