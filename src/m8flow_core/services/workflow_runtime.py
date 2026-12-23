@@ -465,15 +465,11 @@ def initialize_process_instance_from_definition(
     except IntegrityError as exc:
         if start_key is None or not _is_start_key_unique_violation(exc):
             raise
-        if start_caller_id is None:
-            raise ValidationError(
-                "A start_caller_id is required when start_key is set"
-            ) from exc
         existing = _find_start_key(
             session,
             tenant_id=tenant_id,
             process_model_identifier=model_identifier,
-            start_caller_id=start_caller_id,
+            start_caller_id=cast(str, start_caller_id),
             start_key=start_key,
         )
         if existing is None:
