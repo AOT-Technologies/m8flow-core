@@ -5,9 +5,29 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
+
 import pytest
 
 from m8flow_core import api
+
+
+@pytest.mark.parametrize("tenant_id", [None, "Tenant-A"])
+def test_lane_assignment_resolver_hashes_whole_group_name(
+    tenant_id: str | None,
+) -> None:
+    lane = " Approvers, Finance "
+    normalized_name = "approvers, finance"
+    hash_input = (
+        f"{tenant_id.lower()}:{normalized_name}" if tenant_id else normalized_name
+    )
+    expected = (int(sha256(hash_input.encode()).hexdigest()[:8], 16) & 0x7FFFFFFF) or 1
+
+    assert api.resolve_lane_assignment_id(lane, tenant_id) == expected
+    assert api.resolve_lane_assignment_id(lane, tenant_id) != (
+        api.resolve_lane_assignment_id("Approvers", tenant_id)
+    )
+
 
 # Snapshot of the public surface. Any change here is a deliberate
 # contract change and should be paired with an entry in ``docs/reference/api.md``.

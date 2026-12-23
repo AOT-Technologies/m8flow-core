@@ -34,6 +34,7 @@ from sqlalchemy.orm import Session
 from m8flow_core.errors import NotFoundError, ValidationError
 from m8flow_core.models.group import GroupModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
@@ -44,6 +45,7 @@ from m8flow_core.models.work_item_user import (
 from m8flow_core.services.tenant_users import (
     tenant_identifiers_for,
     user_belongs_to_tenant,
+    user_tenant_identifiers,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,12 +58,15 @@ def resolve_lane_assignment_id(
     lane_name: str,
     tenant_id: str | None = None,
 ) -> int:
-    """Return a stable identifier for a tenant-qualified lane group.
+    """Return a stable identifier for one group name, including literal commas.
 
     ``tenant_id`` is optional for compatibility with callers that only need a
     deterministic legacy identifier.  Workflow runtime paths always provide
     it so identically named lanes in different tenants cannot share a group.
     The corresponding group identifier is ``{tenant_id}:{lane_name}``.
+    To identify listed groups in a comma-separated lane, call this for each
+    individual group name. A work item's primary group is selected at runtime
+    and may also use an existing legacy group ID.
     """
     normalized_lane = lane_name.strip().lower()
     normalized_tenant = tenant_id.strip().lower() if tenant_id else None
@@ -195,6 +200,38 @@ def lane_group_identifier(lane: str, tenant_id: str) -> str:
     return f"{tenant_id.strip().lower()}:{lane.strip().lower()}"
 
 
+def lane_group_applies_to_tenant(
+    session: Session, *, group: GroupModel, tenant_id: str
+) -> bool:
+    """Require a qualified identifier or an unambiguous legacy membership."""
+    identifier = normalize_lane_name(group.identifier)
+    if identifier is None:
+        return False
+    prefix, separator, _ = identifier.partition(":")
+    if separator:
+        return prefix == tenant_id.strip().lower()
+
+    # Bare identifiers carry no tenant information. Reuse them only when
+    # exactly one registered tenant contains every member. Shared users alone
+    # cannot establish ownership of the group.
+    member_identifiers = [
+        user_tenant_identifiers(user) for user in _group_members(session, group)
+    ]
+    if not member_identifiers:
+        return False
+    matching_tenants = [
+        tenant
+        for tenant in session.scalars(select(M8flowTenantModel))
+        if all(
+            identifiers & {tenant.id, tenant.slug} for identifiers in member_identifiers
+        )
+    ]
+    return len(matching_tenants) == 1 and tenant_id in {
+        matching_tenants[0].id,
+        matching_tenants[0].slug,
+    }
+
+
 def find_or_create_lane_group(
     session: Session,
     *,
@@ -230,14 +267,17 @@ def find_or_create_lane_group(
         )
         return None
 
-    legacy_group = session.scalars(
-        select(GroupModel)
-        .where(func.lower(func.trim(GroupModel.identifier)) == lane)
-        .order_by(GroupModel.id)
-        .limit(1)
-    ).first()
-    if legacy_group is not None:
-        return legacy_group
+    if ":" not in lane:
+        legacy_groups = session.scalars(
+            select(GroupModel)
+            .where(func.lower(func.trim(GroupModel.identifier)) == lane.strip().lower())
+            .order_by(GroupModel.id)
+        ).all()
+        for legacy_group in legacy_groups:
+            if lane_group_applies_to_tenant(
+                session, group=legacy_group, tenant_id=tenant_id
+            ):
+                return legacy_group
 
     if not create_if_missing:
         return None
@@ -286,23 +326,30 @@ def _add_group_members(
     session.flush()
 
 
+def _group_members(session: Session, group: GroupModel) -> list[UserModel]:
+    return list(
+        session.scalars(
+            select(UserModel)
+            .join(
+                UserGroupAssignmentModel,
+                UserGroupAssignmentModel.user_id == UserModel.id,
+            )
+            .where(UserGroupAssignmentModel.group_id == group.id)
+            .order_by(UserModel.id)
+        ).all()
+    )
+
+
 def _tenant_group_members(
     session: Session,
     *,
     group: GroupModel,
     tenant_identifiers: set[str],
 ) -> list[UserModel]:
-    members = session.scalars(
-        select(UserModel)
-        .join(
-            UserGroupAssignmentModel,
-            UserGroupAssignmentModel.user_id == UserModel.id,
-        )
-        .where(UserGroupAssignmentModel.group_id == group.id)
-        .order_by(UserModel.id)
-    ).all()
     return [
-        user for user in members if user_belongs_to_tenant(user, tenant_identifiers)
+        user
+        for user in _group_members(session, group)
+        if user_belongs_to_tenant(user, tenant_identifiers)
     ]
 
 

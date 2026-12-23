@@ -20,6 +20,7 @@ from m8flow_core.errors import (
     ValidationError,
 )
 from m8flow_core.models.future_task import FutureTaskModel
+from m8flow_core.models.group import GroupModel
 from m8flow_core.models.process_instance import (
     ProcessInstanceStatus,
 )
@@ -44,7 +45,11 @@ from m8flow_core.services.authorization import (
     require_command_authorization,
 )
 from m8flow_core.services.collaborations import lock_collaboration_instance
-from m8flow_core.services.lane_assignment import lane_groups, normalize_lane_name
+from m8flow_core.services.lane_assignment import (
+    lane_group_applies_to_tenant,
+    lane_groups,
+    normalize_lane_name,
+)
 from m8flow_core.services.process_instances import (
     record_process_instance_event,
 )
@@ -90,12 +95,8 @@ def assign_pending_tasks_for_user(
     work items in ID order; work items without a lane group are never touched.
     """
     ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
-    user_group_ids = set(
-        session.scalars(
-            select(UserGroupAssignmentModel.group_id).where(
-                UserGroupAssignmentModel.user_id == user_id
-            )
-        ).all()
+    user_group_ids = _tenant_user_group_ids(
+        session, tenant_id=tenant_id, user_id=user_id
     )
     if not user_group_ids:
         return []
@@ -224,16 +225,39 @@ def _authorize_assignee(
         session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
     )
     group_ids = _lane_group_ids(session, item)
-    in_group = bool(group_ids) and session.scalar(
-        select(
-            exists().where(
-                UserGroupAssignmentModel.group_id.in_(group_ids),
-                UserGroupAssignmentModel.user_id == assignee_id,
-            )
+    in_group = bool(group_ids) and bool(
+        _tenant_user_group_ids(
+            session,
+            tenant_id=item.m8f_tenant_id,
+            user_id=assignee_id,
+            group_ids=group_ids,
         )
     )
     if not in_group:
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
+
+
+def _tenant_user_group_ids(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: int,
+    group_ids: set[int] | None = None,
+) -> set[int]:
+    stmt = (
+        select(GroupModel)
+        .join(
+            UserGroupAssignmentModel, UserGroupAssignmentModel.group_id == GroupModel.id
+        )
+        .where(UserGroupAssignmentModel.user_id == user_id)
+    )
+    if group_ids is not None:
+        stmt = stmt.where(GroupModel.id.in_(group_ids))
+    return {
+        group.id
+        for group in session.scalars(stmt)
+        if lane_group_applies_to_tenant(session, group=group, tenant_id=tenant_id)
+    }
 
 
 def _lane_group_ids(

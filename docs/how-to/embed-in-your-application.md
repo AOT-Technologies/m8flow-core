@@ -197,6 +197,11 @@ To offer a lane's tasks to several groups, list them in the lane name,
 separated by commas, for example `Approvers, Finance`. Members of every listed
 group and any existing group with the whole lane name become potential owners.
 Keys in `lane_owners` and `initiator_lanes` still match the whole lane name.
+When syncing directory groups, call `api.resolve_lane_assignment_id` with each
+group's own name and the tenant ID. For example, resolve `Approvers` and
+`Finance` individually. Resolving `Approvers, Finance` returns the ID for the
+literal whole-name group. A work item stores the first available listed
+group's ID, with a fallback to an existing whole-name group.
 
 `lane_owners` is optional. If a lane has no owners, the process still starts
 and the work item waits as `READY` with no potential owners. When your

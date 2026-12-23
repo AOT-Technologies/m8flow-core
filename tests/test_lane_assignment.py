@@ -450,7 +450,7 @@ def test_unknown_and_foreign_owners_are_skipped_with_warning(
 # -- Scenarios 11 and 12: tenant boundaries -----------------------------------
 
 
-def test_legacy_unqualified_group_only_assigns_tenant_members(
+def test_legacy_unqualified_group_with_mixed_tenant_members_is_not_reused(
     session: Session,
 ) -> None:
     alice = _user(session, "alice", admin=True)
@@ -463,9 +463,65 @@ def test_legacy_unqualified_group_only_assigns_tenant_members(
 
     work_item = _run(session, _bpmn("Finance"), None, alice)
 
-    assert _owners(session, work_item) == {("anna", "lane_assignment")}
-    assert work_item.lane_assignment_id == legacy.id
+    assert _owners(session, work_item) == set()
+    assert work_item.lane_assignment_id == api.resolve_lane_assignment_id(
+        "Finance", TENANT_A
+    )
     assert legacy.identifier == " Finance "
+
+
+@pytest.mark.parametrize("group_name", ["Approvers", "Finance", "Approvers, Finance"])
+@pytest.mark.parametrize("has_exclusive_member", [False, True])
+def test_legacy_comma_lane_group_cannot_leak_shared_user_across_tenants(
+    session: Session, group_name: str, has_exclusive_member: bool
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    bea = _user(session, "bea", tenant_id=TENANT_B, admin=True)
+    shared = _user(session, "shared", tenant_id=TENANT_B)
+    shared.external_org_id = TENANT_A
+    ensure_v1_role(
+        session, tenant_id=TENANT_A, role_name=ROLE_USER, user_ids=[shared.id]
+    )
+    legacy = GroupModel(name=group_name, identifier=group_name)
+    session.add(legacy)
+    session.flush()
+    _join(session, legacy, shared)
+    if has_exclusive_member:
+        _join(session, legacy, bea)
+
+    lane = "Approvers, Finance"
+    item_a = _run(session, _bpmn(lane), None, alice)
+    assert _owners(session, item_a) == set()
+    assert item_a.lane_assignment_id == api.resolve_lane_assignment_id(
+        "Approvers", TENANT_A
+    )
+
+    # Previously persisted tasks can still reference an unqualified group.
+    item_a.lane_assignment_id = legacy.id
+    session.flush()
+    assert (
+        api.assign_pending_tasks_for_user(
+            session, tenant_id=TENANT_A, user_id=shared.id
+        )
+        == []
+    )
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.ReassignTaskCommand(TENANT_A, item_a.id, alice.id, shared.id)
+        )
+    assert _owners(session, item_a) == set()
+    assert item_a.actual_owner_id is None
+
+    definition_b = _import(
+        session,
+        bea,
+        _bpmn(lane),
+        properties_json=None,
+        tenant_id=TENANT_B,
+    )
+    item_b = _start(session, definition_b, bea, tenant_id=TENANT_B)
+    expected = {("shared", "lane_assignment"), ("bea", "lane_assignment")}
+    assert _owners(session, item_b) == (expected if has_exclusive_member else set())
 
 
 def test_same_lane_in_two_tenants_uses_separate_groups(session: Session) -> None:
@@ -704,6 +760,10 @@ def test_named_comma_lane_owner_keeps_group_access_after_override(
         ("other", "lane_owner"),
     }
     assert _group_member_ids(session, lane) == {owner.id, other.id}
+    assert item.lane_assignment_id == api.resolve_lane_assignment_id(
+        "Approvers", TENANT_A
+    )
+    assert item.lane_assignment_id != api.resolve_lane_assignment_id(lane, TENANT_A)
     assert _group_member_ids(session, "Approvers") == set()
     assert _group_member_ids(session, "Finance") == set()
 

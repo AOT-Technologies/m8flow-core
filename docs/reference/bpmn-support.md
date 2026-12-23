@@ -137,6 +137,11 @@ parts and repeats are dropped. The task goes to the members of every listed
 group and any existing group with the whole lane name. `lane_owners` and
 `initiator_lanes` still match the whole lane name.
 
+Groups are scoped to the task's tenant. A legacy unqualified group is
+eligible only when it has members and exactly one registered tenant contains
+all of them. Sync directory memberships to tenant-qualified groups when
+legacy membership cannot establish a unique tenant.
+
 1. **No lane.** The user who started the instance is the only potential
    owner, labelled `process_initiator`.
 2. **Initiator lane.** A lane listed in

@@ -85,7 +85,10 @@ and what each version part means.
   the whole lane name, preserving named owners and literal comma-name groups.
   `assign_pending_tasks_for_user` and the in-group check for reassignment and
   takeover cover all of these groups; `lane_assignment_id` is the first listed
-  group when available.
+  group when available. Legacy unqualified lane groups are reused only when
+  their membership establishes a unique tenant, including for pending-task
+  assignment and reassignment. The public ID resolver continues to hash the
+  whole group name, including literal commas.
 
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.
