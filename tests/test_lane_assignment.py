@@ -10,7 +10,7 @@ from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
@@ -763,9 +763,13 @@ def test_late_joiner_of_any_listed_group_is_assigned(
     checked_items: list[int] = []
     original_lane_group_ids = task_services._lane_group_ids
 
-    def record_group_lookup(session: Session, item: WorkItemModel) -> set[int]:
+    def record_group_lookup(
+        session: Session,
+        item: WorkItemModel,
+        groups_by_lane: dict[str, set[int]] | None = None,
+    ) -> set[int]:
         checked_items.append(item.id)
-        return original_lane_group_ids(session, item)
+        return original_lane_group_ids(session, item, groups_by_lane)
 
     monkeypatch.setattr(task_services, "_lane_group_ids", record_group_lookup)
     assigned = api.assign_pending_tasks_for_user(
@@ -781,6 +785,44 @@ def test_late_joiner_of_any_listed_group_is_assigned(
         api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=kim.id)
         == []
     )
+
+
+def test_pending_assignment_reuses_group_lookups_for_identical_lanes(
+    session: Session,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    kim = _user(session, "kim")
+    definition = _import(
+        session, alice, _bpmn("Approvers, Finance"), properties_json=None
+    )
+    first_items = [_start(session, definition, alice) for _ in range(2)]
+    finance = _lane_group(session, "Finance")
+    _join(session, finance, kim)
+
+    def reconcile(items: list[WorkItemModel]) -> int:
+        selects: list[str] = []
+
+        def track_selects(conn, cursor, statement, parameters, context, many):
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement)
+
+        connection = session.connection()
+        event.listen(connection, "before_cursor_execute", track_selects)
+        try:
+            assigned = api.assign_pending_tasks_for_user(
+                session, tenant_id=TENANT_A, user_id=kim.id
+            )
+        finally:
+            event.remove(connection, "before_cursor_execute", track_selects)
+        assert [item.id for item in assigned] == [item.id for item in items]
+        return len(selects)
+
+    first_count = reconcile(first_items)
+    _leave(session, finance, kim)
+    more_items = [_start(session, definition, alice) for _ in range(12)]
+    _join(session, finance, kim)
+
+    assert reconcile(more_items) == first_count
 
 
 def test_reassign_within_any_listed_group_needs_no_cross_group_grant(

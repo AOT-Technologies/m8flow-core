@@ -125,11 +125,12 @@ def assign_pending_tasks_for_user(
         )
         .order_by(WorkItemModel.id)
     ).all()
+    groups_by_lane: dict[str, set[int]] = {}
     newly_assigned = [
         item
         for item in candidates
         if item.lane_assignment_id in user_group_ids
-        or user_group_ids & _lane_group_ids(session, item)
+        or user_group_ids & _lane_group_ids(session, item, groups_by_lane)
     ]
     session.add_all(
         WorkItemUserModel(
@@ -235,20 +236,33 @@ def _authorize_assignee(
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
 
 
-def _lane_group_ids(session: Session, item: WorkItemModel) -> set[int]:
+def _lane_group_ids(
+    session: Session,
+    item: WorkItemModel,
+    groups_by_lane: dict[str, set[int]] | None = None,
+) -> set[int]:
     """Return the IDs of every group associated with the work item's lane.
 
     ``lane_assignment_id`` holds the first listed group; a lane that lists
     several groups, such as ``Approvers, Finance``, adds the others and any
-    existing whole-name group.
+    existing whole-name group. Reconciliation can reuse lookups for identical
+    lane names within a single tenant and call.
     """
     if item.lane_assignment_id is None:
         return set()
     ids = {item.lane_assignment_id}
     lane = normalize_lane_name(item.lane_name)
     if lane is not None and "," in lane:
-        groups = lane_groups(session, tenant_id=item.m8f_tenant_id, lane=lane)
-        ids.update(group.id for group in groups)
+        if groups_by_lane is None:
+            groups_by_lane = {}
+        if lane not in groups_by_lane:
+            groups_by_lane[lane] = {
+                group.id
+                for group in lane_groups(
+                    session, tenant_id=item.m8f_tenant_id, lane=lane
+                )
+            }
+        ids.update(groups_by_lane[lane])
     return ids
 
 
