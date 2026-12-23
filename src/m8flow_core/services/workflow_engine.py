@@ -554,7 +554,9 @@ def _build_workflow(
     except SpiffValidationException as exc:
         cause: BaseException | None = exc.__context__
         while cause is not None:
-            if isinstance(cause, CallActivityResolutionError):
+            if isinstance(
+                cause, (CallActivityResolutionError, DecisionResolutionError)
+            ):
                 raise cause from exc
             cause = cause.__cause__ or cause.__context__
         raise

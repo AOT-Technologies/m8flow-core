@@ -52,7 +52,16 @@ class SingleDecisionDmnParser(DMNParser):
     def parse(self) -> None:
         element = self._decision_element
         decision = Decision(element.attrib["id"], element.attrib.get("name", ""))
-        self._parse_decision_tables(decision, element)
+        try:
+            self._parse_decision_tables(decision, element)
+        except DecisionResolutionError:
+            raise
+        except Exception as exc:
+            # Sources can change between import and a later start, so report a
+            # bad table as a core error, not SpiffWorkflow's own exception.
+            raise DecisionResolutionError(
+                f"Decision {decision.id!r}{_in_file(self.filename)} is invalid: {exc!r}"
+            ) from exc
         if not decision.decisionTables:
             raise DecisionResolutionError(
                 f"Decision {decision.id!r}{_in_file(self.filename)} has no "

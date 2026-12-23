@@ -1178,3 +1178,52 @@ def test_a_source_without_a_dmn_document_fails_clearly(dmn_xml) -> None:
     source = api.DecisionSource("dmn2_risk", dmn_xml)
     with pytest.raises(api.DecisionResolutionError, match="has no DMN document"):
         normalize_decision_sources({"dmn2_risk": source})
+
+
+def _risk_dmn_without_table_id() -> str:
+    import re
+
+    return re.sub(r'<decisionTable id="[^"]*"', "<decisionTable", RISK_DMN, count=1)
+
+
+def test_a_bad_table_from_sources_raises_a_core_error_at_build() -> None:
+    """A resolver can return a different, broken table after import."""
+    sources = {
+        "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN),
+        "dmn2_risk": api.DecisionSource("dmn2_risk", _risk_dmn_without_table_id()),
+    }
+    with pytest.raises(api.DecisionResolutionError, match="'dmn2_risk' is invalid"):
+        _build_workflow(
+            bpmn_xml=order_bpmn(),
+            dmn_xml=None,
+            bpmn_process_id=None,
+            decision_sources=sources,
+        )
+
+
+def test_a_bad_table_from_the_resolver_fails_the_start_with_a_core_error(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    definition = _import(
+        session, tenant, user, order_bpmn(), decision_sources=two_file_sources()
+    )
+    broken = {
+        **two_file_sources(),
+        "dmn2_risk": api.DecisionSource("dmn2_risk", _risk_dmn_without_table_id()),
+    }
+    with (
+        api.decision_source_resolver_scope(lambda _context: broken),
+        pytest.raises(api.BpmnCoreError, match="'dmn2_risk' is invalid"),
+    ):
+        _start(session, tenant, user, definition)
+
+
+def test_import_rejects_a_bad_table_with_a_core_error(session: Session) -> None:
+    tenant, user = _seed(session)
+    broken = {
+        **two_file_sources(),
+        "dmn2_risk": api.DecisionSource("dmn2_risk", _risk_dmn_without_table_id()),
+    }
+    with pytest.raises(api.BpmnCoreError, match="dmn2_risk"):
+        _import(session, tenant, user, order_bpmn(), decision_sources=broken)
