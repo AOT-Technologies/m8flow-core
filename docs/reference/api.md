@@ -637,12 +637,13 @@ Metadata is a text copy for lookup and reporting. Submitted values are cut to
 An upserted value enters process data at the next task completion or
 `RetryProcessInstanceCommand`, converted from text. Each stored value reaches a
 branch once, so it doesn't overwrite what a later step of that branch wrote.
-Upsert the key again to replace the value.
+Upsert the key again to replace the value. Each write is a new version, so its
+stored `updated_at` is at least one second after the previous one.
 
 In a parallel section, a branch also receives values submitted in the other
-branches when it completes its next task. If two branches hold different
-versions of the same object or list, the join merges them, and the latest
-stored value replaces the result at the next completion.
+branches when it completes its next task. If the branches hold different
+versions of a value, the join keeps the newest one, with any change a script
+made to it.
 
 ### `RecordProcessInstanceEventCommand`
 
@@ -1045,7 +1046,7 @@ the workflow runtime:
 
 | Function | Description |
 |---|---|
-| `advance_process_instance_workflow(session, *, tenant_id, process_instance_id, completed_task_guid, completed_at=None, task_payload=None, task_data=None)` | Restores an initialized workflow, records `task_payload` and `task_data` (inside a multi-instance iteration, applies them to that iteration only), completes the given runtime task GUID, advances the process, and saves the new state |
+| `advance_process_instance_workflow(session, *, tenant_id, process_instance_id, completed_task_guid, completed_at=None, task_payload=None, task_data=None)` | Restores an initialized workflow, records `task_payload` and `task_data` (inside a multi-instance iteration, applies them to that iteration only), completes the given runtime task GUID, advances the process, and saves the new state Raises `ValidationError` if `task_data` isn't JSON serializable. |
 | `validate_compensation_bpmn(source_bpmn_xml)` | Checks compensation bindings, embedded compensation event subprocesses, and Transaction Cancel Event placement in BPMN XML (`str` or `bytes`). Raises `ValidationError` for unsupported forms. Imports also check executable specs and optional DMN. |
 | `resolve_lane_assignment_id(lane_name, tenant_id=None)` | Converts a lane name into the stable positive integer that m8flow uses as a lane group ID. With `tenant_id`, the group is qualified as `<tenant_id>:<lane_name>`, so equal lane names in different tenants never share a group. |
 | `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant whose lane group they currently belong to and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |

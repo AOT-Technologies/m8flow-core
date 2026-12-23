@@ -118,6 +118,10 @@ from m8flow_core.services.signal_runtime import (
     configure_signal_serializer,
     resolve_signal_event_references,
 )
+from m8flow_core.services.value_version_runtime import (
+    adapt_value_version_specs,
+    configure_value_version_serializer,
+)
 
 _WORKFLOW_STATE_SERIALIZER_VERSION = "5"
 
@@ -140,6 +144,7 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
 )
 configure_signal_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_multi_instance_serializer(_WORKFLOW_SERIALIZER.registry)
+configure_value_version_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_event_gateway_serializer(_WORKFLOW_SERIALIZER.registry)
 
 
@@ -572,6 +577,7 @@ def _build_workflow(
     adapt_signal_definitions(spec, subprocess_specs)
     adapt_event_gateway_specs(spec, subprocess_specs)
     adapt_multi_instance_specs(spec, subprocess_specs)
+    adapt_value_version_specs(spec, subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     workflow._m8f_data_store_binding = (data_store_session, service_task_context)
     workflow._m8f_manual_retry_limits_by_scope = retry_limits_by_scope

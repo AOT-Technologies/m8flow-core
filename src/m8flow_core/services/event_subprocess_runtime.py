@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from types import MethodType
-from typing import Any, cast
+from typing import Any
 
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
@@ -45,7 +45,6 @@ from SpiffWorkflow.bpmn.specs.event_definitions.multiple import (
 )
 from SpiffWorkflow.bpmn.specs.event_definitions.timer import TimerEventDefinition
 from SpiffWorkflow.bpmn.util import BpmnEvent
-from SpiffWorkflow.util.deep_merge import DeepMerge
 from SpiffWorkflow.util.task import TaskState
 
 from m8flow_core.models.process_instance_metadata import APPLIED_METADATA_PREFIX
@@ -54,6 +53,7 @@ from m8flow_core.services.error_escalation_runtime import (
     _interrupt,
 )
 from m8flow_core.services.event_gateway_runtime import timer_event_definition
+from m8flow_core.services.value_version_runtime import merge_data
 
 _CONDITION_STATE = "m8f_condition_true"
 _TIMER_SPENT = "m8f_timer_spent"
@@ -165,19 +165,19 @@ def _current_data(scope: Any) -> dict[str, Any]:
     """
     done = _scope_tasks(scope, TaskState.COMPLETED)
     latest = max(done, key=lambda task: task.last_state_change, default=None)
+    process = scope.top_workflow.data
     current: dict[str, Any] = {}
     for data in [
         *([latest.data] if latest is not None else []),
         *(task.data for task in _scope_tasks(scope, _LIVE)),
     ]:
-        current = DeepMerge.merge(current, deepcopy(data))
-    process = scope.top_workflow.data
+        merge_data(current, deepcopy(data), process)
     newer = {}
     for key, value in process.items():
         marker = f"{APPLIED_METADATA_PREFIX}{key}"
         if marker not in process or current.get(marker) != process[marker]:
             newer[key] = deepcopy(value)
-    return cast(dict[str, Any], DeepMerge.merge(current, newer))
+    return merge_data(current, newer, process)
 
 
 def _timer_spent(task: Any) -> bool:
@@ -231,7 +231,7 @@ def _on_handler_start(start_spec: Any, my_task: Any) -> None:
     scope = host.workflow
     current = _current_data(scope)
     for task in my_task.workflow.get_tasks():
-        task.data = DeepMerge.merge(task.data, deepcopy(current))
+        merge_data(task.data, deepcopy(current), scope.top_workflow.data)
     if start_spec.extensions.get(_INTERRUPTING_EXTENSION, True):
         _interrupt([sibling for sibling in host.parent.children if sibling is not host])
         if not scope.get_tasks(
@@ -372,7 +372,7 @@ def advance_event_subprocesses(workflow: Any) -> bool:
         start.internal_data[_CONDITION_STATE] = data is not None
         if data is None or was_true:
             continue
-        start.data = DeepMerge.merge(start.data, deepcopy(data))
+        merge_data(start.data, deepcopy(data), host.workflow.top_workflow.data)
         start.task_spec.catch(start, BpmnEvent(condition))
         start.task_spec._update(start)
         changed = True

@@ -133,9 +133,9 @@ from m8flow_core.services.message_registry import (
 )
 from m8flow_core.services.multi_instance_runtime import in_iteration
 from m8flow_core.services.process_instances import (
+    as_utc,
     create_process_instance,
     error_process_instance,
-    get_process_instance_metadata,
     record_process_instance_event,
     upsert_process_instance_metadata,
 )
@@ -222,6 +222,7 @@ def initialize_process_instance_workflow(
     call_activity_resolver: CallActivityResolver | None = None,
     start_data: Mapping[str, Any] | None = None,
 ) -> ProcessInstanceModel:
+    start_data = json_values("start_data", start_data)
     process_instance = _load_process_instance(
         session,
         tenant_id=tenant_id,
@@ -1065,6 +1066,7 @@ def advance_process_instance_workflow(
     task_payload: Mapping[str, object] | None = None,
     task_data: Mapping[str, Any] | None = None,
 ) -> ProcessInstanceModel:
+    task_data = json_values("task_data", task_data)
     process_instance = _load_process_instance(
         session,
         tenant_id=tenant_id,
@@ -1556,7 +1558,8 @@ def retry_errored_service_task_workflow_if_needed(
             # Keep the consumed catch's output and inputs to the failed task.
             failed_data = runtime_task(workflow, task_id).data
             repair = unapplied(failed_data)
-            task_data = dict(workflow.data)
+            # A copy: the reset merges the failed branch's values into it.
+            task_data = deepcopy(dict(workflow.data))
             if managed_messages:
                 task_data.update(failed_data)
             task_data.update(repair)
@@ -4088,34 +4091,33 @@ def _unapplied_metadata(
     result still delivers another branch's submission and an operator's upsert.
     """
     pending = _submitted_values(None, submitted)
-    for row in get_process_instance_metadata(
-        session,
-        tenant_id=tenant_id,
-        process_instance_id=process_instance_id,
-    ):
+    # Reload the rows: the database may round the time or drop its offset, and
+    # later transactions see only what it stored.
+    session.flush()
+    rows = session.scalars(
+        select(ProcessInstanceMetadataModel)
+        .where(
+            ProcessInstanceMetadataModel.m8f_tenant_id == tenant_id,
+            ProcessInstanceMetadataModel.process_instance_id == process_instance_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    for row in rows:
         if row.key == LANE_OWNERS_KEY:
             continue
         marker = f"{APPLIED_METADATA_PREFIX}{row.key}"
-        updated_at = row.updated_at
-        if updated_at.tzinfo is None:
-            updated_at = updated_at.replace(tzinfo=UTC)
-        version = f"{updated_at.astimezone(UTC).isoformat()}|{row.value}"
+        version = f"{as_utc(row.updated_at).isoformat()}|{row.value}"
         stamp = hashlib.sha256(version.encode()).hexdigest()[:16]
-        applied = (stamp, {stamp: True})
         if row.key not in pending:
-            if data.get(marker) in applied:
+            if data.get(marker) == stamp:
                 continue
             # The row is shortened text. Process data holds the value itself
             # when this row came from a submission.
-            if workflow.data.get(marker) in applied and row.key in workflow.data:
+            if workflow.data.get(marker) == stamp and row.key in workflow.data:
                 pending[row.key] = deepcopy(workflow.data[row.key])
             else:
                 pending[row.key] = _coerce_metadata_value(row.value)
-        # Joins and loops merge the contents of two objects or lists instead of
-        # picking one. A dict marker merges with them, so the mix matches no
-        # stamp and the stored value applies again.
-        merges = isinstance(pending[row.key], (dict, list))
-        pending[marker] = {stamp: True} if merges else stamp
+        pending[marker] = stamp
     return pending
 
 

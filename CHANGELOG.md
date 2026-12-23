@@ -117,7 +117,8 @@ and what each version part means.
 - Stored metadata no longer overwrites newer process data. Before, every task
   completion and compensation retry wrote all submitted values back, undoing
   changes made by scripts and call activity mappings. Event subprocesses started
-  from the old values too. Each stored value now reaches a branch once. An
+  from the old values too. Each stored value now reaches a branch once, and a
+  join, loop or event handler keeps the newest version of a submitted value. An
   instance started on an earlier version applies its stored values one last
   time per branch. Submitted text over 255 characters is cut in metadata instead
   of failing on PostgreSQL.
