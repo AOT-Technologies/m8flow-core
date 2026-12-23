@@ -53,7 +53,8 @@ and what each version part means.
 
 ### Added
 
-- Added typed, size-limited JSON `start_input` and tenant-scoped idempotency
+- Added typed JSON `start_input` with a configurable serialized UTF-8 byte
+  limit (1 MiB by default) and tenant-scoped idempotency
   `start_key` support to process starts. Repeated matching keys return the
   original instance; conflicting request data raises `StartKeyConflictError`.
   The `data_objects` key is reserved for SpiffWorkflow-managed BPMN data objects.

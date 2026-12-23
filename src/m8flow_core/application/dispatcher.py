@@ -239,6 +239,7 @@ def execute_command(
                 start_input=command.start_input,
                 start_key=command.start_key,
                 start_caller_id=command.start_caller_id,
+                start_input_max_bytes=command.start_input_max_bytes,
             )
         if isinstance(command, InitializeProcessInstanceWorkflowCommand):
             return initialize_process_instance_workflow(

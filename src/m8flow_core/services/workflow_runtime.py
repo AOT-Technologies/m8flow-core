@@ -340,8 +340,11 @@ def initialize_process_instance_from_definition(
     start_input: dict[str, Any] | None = None,
     start_key: str | None = None,
     start_caller_id: str | None = None,
+    start_input_max_bytes: int | None = None,
 ) -> ProcessInstanceModel | ProcessInstanceStartResult:
-    _validate_start_input(start_input, submission_metadata)
+    _validate_start_input(
+        start_input, submission_metadata, start_input_max_bytes=start_input_max_bytes
+    )
     _validate_start_key(start_key, start_caller_id)
     ensure_user_belongs_to_tenant(
         session, tenant_id=tenant_id, user_id=process_initiator_id
@@ -2614,7 +2617,20 @@ _START_INPUT_MAX_BYTES = 1_048_576
 def _validate_start_input(
     start_input: dict[str, Any] | None,
     submission_metadata: Mapping[str, Any] | None,
+    *,
+    start_input_max_bytes: int | None = None,
 ) -> None:
+    if start_input_max_bytes is not None and (
+        isinstance(start_input_max_bytes, bool)
+        or not isinstance(start_input_max_bytes, int)
+        or start_input_max_bytes <= 0
+    ):
+        raise ValidationError("start_input_max_bytes must be a positive integer")
+    max_bytes = (
+        _START_INPUT_MAX_BYTES
+        if start_input_max_bytes is None
+        else start_input_max_bytes
+    )
     if start_input is None:
         return
     if not isinstance(start_input, dict):
@@ -2671,9 +2687,9 @@ def _validate_start_input(
         serialized_size = len(serialized.encode("utf-8"))
     except UnicodeEncodeError as exc:
         raise ValidationError("start_input must contain valid UTF-8 text") from exc
-    if serialized_size > _START_INPUT_MAX_BYTES:
+    if serialized_size > max_bytes:
         raise ValidationError(
-            "start_input exceeds the 1 MiB serialized UTF-8 size limit"
+            f"start_input exceeds the serialized UTF-8 size limit of {max_bytes} bytes"
         )
 
 

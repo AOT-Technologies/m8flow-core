@@ -359,9 +359,10 @@ It takes the following fields:
 | `bpmn_process_id` | `str \| None` | No | Required for a collaboration. Use the participant's process ID from `executable_process_ids` |
 | `call_activity_resolver` | `CallActivityResolver \| None` | No | Resolves external `calledElement` references in the starting tenant |
 | `collaboration_correlation_key` | `str \| None` | No | For a collaboration only. An exact, case-sensitive key of 1 to 255 characters containing at least one non-whitespace character. The library generates a unique key when omitted |
-| `start_input` | `dict[str, Any] \| None` | No | Typed JSON object copied into workflow data. Maximum serialized UTF-8 size is 1 MiB. Rejects non-JSON values, non-string keys, non-finite numbers, `lane_owners`, `data_objects`, and keys starting with `__m8f_`. A key cannot also appear in `submission_metadata` |
+| `start_input` | `dict[str, Any] \| None` | No | Typed JSON object copied into workflow data. Maximum serialized UTF-8 size is 1 MiB by default; configure `start_input_max_bytes` to use a different positive byte limit. Rejects non-JSON values, non-string keys, non-finite numbers, `lane_owners`, `data_objects`, and keys starting with `__m8f_`. A key cannot also appear in `submission_metadata` |
 | `start_key` | `str \| None` | No | Optional opaque key, 1 to 255 characters, with at least one non-whitespace character and no NUL. Requires `start_caller_id`; scoped by tenant, caller, and process model |
 | `start_caller_id` | `str \| None` | No | Stable host-supplied identifier, 1 to 255 characters, required when `start_key` is set. Keep it stable across client replacement so retries resolve to the same instance |
+| `start_input_max_bytes` | `int \| None` | No | Positive serialized UTF-8 byte limit for `start_input`; defaults to 1,048,576 bytes. Booleans and non-integers are rejected. Validated even when `start_input` is `None` |
 
 Without `start_key`, this command returns `ProcessInstanceModel`, preserving the
 existing return type. With `start_key`, it returns `ProcessInstanceStartResult`,
@@ -429,7 +430,8 @@ Raises:
 - `StartKeyConflictError` if `start_key` was already used in the same caller and
   process-model scope for different request inputs. The error does not disclose
   the existing process instance ID.
-- `ValidationError` if `start_input` is not a valid JSON object, exceeds 1 MiB,
+- `ValidationError` if `start_input_max_bytes` is not a positive integer, or
+  `start_input` is not a valid JSON object or exceeds the effective byte limit,
   contains reserved keys, or overlaps `submission_metadata`.
 - `ServiceTaskExecutionError` if the workflow reaches a service task and the
   connector fails.

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from datetime import UTC, datetime, timedelta
 
@@ -619,6 +620,181 @@ def test_repeated_key_does_not_resume_a_suspended_interrupted_start(
     )
 
 
+def test_start_input_custom_size_limit_persists_json_payload(session: Session) -> None:
+    tenant, user = _seed_timer_start_admin(session, "start-input-custom-limit")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="start-input-custom-limit-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    payload = {"large": "x" * 1_048_577}
+
+    result = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            start_input=payload,
+            start_input_max_bytes=1_100_000,
+        ),
+    )
+    session.expire_all()
+    reloaded = session.get(ProcessInstanceModel, result.id)
+
+    assert reloaded is not None
+    assert reloaded.start_input == payload
+
+
+def test_start_input_custom_size_limit_uses_serialized_utf8_bytes(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "start-input-utf8-boundary")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="start-input-utf8-boundary-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    exact_payload = {"text": "\u00e9"}
+    exact_size = len(
+        json.dumps(exact_payload, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
+    base = {
+        "tenant_id": tenant.id,
+        "bpmn_process_definition_id": definition.id,
+        "process_initiator_id": user.id,
+        "start_input_max_bytes": exact_size,
+    }
+
+    accepted = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            **base, start_input=exact_payload
+        ),
+    )
+    with pytest.raises(ValidationError, match=f"{exact_size} bytes"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                **base, start_input={"text": "\u00e9x"}
+            ),
+        )
+
+    assert accepted.start_input == exact_payload
+    assert (
+        session.scalar(
+            select(ProcessInstanceModel.id)
+            .where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+            .order_by(ProcessInstanceModel.id.desc())
+        )
+        == accepted.id
+    )
+
+
+@pytest.mark.parametrize("max_bytes", [0, -1, True, "100", 1.5])
+def test_invalid_start_input_limit_is_rejected_without_input_or_instance(
+    session: Session, max_bytes: object
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, f"invalid-input-limit-{max_bytes}")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="invalid-input-limit-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+
+    with pytest.raises(ValidationError, match="start_input_max_bytes"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                start_input=None,
+                start_input_max_bytes=max_bytes,  # type: ignore[arg-type]
+            ),
+        )
+
+    assert (
+        session.scalar(
+            select(ProcessInstanceModel.id).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+        is None
+    )
+
+
+def test_repeated_start_revalidates_current_size_limit_without_changing_instance(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "repeat-start-input-limit")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="repeat-start-input-limit-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    payload = {"large": "x" * 100}
+    base = {
+        "tenant_id": tenant.id,
+        "bpmn_process_definition_id": definition.id,
+        "process_initiator_id": user.id,
+        "start_input": payload,
+        "start_key": "limit-retry-key",
+        "start_caller_id": "timer-tests",
+    }
+    first = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            **base, start_input_max_bytes=200
+        ),
+    )
+    accepted_repeat = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            **base, start_input_max_bytes=300
+        ),
+    )
+    original_state = first.instance.workflow_state_json
+
+    with pytest.raises(ValidationError, match="1 bytes"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                **base, start_input_max_bytes=1
+            ),
+        )
+
+    session.expire_all()
+    unchanged = session.get(ProcessInstanceModel, first.instance.id)
+    assert accepted_repeat.created is False
+    assert accepted_repeat.instance.id == first.instance.id
+    assert unchanged is not None
+    assert unchanged.start_input == payload
+    assert unchanged.workflow_state_json == original_state
+
+
 def test_workflow_build_failure_leaves_keyed_start_retryable(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -822,6 +998,7 @@ def test_start_key_is_scoped_by_tenant_caller_model_and_survives_updates(
     assert first_a.instance.start_key == "tenant-scoped-key"
     assert same_host_different_user.created is False
     assert same_host_different_user.instance.id == first_a.instance.id
+    assert same_host_different_user.instance.process_initiator_id == user_a.id
     assert different_caller.created is True
     assert different_caller.instance.id != first_a.instance.id
     assert different_model.created is True

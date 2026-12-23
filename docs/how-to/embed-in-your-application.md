@@ -160,13 +160,39 @@ To seed metadata when the process starts, use
 `InitializeProcessInstanceFromDefinitionCommand.submission_metadata`.
 
 For structured start data, pass a JSON object through `start_input`. Unlike
-`submission_metadata`, it preserves JSON types and is limited to 1 MiB of
-serialized UTF-8. Use `start_key` when a caller may retry after a timeout, and
-provide a stable `start_caller_id` for the host integration. Matching requests
-in that caller and process model scope return the same instance. Check
-`result.created` to tell whether this call created it, and use `result.instance`
-for the process model. Keep the caller ID stable when replacing a client. These
-keys do not prevent an external call from running more than once.
+`submission_metadata`, it preserves JSON types and defaults to a 1 MiB
+serialized UTF-8 limit. A host can configure a larger or smaller positive byte
+limit on each `InitializeProcessInstanceFromDefinitionCommand`:
+
+```python
+api.InitializeProcessInstanceFromDefinitionCommand(
+    tenant_id=tenant_id,
+    bpmn_process_definition_id=definition_id,
+    process_initiator_id=user_id,
+    start_input=form_values,
+    start_input_max_bytes=workflow_settings.start_input_max_bytes,
+)
+```
+
+Read this setting from trusted host configuration. Do not let an external
+request choose its own limit. Core stores `start_input` on the process instance
+and in the workflow state, so account for both persisted copies when sizing
+database storage. Pass references to large files instead of embedding file
+contents in start input. The configured limit is checked on every repeated
+start request too; lowering it can cause a retry to be rejected even when the
+original start was accepted under a larger limit.
+
+Use `start_key` when a caller may retry after a timeout, and provide a stable
+`start_caller_id` for the host integration. This ID identifies the integration,
+not the initiating user or a credential, and should remain stable across client
+replacement. Matching requests in that caller and process model scope return
+the same instance to any caller that is authorized to start the process. The
+original process initiator remains unchanged. If the host requires retries to
+come from the same user, compare `result.instance.process_initiator_id` with
+the current user before returning the result. Check `result.created` to tell
+whether this call created the instance, and use `result.instance` for the
+process model. These keys do not prevent an external call from running more
+than once.
 
 ## Assign tasks through lanes
 

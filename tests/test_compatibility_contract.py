@@ -127,6 +127,7 @@ EXPECTED_COMMAND_FIELDS = {
         "start_input",
         "start_key",
         "start_caller_id",
+        "start_input_max_bytes",
     ],
     InitializeProcessInstanceWorkflowCommand: [
         "tenant_id",
@@ -181,6 +182,8 @@ def test_public_command_and_query_field_order_is_compatible() -> None:
     for model, expected_fields in EXPECTED_QUERY_FIELDS.items():
         assert [field.name for field in fields(model)] == expected_fields
         assert fields(model)[0].name == "tenant_id"
+
+    assert fields(InitializeProcessInstanceFromDefinitionCommand)[-1].default is None
 
 
 def test_public_result_models_retain_response_attributes() -> None:
