@@ -27,6 +27,7 @@ from m8flow_core.models.scheduler_job import SchedulerJobModel, SchedulerJobType
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
+from m8flow_core.services.call_activities import CallActivityResolver
 from m8flow_core.services.collaboration_delivery import (
     execute_collaboration_message_job,
 )
@@ -190,6 +191,7 @@ def run_due_scheduler_jobs(
     limit: int = 100,
     worker_id: str = "inline",
     tenant_id: str | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> int:
     occurred_at = _resolve_timestamp(now)
     claimed_jobs = claim_due_scheduler_jobs(
@@ -208,6 +210,7 @@ def run_due_scheduler_jobs(
                 session,
                 job=job,
                 occurred_at=occurred_at,
+                call_activity_resolver=call_activity_resolver,
             )
         except BpmnCoreError as exc:
             _release_scheduler_job_lock(
@@ -244,6 +247,7 @@ def _execute_claimed_scheduler_job(
     *,
     job: SchedulerJobModel,
     occurred_at: datetime,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> bool:
     if job.job_type == SchedulerJobType.intermediate_timer.value:
         _execute_intermediate_timer_job(
@@ -271,6 +275,7 @@ def _execute_claimed_scheduler_job(
             session,
             job=job,
             occurred_at=occurred_at,
+            call_activity_resolver=call_activity_resolver,
         )
         return True
     if job.job_type == SchedulerJobType.collaboration_message.value:
@@ -463,6 +468,7 @@ def _execute_timer_start_occurrence(
     *,
     job: SchedulerJobModel,
     occurred_at: datetime,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> None:
     if job.bpmn_process_definition_id is None:
         delete_scheduler_job(
@@ -500,22 +506,25 @@ def _execute_timer_start_occurrence(
         occurred_at=occurred_at,
     )
     process_id = timer_task_payload.get("bpmn_process_id")
-    try:
-        _initialize_process_instance_from_timer_start_definition(
-            session,
-            tenant_id=job.m8f_tenant_id,
-            process_definition_id=job.bpmn_process_definition_id,
-            process_initiator_id=system_user.id,
-            timer_start_task_spec_name=_scheduler_job_task_spec_name(
-                timer_task_payload
-            ),
-            bpmn_process_id=process_id if isinstance(process_id, str) else None,
-            started_at=occurred_at,
-        )
-    except (ServiceTaskExecutionError, CompensationExecutionError):
-        # A failed automatic step is a completed timer occurrence. The runtime
-        # has persisted the failed instance in this transaction; do not replay it.
-        pass
+    # A failed resolution must leave the occurrence retryable without a partial
+    # parent instance or host-owned call-release snapshots.
+    with session.begin_nested():
+        try:
+            _initialize_process_instance_from_timer_start_definition(
+                session,
+                tenant_id=job.m8f_tenant_id,
+                process_definition_id=job.bpmn_process_definition_id,
+                process_initiator_id=system_user.id,
+                timer_start_task_spec_name=_scheduler_job_task_spec_name(
+                    timer_task_payload
+                ),
+                bpmn_process_id=process_id if isinstance(process_id, str) else None,
+                started_at=occurred_at,
+                call_activity_resolver=call_activity_resolver,
+            )
+        except (ServiceTaskExecutionError, CompensationExecutionError):
+            # The runtime persisted the failed instance; consume this occurrence.
+            pass
     delete_scheduler_job(
         session,
         tenant_id=job.m8f_tenant_id,

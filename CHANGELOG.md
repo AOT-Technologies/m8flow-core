@@ -80,6 +80,10 @@ and what each version part means.
 
 ### Fixed
 
+- Timer Start definitions with external Call Activities now import and schedule
+  without resolving child processes. Scheduled timer occurrences accept a
+  tenant-aware Call Activity resolver and roll back partial starts on failure.
+
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.
 
