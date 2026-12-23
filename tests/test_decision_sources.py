@@ -640,6 +640,42 @@ def test_child_single_dmn_and_parent_sources_from_different_documents_fail() -> 
         _child_dmn_and_parent_sources(OTHER_RISK_DMN)
 
 
+CHILD_DISCOUNT_BPMN = order_bpmn(decisions=("dmn2_discount",), process_id=CHILD_ID)
+
+
+def _share_two_decision_document(*, child_single: bool):
+    """Parent and child both use dmn2_discount from BOTH_DMN, which has two
+    decisions; one through a single DMN, the other through decision sources."""
+    source = {"dmn2_discount": api.DecisionSource("dmn2_discount", BOTH_DMN)}
+    child = (
+        api.CallActivityDefinition(CHILD_ID, CHILD_DISCOUNT_BPMN, dmn_xml=BOTH_DMN)
+        if child_single
+        else api.CallActivityDefinition(
+            CHILD_ID, CHILD_DISCOUNT_BPMN, decision_sources=source
+        )
+    )
+    return _build_workflow(
+        bpmn_xml=_parent_bpmn(parent_decision="dmn2_discount"),
+        dmn_xml=None if child_single else BOTH_DMN,
+        bpmn_process_id="parent",
+        call_activity_resolver=lambda _c: child,
+        call_activity_context=_call_context(),
+        decision_sources=source if child_single else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "child_single", [True, False], ids=["single-dmn-first", "sources-first"]
+)
+def test_a_shared_two_decision_document_runs_in_either_order(child_single) -> None:
+    """Spiff's own parser can't read a document with two decisions; the shared
+    decision must keep the single-decision parser whichever path loads first."""
+    workflow = _share_two_decision_document(child_single=child_single)
+    workflow.do_engine_steps()
+    assert workflow.completed
+    assert "discount_percent" in workflow.last_task.data
+
+
 def test_single_dmns_still_replace_each_other_as_before() -> None:
     """Without decision sources, the single-DMN path is unchanged."""
     parser = _RuntimeSpiffBpmnParser(validator=None, use_noop_dmn_engine=False)
@@ -734,15 +770,29 @@ def test_definition_imported_with_sources_never_skips_its_rules(
         _start(session, tenant, user, definition)
 
 
-def test_reimport_without_sources_returns_to_todays_path(session: Session) -> None:
+def test_reimport_without_sources_keeps_the_marker(session: Session) -> None:
+    """A re-import from a process without a resolver can't turn rules into no-ops."""
     tenant, user = _seed(session)
     bpmn = order_bpmn()
     _import(session, tenant, user, bpmn, decision_sources=two_file_sources())
     definition = _import(session, tenant, user, bpmn)
+    assert definition.properties_json["__m8f_decision_sources"] == [
+        "dmn2_discount",
+        "dmn2_risk",
+    ]
+    with pytest.raises(api.DecisionResolutionError, match="no decision source"):
+        _start(session, tenant, user, definition)
+
+
+def test_reimport_with_a_single_dmn_returns_to_todays_path(session: Session) -> None:
+    tenant, user = _seed(session)
+    bpmn = order_bpmn(decisions=("dmn2_discount",))
+    sources = {"dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)}
+    _import(session, tenant, user, bpmn, decision_sources=sources)
+    definition = _import(session, tenant, user, bpmn, source_dmn_xml=DISCOUNT_DMN)
     assert "__m8f_decision_sources" not in definition.properties_json
     instance = _start(session, tenant, user, definition)
-    assert instance.status == api.ProcessInstanceStatus.complete
-    assert "discount_percent" not in _data(instance)
+    assert _data(instance)["discount_percent"] == 15
 
 
 def test_import_without_sources_keeps_todays_behaviour(session: Session) -> None:

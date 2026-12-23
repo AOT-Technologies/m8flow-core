@@ -115,15 +115,16 @@ def add_decision_sources(
             )
         _reject_unsupported(element, decision_id, source.file_name)
         if decision_id in parser.dmn_parsers:
-            if documents_by_id.get(decision_id) == xml:
-                # The same decision from the same document, already loaded from
-                # sources or a single DMN: keep it, and protect it from now on.
-                registered.add(decision_id)
+            if documents_by_id.get(decision_id) != xml:
+                raise DecisionResolutionError(
+                    f"Decision id {decision_id!r}{_in_file(source.file_name)} is "
+                    "defined more than once"
+                )
+            if isinstance(parser.dmn_parsers[decision_id], SingleDecisionDmnParser):
+                registered.add(decision_id)  # the same decision, shared
                 continue
-            raise DecisionResolutionError(
-                f"Decision id {decision_id!r}{_in_file(source.file_name)} is "
-                "defined more than once"
-            )
+            # Loaded from the same document by a single DMN. Spiff's parser
+            # can't read a document with several decisions, so bind this one.
         dmn_parser = SingleDecisionDmnParser(
             parser, node, namespaces, element, filename=source.file_name
         )
@@ -160,6 +161,13 @@ def add_single_dmn(parser: Any, dmn_xml: bytes, *, filename: str) -> None:
             f"Decision id {', '.join(repr(r) for r in replaced)} in {filename} is "
             "defined more than once"
         )
+    # The same document replaced a source's decision: keep the source's parser,
+    # which reads one decision of a document with several.
+    for decision_id in registered:
+        kept = before.get(decision_id)
+        if kept is not None and parser.dmn_parsers.get(decision_id) is not kept:
+            parser.dmn_parsers[decision_id] = kept
+            parser.dmn_parsers_by_name[kept.get_name()] = kept
     for decision_id, dmn_parser in parser.dmn_parsers.items():
         if dmn_parser is not before.get(decision_id):
             documents_by_id[decision_id] = dmn_xml

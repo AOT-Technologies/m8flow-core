@@ -66,7 +66,9 @@ and what each version part means.
   A single `dmn_xml` document can't replace a decision that a call-activity
   child or parent registered from decision sources; that fails with
   `DecisionResolutionError` too. The same document may be shared between the
-  two paths in either order. Without decision sources, every definition runs
+  two paths in either order, including a document with several decisions.
+  A re-import keeps a definition on decision sources unless it passes
+  `source_dmn_xml`. Without decision sources, every definition runs
   exactly as before, including the single `source_dmn_xml` document and the
   no-op engine when a definition has no DMN.
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited

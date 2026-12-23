@@ -314,8 +314,10 @@ def import_bpmn_process_definition(
                 COLLABORATION_PROPERTY_KEY: collaboration,
             }
         # Record that this definition needs decision sources, so a later build
-        # without a resolver fails instead of running its rules as no-ops. A
-        # re-import without sources returns the definition to today's path.
+        # without a resolver fails instead of running its rules as no-ops. Only
+        # a re-import with a single source_dmn_xml returns it to today's path; a
+        # re-import with neither, say from a process without a resolver, keeps
+        # the marker.
         if decision_sources is not None:
             definition.properties_json = {
                 **definition.properties_json,
@@ -323,7 +325,10 @@ def import_bpmn_process_definition(
                     called_decision_ids(source_bpmn_xml_text)
                 ),
             }
-        elif DECISION_SOURCES_PROPERTY_KEY in definition.properties_json:
+        elif (
+            source_dmn_xml is not None
+            and DECISION_SOURCES_PROPERTY_KEY in definition.properties_json
+        ):
             definition.properties_json = {
                 key: value
                 for key, value in definition.properties_json.items()

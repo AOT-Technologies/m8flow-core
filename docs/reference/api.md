@@ -479,9 +479,9 @@ Sources reach a workflow build in two ways:
    mapping, or `None` to keep the single-document path. A definition imported
    with `decision_sources` can't take that path: if no resolver is installed, or
    the resolver returns `None`, its builds fail with `DecisionResolutionError`
-   instead of running its Business Rule Tasks as no-ops. Re-import it without
-   `decision_sources`, with no resolver installed, to return it to the
-   single-document path. Core doesn't ask the resolver for a BPMN that calls no
+   instead of running its Business Rule Tasks as no-ops. A re-import without
+   decision sources keeps this. To return it to the single-document path,
+   re-import it with `source_dmn_xml`, with no resolver installed. Core doesn't ask the resolver for a BPMN that calls no
    decisions. Install it once with
    `set_default_decision_source_resolver(resolver)` (pass `None` to remove it),
    or for one block with `decision_source_resolver_scope(resolver)`. Every
