@@ -290,6 +290,9 @@ def suspend_process_instance(
         process_instance_id=process_instance_id,
         lock=True,
     )
+    from m8flow_core.services.signal_registry import lock_process_instance
+
+    lock_process_instance(session, process_instance)
     require_command_authorization(
         session,
         tenant_id=tenant_id,
@@ -348,6 +351,15 @@ def error_process_instance(
         process_instance_id=process_instance_id,
         lock=True,
     )
+    from m8flow_core.services.signal_registry import (
+        lock_process_instance,
+        retire_instance_signals,
+    )
+
+    if not execution_failed:
+        # The runtime may save its own failure in a separate session, which
+        # would wait for the lock its caller holds.
+        lock_process_instance(session, process_instance)
     if process_instance.status == ProcessInstanceStatus.error.value:
         return process_instance
     if process_instance.status == ProcessInstanceStatus.complete.value:
@@ -364,7 +376,6 @@ def error_process_instance(
 
     occurred_at = _resolve_timestamp(errored_at)
     from m8flow_core.services.message_registry import retire_instance_messages
-    from m8flow_core.services.signal_registry import retire_instance_signals
 
     retire_instance_messages(session, process_instance)
     retire_instance_signals(session, process_instance)

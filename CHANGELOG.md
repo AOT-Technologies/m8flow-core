@@ -108,6 +108,10 @@ and what each version part means.
   or being cancelled no longer deadlocks with that command on PostgreSQL. Every
   command, and every message and signal delivery, now locks the instance's
   scheduler jobs before the instance, as the scheduler does.
+- Suspend, resume and error now wait for a command that is still ending the
+  same instance, then refuse it. Before, on PostgreSQL, they could overwrite
+  `cancelled` or `terminated` when the workflow had no compensation, signals or
+  messages, which left an active instance with no open tasks.
 - When a human undo task's own script fails, the undo run is now recorded as
   failed and the instance moves to `error` with a recovery point, so a retry
   reopens the task. Before, `CompleteTaskCommand` raised `WorkflowTaskException`

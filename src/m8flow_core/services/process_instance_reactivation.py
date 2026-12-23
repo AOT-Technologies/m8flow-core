@@ -66,6 +66,12 @@ def resume_process_instance(
         process_instance_id=process_instance_id,
         lock=True,
     )
+    from m8flow_core.services.signal_registry import (
+        lock_process_instance,
+        refresh_instance_signal_subscriptions,
+    )
+
+    lock_process_instance(session, process_instance)
     require_command_authorization(
         session,
         tenant_id=tenant_id,
@@ -97,10 +103,6 @@ def resume_process_instance(
         occurred_at=occurred_at,
         user_id=user_id,
     )
-    from m8flow_core.services.signal_registry import (
-        refresh_instance_signal_subscriptions,
-    )
-
     refresh_instance_signal_subscriptions(session, process_instance, occurred_at)
     refresh_instance_messages(session, process_instance)
     refresh_resumed_instance_runtime(session, process_instance, occurred_at)

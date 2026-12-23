@@ -210,6 +210,43 @@ def test_human_undo_step_keeps_instance_cancelling_until_done(session, operator)
     assert open_task_ids(session, instance_id) == []
 
 
+def test_cancel_while_a_thrown_undo_waits_for_a_person(session, operator):
+    """The running undo goes on, then the rest is undone, each step once."""
+    source = process_xml(
+        undoable("A", "a = 1", '<userTask id="UndoA" isForCompensation="true"/>')
+        + undoable("Z", "z = 1", undo_script("Z", "z = 0"))
+        + '<intermediateThrowEvent id="ThrowA">'
+        '<compensateEventDefinition activityRef="A"/></intermediateThrowEvent>'
+        '<userTask id="Review"/><endEvent id="Closed"/>',
+        ("Opened", "OpenCase"),
+        ("OpenCase", "A"),
+        ("A", "Z"),
+        ("Z", "ThrowA"),
+        ("ThrowA", "Review"),
+        ("Review", "Closed"),
+    )
+    instance_id = start_xml(session, operator, "thrown-undo", source)
+    [undo_a] = open_items(session, instance_id)
+    assert undo_a.task_name == "UndoA"
+
+    assert cancel(session, operator, instance_id).status == "cancelling"
+    assert [item.id for item in open_items(session, instance_id)] == [undo_a.id]
+    assert undo_order(session, instance_id) == []
+
+    finish(session, operator, instance_id, "UndoA")
+
+    assert status(session, instance_id) == "cancelled"
+    assert undo_order(session, instance_id) == ["A", "Z"]
+    assert open_task_ids(session, instance_id) == []
+    attempts = {
+        r.activity_id: r.attempts
+        for r in api.execute_query(
+            session, api.GetProcessInstanceCompensationsQuery(TENANT, instance_id)
+        )
+    }
+    assert attempts == {"A": 1, "Z": 1}
+
+
 def test_failed_undo_step_recovers_with_retry_and_ends_cancelled(engine):
     with Session(engine) as session:
         session.add(M8flowTenantModel(id=TENANT, name="Bank", slug=TENANT))
@@ -835,6 +872,58 @@ def test_cancel_and_another_command_do_not_deadlock(postgres, model, other):
         assert [
             item for item in open_task_ids(session, instance_id) if item != "RecallCard"
         ] == []
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("cancel", "suspend"),
+        ("cancel", "error"),
+        ("terminate", "suspend"),
+        ("terminate", "error"),
+        ("terminate", "resume"),
+    ],
+)
+def test_command_that_waited_for_an_ending_is_refused(postgres, first, second):
+    """``kyc-review-no-undo`` has no undo steps, signals or messages."""
+    commands = {
+        "cancel": api.CancelProcessInstanceCommand,
+        "terminate": api.TerminateProcessInstanceCommand,
+        "suspend": api.SuspendProcessInstanceCommand,
+        "error": api.ErrorProcessInstanceCommand,
+        "resume": api.ResumeProcessInstanceCommand,
+    }
+    operator, instance_id = commit_start(postgres, "kyc-review-no-undo")
+    if second == "resume":
+        with Session(postgres) as session, session.begin():
+            api.execute_command(
+                session, commands["suspend"](TENANT, instance_id, operator)
+            )
+
+    with ThreadPoolExecutor(1) as pool:
+        with Session(postgres) as session, session.begin():
+            ended = api.execute_command(
+                session, commands[first](TENANT, instance_id, operator)
+            ).status
+            waiting = pool.submit(
+                run_together,
+                postgres,
+                commands[second](TENANT, instance_id, operator),
+            )
+            wait_for_a_lock(postgres)
+        [outcome] = waiting.result(30)
+
+    assert isinstance(outcome, api.InvalidStateError)
+    with Session(postgres) as session:
+        assert status(session, instance_id) == ended
+        assert open_task_ids(session, instance_id) == []
+        for reopen in ("resume", "retry"):
+            command = {
+                "resume": api.ResumeProcessInstanceCommand,
+                "retry": api.RetryProcessInstanceCommand,
+            }[reopen]
+            with pytest.raises(api.InvalidStateError):
+                api.execute_command(session, command(TENANT, instance_id, operator))
 
 
 class FailingPayment:
