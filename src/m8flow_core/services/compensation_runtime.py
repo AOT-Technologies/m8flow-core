@@ -35,6 +35,7 @@ from m8flow_core.services.data_stores import (
     bind_data_store_specs,
     refresh_data_store_task,
 )
+from m8flow_core.services.error_escalation_runtime import clear_own_error_details
 from m8flow_core.services.manual_task_retries import MANUAL_RETRY_CHECKPOINT_KEY
 
 
@@ -554,6 +555,7 @@ class CompensationCoordinator:
             return False
         task = tasks[0]
         task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+        clear_own_error_details(task)
         bpmn_id = getattr(task.task_spec, "bpmn_id", None)
         checkpoint = (
             checkpoint_factory(task)

@@ -6,15 +6,21 @@
 from __future__ import annotations
 
 import json
+import socket
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from urllib.error import URLError
 
 import pytest
 
 from m8flow_core import api
+from m8flow_core.services import connector_proxy_service_tasks
+from m8flow_core.services.connector_proxy_service_tasks import (
+    _connector_proxy_json_request,
+)
 from m8flow_core.services.service_tasks import CONNECTOR_PROXY_COMMANDS_PATH
 
 
@@ -249,6 +255,107 @@ def test_connector_proxy_error_keeps_the_proxy_error_code(proxy_status: int) -> 
 
     assert exc_info.value.error_code == "HttpError404"
     assert "Received Error" in str(exc_info.value)
+
+
+@contextmanager
+def _stalling_proxy(sent: bytes) -> Iterator[str]:
+    """Accept calls, send only ``sent``, and never finish the reply."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        clients: list[socket.socket] = []
+
+        def serve() -> None:
+            with suppress(OSError):
+                while True:
+                    client, _ = server.accept()
+                    clients.append(client)
+                    client.recv(65536)
+                    client.sendall(sent)
+
+        Thread(target=serve, daemon=True).start()
+        host, port = server.getsockname()
+        yield f"http://{host}:{port}"
+        for client in clients:
+            client.close()
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        pytest.param(b"", id="no-reply"),
+        pytest.param(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", id="body"),
+        pytest.param(b"HTTP/1.1 500 No\r\nContent-Length: 9\r\n\r\n", id="error-body"),
+    ],
+)
+def test_connector_proxy_timeout_has_an_error_code(sent: bytes) -> None:
+    with _stalling_proxy(sent) as base_url:
+        with pytest.raises(api.ServiceTaskExecutionError) as exc_info:
+            _connector_proxy_json_request(
+                base_url=base_url,
+                path="/v1/do/http/GetRequestV2",
+                method="POST",
+                payload={},
+                timeout_seconds=0.2,
+                operation_id="http/GetRequestV2",
+            )
+    assert exc_info.value.error_code == "ConnectorTimeout"
+    assert "http/GetRequestV2" in str(exc_info.value)
+    assert "0.2s" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("reason", "error_code"),
+    [
+        (TimeoutError("timed out"), "ConnectorTimeout"),
+        (ConnectionRefusedError("refused"), None),
+    ],
+)
+def test_connector_proxy_connect_failure(
+    monkeypatch: pytest.MonkeyPatch, reason: OSError, error_code: str | None
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise URLError(reason)
+
+    monkeypatch.setattr(connector_proxy_service_tasks, "open_http_url", fail)
+    with pytest.raises(api.ServiceTaskExecutionError) as exc_info:
+        _connector_proxy_json_request(
+            base_url="http://proxy.test",
+            path="/v1/do/http/GetRequestV2",
+            method="POST",
+            payload={},
+            timeout_seconds=5,
+            operation_id="http/GetRequestV2",
+        )
+    assert exc_info.value.error_code == error_code
+
+
+@pytest.mark.parametrize(
+    ("proxy_status", "payload", "body"),
+    [
+        (
+            200,
+            {
+                "command_response": {"body": {"reason": "private"}},
+                "error": {"error_code": "HttpError404", "message": "HTTP 404"},
+            },
+            '{"reason": "private"}',
+        ),
+        (500, {"reason": "private"}, '{"reason": "private"}'),
+    ],
+)
+def test_connector_proxy_error_keeps_the_response_body_out_of_the_message(
+    proxy_status: int, payload: object, body: str
+) -> None:
+    path = "/v1/do/http/GetRequestV2"
+    state = _FakeConnectorProxyState(
+        command_catalog=[{"id": "http/GetRequestV2", "parameters": []}],
+        responses_by_path={("POST", path): _ProxyResponse(proxy_status, payload)},
+    )
+    with _fake_connector_proxy_server(state) as base_url:
+        registry = api.build_connector_proxy_service_task_registry(base_url)
+        with pytest.raises(api.ServiceTaskExecutionError) as exc_info:
+            registry.execute(api.ServiceTaskRequest(operation_id="http/GetRequestV2"))
+    assert "private" not in str(exc_info.value)
+    assert exc_info.value.response_body == body
 
 
 def test_connector_proxy_connector_rejects_reserved_request_keys() -> None:

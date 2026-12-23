@@ -21,9 +21,6 @@ from SpiffWorkflow.bpmn.specs.control import StartEventSplit
 from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
     ConditionalEventDefinition,
 )
-from SpiffWorkflow.bpmn.specs.event_definitions.item_aware_event import (
-    ErrorEventDefinition,
-)
 from SpiffWorkflow.bpmn.specs.event_definitions.multiple import MultipleEventDefinition
 from SpiffWorkflow.bpmn.specs.event_definitions.simple import NoneEventDefinition
 from SpiffWorkflow.bpmn.specs.event_definitions.timer import (
@@ -32,7 +29,6 @@ from SpiffWorkflow.bpmn.specs.event_definitions.timer import (
     TimeDateEventDefinition,
     TimerEventDefinition,
 )
-from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import BoundaryEvent
 from SpiffWorkflow.bpmn.specs.mixins.events.start_event import StartEvent
 from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
@@ -107,6 +103,12 @@ from m8flow_core.services.compensation_runtime import (
     runtime_tasks,
 )
 from m8flow_core.services.data_stores import has_data_stores, refresh_data_store_task
+from m8flow_core.services.error_escalation_runtime import (
+    ERROR_DETAILS_KEY,
+    clear_own_error_details,
+    record_error_details,
+    throw_error_from_task_code,
+)
 from m8flow_core.services.event_subprocess_runtime import (
     advance_event_subprocesses,
     pending_timer,
@@ -1814,10 +1816,16 @@ def _run_workflow_with_service_task_failure_handling(
             workflow, "_m8f_manual_retry_limits_by_scope", {}
         )
         if comp := coordinator(workflow):
-            comp.run(
-                retry_limits=retry_limits,
-                checkpoint_factory=_serialize_task_retry_checkpoint,
-            )
+            try:
+                comp.run(
+                    retry_limits=retry_limits,
+                    checkpoint_factory=_serialize_task_retry_checkpoint,
+                )
+            except Exception as exc:
+                # Import rejects error catchers in these models: this only keeps
+                # the details of the failure.
+                _throw_bpmn_error_from_task_code(workflow, exc)
+                raise
         else:
             _run_all_catching_bpmn_errors(
                 workflow,
@@ -1895,7 +1903,7 @@ def _run_all_catching_bpmn_errors(
     """Run the workflow, handing BPMN errors raised by task code to a catcher.
 
     A script's ``BpmnError`` or a connector's coded ``ServiceTaskExecutionError``
-    goes to the nearest waiting error boundary that matches its code.
+    goes to the nearest error boundary or event subprocess that matches its code.
     Any other failure, or one with no catcher, propagates unchanged.
     """
     original_run_next = workflow.run_next
@@ -1921,6 +1929,7 @@ def _run_all_catching_bpmn_errors(
             # checkpoint from its earlier failure. Drop it before serializing
             # the next pre-run image to prevent recursive snapshot growth.
             task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+            clear_own_error_details(task)
         scoped_limits = (
             retry_limits_by_scope.get(task.workflow.spec.name)
             if task is not None and retry_limits_by_scope is not None
@@ -1970,37 +1979,41 @@ def _run_all_catching_bpmn_errors(
 
 
 def _throw_bpmn_error_from_task_code(workflow: BpmnWorkflow, exc: Exception) -> bool:
-    """Deliver ``exc`` to a matching error catcher; True when one caught it."""
-    # Spiff wraps a script's exception without keeping it, raising the wrapper
-    # while handling it, so the script's own exception is the wrapper's context.
-    cause = exc.__context__ if isinstance(exc, WorkflowTaskException) else exc
-    if isinstance(cause, BpmnError):
-        code, message = cause.code, cause.message
-    elif isinstance(cause, ServiceTaskExecutionError) and cause.error_code:
-        code, message = cause.error_code, str(cause)
-    else:
-        return False
+    """Deliver ``exc`` to a matching error catcher; True when one caught it.
+
+    Uncaught, its details stay on the failed task, whichever run it failed in.
+    """
     failed = _failed_task(workflow, exc)
     if failed is None:
         return False
-    catcher = _nearest_error_catcher(failed, code)
-    if catcher is None:
-        return False
-    failed.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
-    # Spiff marked the task ERROR. Put it back to running so the interrupting
-    # boundary cancels it, as it would any activity it interrupts.
-    failed._set_state(TaskState.STARTED)
-    definition = catcher.task_spec.event_definition
-    catcher.task_spec.catch(
-        catcher, BpmnEvent(definition, payload={"code": code, "message": message})
-    )
-    catcher.task_spec._update(catcher)
-    # The error interrupts now: run the boundary so the activity is cancelled
-    # before any other ready task in it (another loop instance, a parallel
-    # path in a sub-process) gets to run.
-    if catcher.task_spec.cancel_activity and catcher.state == TaskState.READY:
-        catcher.run()
-    return True
+    # Spiff wraps a script's exception without keeping it, raising the wrapper
+    # while handling it, so the script's own exception is the wrapper's context.
+    cause = exc.__context__ if isinstance(exc, WorkflowTaskException) else exc
+    code: str | None = None
+    message: str | None
+    response_body = None
+    is_bpmn_error = False
+    if isinstance(cause, BpmnError):
+        code, message, is_bpmn_error = cause.code, cause.message, True
+    elif isinstance(cause, ServiceTaskExecutionError):
+        code, message = cause.error_code, str(cause)
+        response_body, is_bpmn_error = cause.response_body, bool(code)
+    elif isinstance(exc, WorkflowTaskException):
+        message = str(exc).strip()
+    else:
+        # The text of any other exception may carry internals such as SQL.
+        message = type(exc).__name__
+    if is_bpmn_error and throw_error_from_task_code(
+        failed, code=code, message=message, response_body=response_body
+    ):
+        failed.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+        return True
+    # An uncaught error end event has recorded its own.
+    if ERROR_DETAILS_KEY not in failed.internal_data:
+        record_error_details(
+            failed, code=code, message=message, response_body=response_body
+        )
+    return False
 
 
 def _failed_task(workflow: BpmnWorkflow, exc: Exception) -> Any:
@@ -2017,37 +2030,6 @@ def _failed_task(workflow: BpmnWorkflow, exc: Exception) -> Any:
         for task in scope.get_tasks(state=TaskState.ERROR)
     }
     return next(iter(errored.values())) if len(errored) == 1 else None
-
-
-def _nearest_error_catcher(failed: Any, code: str) -> Any:
-    """The waiting error boundary closest to ``failed``.
-
-    Walks up from the failed task through its ancestors, and on through the
-    activity hosting each sub-process, so only a boundary attached to the
-    failing activity, or to an activity it runs inside (a sub-process or a
-    multi-instance activity), can catch. A boundary on a parallel sibling is
-    never on that path. Matches on the error code; a catcher with no code
-    catches every error. Error event subprocesses are not covered here.
-    """
-    task = failed
-    while task is not None:
-        # Spiff puts an activity and its boundary events under one split task.
-        for sibling in task.parent.children if task.parent else ():
-            definition = getattr(sibling.task_spec, "event_definition", None)
-            if (
-                isinstance(sibling.task_spec, BoundaryEvent)
-                and sibling.state == TaskState.WAITING
-                and isinstance(definition, ErrorEventDefinition)
-                and definition.code in (None, code)
-            ):
-                return sibling
-        if task.parent is None and task.workflow.parent_task_id is not None:
-            task = task.workflow.top_workflow.get_task_from_id(
-                task.workflow.parent_task_id
-            )
-        else:
-            task = task.parent
-    return None
 
 
 def _persist_workflow_task_failure_state_in_independent_session(
