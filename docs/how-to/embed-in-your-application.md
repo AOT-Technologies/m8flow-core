@@ -176,8 +176,15 @@ user in the tenant are skipped with a logged warning.
 
 A script task in the BPMN can also set `lane_owners` at run time, as the
 `conditional-approval.bpmn` and `parallel_review_poc.bpmn` fixtures do. A
-`lane_owners` mapping in the task's data replaces the definition's mapping for
-that task and later tasks of the same instance, until a script changes it.
+`lane_owners` mapping in the task's data replaces the definition's whole mapping
+for that task and later tasks of the same instance. To go back to the
+definition's owners, set `lane_owners = None` in a later script. An empty
+mapping, or one that leaves out a lane, gives that lane no named owners.
+
+Only the definition and its scripts can set `lane_owners`. The library ignores
+that key in task payloads, start data, facts, and process metadata. To let a
+form choose an owner, submit the choice under another name and have a script use
+it, for example `lane_owners = {"Manager": [approver]}`.
 
 A task with no lane goes to the user who started the instance. To send a
 lane's tasks to that user too, list the lane in `initiator_lanes`:

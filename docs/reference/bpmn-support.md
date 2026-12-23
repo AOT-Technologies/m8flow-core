@@ -141,12 +141,18 @@ is empty or only whitespace, counts as no lane.
    `lane_owners` are potential owners, labelled `lane_owner`. The mapping
    comes from `properties_json["lane_owners"]`, unless the task's data has a
    `lane_owners` mapping (for example, set by an earlier script task), which
-   replaces it. Identifiers that match no user in the tenant are skipped with a
-   logged warning.
+   replaces all of it: a lane that mapping leaves out has no named owners.
+   A `lane_owners` value submitted with a form, start data, facts, or process
+   metadata is ignored, so people can't choose who works on later tasks.
+   Identifiers that match no user in the tenant are skipped with a logged
+   warning.
 4. **Named owners don't join the lane group.** Being named makes a user an
    owner of that task only, not of other tasks in the lane. A script's
    `lane_owners` stays in the process data, so later tasks of the same
-   instance use it too; set `lane_owners = {}` in a later script to clear it.
+   instance use it too. To go back to the definition's owners, set
+   `lane_owners = None` in a later script. Setting `lane_owners = {}` instead
+   removes every named owner, including the definition's, so later tasks go to
+   the lane group only.
 5. **Lane group members.** Each tenant has one group per lane. Every other
    tenant member of the lane group is a potential owner, labelled
    `lane_assignment`.

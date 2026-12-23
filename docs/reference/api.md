@@ -307,7 +307,9 @@ tasks:
   example `{"Manager": ["manager1", "reviewer"]}`. An identifier matches a
   tenant user's `username`, `email`, or `service_id`, or, if it contains `@`
   and matches nobody, the `username` before the `@`. Owners are resolved when
-  a task runs and never join the tenant's lane group. The value isn't
+  a task runs and never join the tenant's lane group. Only the definition and
+  its scripts can set it: `lane_owners` in `task_payload`,
+  `submission_metadata`, facts, or process metadata is ignored. The value isn't
   validated: malformed entries are ignored, and identifiers that match no
   tenant user are skipped with a logged warning.
 - `initiator_lanes`: a list of lane names whose tasks go to the user who

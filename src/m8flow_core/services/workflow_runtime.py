@@ -112,6 +112,7 @@ from m8flow_core.services.event_subprocess_runtime import (
     pending_timer,
 )
 from m8flow_core.services.lane_assignment import (
+    LANE_OWNERS_KEY,
     assign_work_item_potential_owners,
 )
 from m8flow_core.services.manual_task_retries import (
@@ -890,7 +891,9 @@ def _select_conditional_start(
     workflow: BpmnWorkflow, start_event_id: str, data: Mapping[str, Any]
 ) -> Task:
     """Seed the condition's facts and cancel every other start event."""
-    workflow.task_tree.set_data(**dict(data))
+    workflow.task_tree.set_data(
+        **{name: value for name, value in data.items() if name != LANE_OWNERS_KEY}
+    )
     chosen = None
     for task in _top_start_tasks(workflow):
         if task.task_spec.name == start_event_id:
@@ -1077,12 +1080,7 @@ def advance_process_instance_workflow(
     if in_iteration(completed_task):
         # A loop iteration's submission stays on that iteration. It leaves only
         # through the loop's output mapping, never as process metadata.
-        completed_task.set_data(
-            **{
-                str(key): _coerce_metadata_value(str(value))
-                for key, value in (task_payload or {}).items()
-            }
-        )
+        completed_task.set_data(**_submitted_values(task_payload or {}))
     else:
         _persist_task_payload(
             session,
@@ -2351,10 +2349,7 @@ def _require_start_condition(
         conditions.append((definitions[0].findtext(f"{BPMN}condition") or "").strip())
     if not conditions:
         return
-    data = {
-        key: _coerce_metadata_value(str(value))
-        for key, value in (submission_metadata or {}).items()
-    }
+    data = _submitted_values(submission_metadata or {})
     environment = _script_environment()
     holds = False
     # Every condition is evaluated, so a broken one is reported even when
@@ -3858,14 +3853,26 @@ def _load_process_instance_metadata_payload(
     tenant_id: str,
     process_instance_id: int,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {}
-    for row in get_process_instance_metadata(
+    rows = get_process_instance_metadata(
         session,
         tenant_id=tenant_id,
         process_instance_id=process_instance_id,
-    ):
-        payload[row.key] = _coerce_metadata_value(row.value)
-    return payload
+    )
+    return _submitted_values({row.key: row.value for row in rows})
+
+
+def _submitted_values(values: Mapping[str, object]) -> dict[str, Any]:
+    """Decode submitted values, leaving out ``lane_owners``.
+
+    That key decides who may work on later tasks, so only the definition and the
+    process's own scripts may set it. It is dropped rather than refused because
+    a form can send back every value it was shown.
+    """
+    return {
+        str(key): _coerce_metadata_value(str(value))
+        for key, value in values.items()
+        if key != LANE_OWNERS_KEY
+    }
 
 
 def _coerce_metadata_value(value: str) -> Any:
