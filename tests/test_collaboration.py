@@ -588,26 +588,76 @@ def test_explicit_collaboration_digest_rejects_conflicting_imports(session, conf
     )
 
 
-@pytest.mark.parametrize(
-    "black_box",
-    [True, False],
-    ids=["black-box-pool", "non-executable-pool"],
-)
-def test_deploy_rejects_collaboration_with_only_one_executable_participant(
-    session, black_box
-):
-    user_id = _tenant(session)
-    source = SOURCE.replace(
-        'id="Fulfilment" isExecutable="true"',
-        'id="Fulfilment" isExecutable="false"',
+def _pools(*executable: bool | None) -> str:
+    """A collaboration with one pool per flag; ``None`` is a black-box pool."""
+    participants = processes = ""
+    for index, flag in enumerate(executable):
+        reference = "" if flag is None else f' processRef="Process_{index}"'
+        participants += f'<bpmn:participant id="Pool_{index}"{reference}/>'
+        if flag is not None:
+            processes += (
+                f'<bpmn:process id="Process_{index}" '
+                f'isExecutable="{str(flag).lower()}">'
+                f'<bpmn:startEvent id="Begin_{index}"/>'
+                f'<bpmn:userTask id="Task_{index}"/>'
+                f'<bpmn:sequenceFlow id="Flow_{index}" sourceRef="Begin_{index}" '
+                f'targetRef="Task_{index}"/></bpmn:process>'
+            )
+    return (
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
+        'id="Definitions" targetNamespace="urn:test:pools">'
+        f'<bpmn:collaboration id="Pools">{participants}</bpmn:collaboration>'
+        f"{processes}</bpmn:definitions>"
     )
-    if black_box:
-        source = source.replace(' processRef="Fulfilment"', "")
+
+
+@pytest.mark.parametrize(
+    "pools",
+    [(True, None), (True, False), (False, True)],
+    ids=["black-box-pool", "non-executable-pool", "non-executable-pool-first"],
+)
+def test_one_executable_pool_deploys_and_starts_as_a_single_process(session, pools):
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=_pools(*pools))
+    assert definition.collaboration_metadata is None
+    assert definition.bpmn_identifier == f"Process_{pools.index(True)}"
+
+    instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id="orders",
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user_id,
+            started_at=NOW,
+        ),
+    )
+    assert instance.status == "user_input_required"
+
+
+@pytest.mark.parametrize(
+    "pools",
+    [(False, None), (False, False), (None, None)],
+    ids=["black-box-pool", "non-executable-pools", "black-box-pools"],
+)
+def test_deploy_rejects_collaboration_without_an_executable_pool(session, pools):
+    user_id = _tenant(session)
     with pytest.raises(
         api.ValidationError, match="two executable participant processes"
     ):
-        _deploy(session, user_id, source=source)
+        _deploy(session, user_id, source=_pools(*pools))
     assert session.scalars(select(BpmnProcessDefinitionModel)).all() == []
+
+
+def test_two_executable_pools_deploy_as_a_collaboration(session):
+    user_id = _tenant(session)
+    definition = _deploy(session, user_id, source=_pools(True, True, False))
+    assert definition.bpmn_identifier == "Pools"
+    assert definition.collaboration_metadata["executable_process_ids"] == [
+        "Process_0",
+        "Process_1",
+    ]
+    instance = _start(session, definition, user_id, "Process_1")
+    assert instance.status == "user_input_required"
 
 
 def test_collaboration_message_then_signal_advances_the_same_participant(session):
