@@ -176,13 +176,6 @@ def _data(instance) -> dict:
     return json.loads(instance.workflow_state_json)["data"]
 
 
-def _forget_import_sources(definition) -> None:
-    """Make later builds rely on the resolver, as in a new request."""
-    api_attr = "_m8f_import_decision_sources"
-    if hasattr(definition, api_attr):
-        delattr(definition, api_attr)
-
-
 # --------------------------------------------------------------------- engine
 
 
@@ -439,7 +432,6 @@ def test_subprocess_import_and_start_through_resolver(session: Session) -> None:
     definition = _import(
         session, tenant, user, subprocess_bpmn(), decision_sources=two_file_sources()
     )
-    _forget_import_sources(definition)
     seen: list[frozenset[str]] = []
 
     def resolver(context):
@@ -599,7 +591,6 @@ def test_import_with_sources_then_start_through_resolver(
         order_bpmn(**variant),
         decision_sources=two_file_sources(),
     )
-    _forget_import_sources(definition)
     contexts: list[api.DecisionResolutionContext] = []
 
     def resolver(context):
@@ -619,6 +610,22 @@ def test_import_with_sources_then_start_through_resolver(
     assert contexts[0].called_decision_ids == frozenset({"dmn2_discount", "dmn2_risk"})
     assert contexts[0].bpmn_xml == definition.source_bpmn_xml
     assert contexts[0].session is session
+
+
+def test_import_sources_do_not_outlive_the_import(session: Session) -> None:
+    """A start in the import's session asks the resolver, like any other start."""
+    tenant, user = _seed(session)
+    definition = _import(
+        session, tenant, user, order_bpmn(), decision_sources=two_file_sources()
+    )
+    reloaded = session.get(type(definition), definition.id)
+    assert reloaded is definition  # the identity map hands back the same object
+    assert not hasattr(definition, "_m8f_import_decision_sources")
+    assert not hasattr(definition, "_m8f_import_session")
+    with api.decision_source_resolver_scope(lambda _context: None):
+        instance = _start(session, tenant, user, definition)
+    assert instance.status == api.ProcessInstanceStatus.complete
+    assert "discount_percent" not in _data(instance)
 
 
 def test_import_without_sources_keeps_todays_behaviour(session: Session) -> None:

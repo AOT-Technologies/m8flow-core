@@ -88,7 +88,7 @@ _ACTIVE_DECISION_SOURCE_RESOLVER: ContextVar[DecisionSourceResolver | None] = (
 
 # Set on a definition object for the duration of its import, so builds that
 # run inside the import (signal validation, timer collection) use the sources
-# the host passed explicitly. Never persisted.
+# the host passed explicitly. Removed when the import ends. Never persisted.
 _IMPORT_SOURCES_ATTRIBUTE = "_m8f_import_decision_sources"
 _IMPORT_SESSION_ATTRIBUTE = "_m8f_import_session"
 
@@ -176,6 +176,12 @@ def attach_import_decision_sources(
     setattr(definition, _IMPORT_SOURCES_ATTRIBUTE, sources)
     if session is not None:
         setattr(definition, _IMPORT_SESSION_ATTRIBUTE, session)
+
+
+def detach_import_decision_sources(definition: Any) -> None:
+    """Remove what :func:`attach_import_decision_sources` set, if anything."""
+    for attribute in (_IMPORT_SOURCES_ATTRIBUTE, _IMPORT_SESSION_ATTRIBUTE):
+        definition.__dict__.pop(attribute, None)
 
 
 def decision_sources_for_definition(

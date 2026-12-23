@@ -42,6 +42,7 @@ from m8flow_core.services.decision_sources import (
     DecisionSource,
     attach_import_decision_sources,
     called_decision_ids,
+    detach_import_decision_sources,
     normalize_decision_sources,
 )
 from m8flow_core.services.lane_assignment import (
@@ -279,83 +280,92 @@ def import_bpmn_process_definition(
             definition.updated_at = created_at
     definition.process_model_identifier = bpmn_identifier
     attach_import_decision_sources(definition, decision_sources)
-    if (
-        not activate_signal_starts
-        or MANAGED_SIGNAL_STARTS in definition.properties_json
-    ):
-        definition.properties_json = {
-            **definition.properties_json,
-            MANAGED_SIGNAL_STARTS: not activate_signal_starts,
-        }
-    definition.source_bpmn_xml = source_bpmn_xml_text
-    if source_dmn_xml is not None:
-        definition.source_dmn_xml = source_dmn_xml_text
-    if collaboration is not None:
-        definition.properties_json = {
-            **definition.properties_json,
-            COLLABORATION_PROPERTY_KEY: collaboration,
-        }
+    # Builds inside the import use the host's explicit sources. Detach them
+    # afterwards: the session's identity map returns this same object to later
+    # queries, which must ask the resolver instead.
+    try:
+        if (
+            not activate_signal_starts
+            or MANAGED_SIGNAL_STARTS in definition.properties_json
+        ):
+            definition.properties_json = {
+                **definition.properties_json,
+                MANAGED_SIGNAL_STARTS: not activate_signal_starts,
+            }
+        definition.source_bpmn_xml = source_bpmn_xml_text
+        if source_dmn_xml is not None:
+            definition.source_dmn_xml = source_dmn_xml_text
+        if collaboration is not None:
+            definition.properties_json = {
+                **definition.properties_json,
+                COLLABORATION_PROPERTY_KEY: collaboration,
+            }
 
-    searchable = (
-        prior_searchable
-        if prior_searchable is not None
-        else read_declarations(source_bpmn_xml_text)
-    )
-    if (
-        searchable
-        or FIELDS in definition.properties_json
-        or prior_searchable is not None
-    ):
-        definition.properties_json = {**definition.properties_json, FIELDS: searchable}
+        searchable = (
+            prior_searchable
+            if prior_searchable is not None
+            else read_declarations(source_bpmn_xml_text)
+        )
+        if (
+            searchable
+            or FIELDS in definition.properties_json
+            or prior_searchable is not None
+        ):
+            definition.properties_json = {
+                **definition.properties_json,
+                FIELDS: searchable,
+            }
 
-    if is_new_definition:
-        session.add(definition)
-    session.flush()
-    snapshot_timestamp = (
-        updated_at
-        if updated_at is not None
-        else created_at
-        if created_at is not None
-        else datetime.now(UTC)
-    )
-    _ensure_bpmn_version_snapshot(
-        session,
-        tenant_id=tenant_id,
-        process_model_identifier=bpmn_identifier,
-        bpmn_xml_text=source_bpmn_xml_text,
-        occurred_at=snapshot_timestamp,
-    )
-    if collaboration is None or is_new_definition:
-        _sync_timer_start_scheduler_jobs_for_definition(
+        if is_new_definition:
+            session.add(definition)
+        session.flush()
+        snapshot_timestamp = (
+            updated_at
+            if updated_at is not None
+            else created_at
+            if created_at is not None
+            else datetime.now(UTC)
+        )
+        _ensure_bpmn_version_snapshot(
             session,
-            process_definition=definition,
+            tenant_id=tenant_id,
+            process_model_identifier=bpmn_identifier,
+            bpmn_xml_text=source_bpmn_xml_text,
             occurred_at=snapshot_timestamp,
-            timer_start_payloads=timer_start_payloads,
+        )
+        if collaboration is None or is_new_definition:
+            _sync_timer_start_scheduler_jobs_for_definition(
+                session,
+                process_definition=definition,
+                occurred_at=snapshot_timestamp,
+                timer_start_payloads=timer_start_payloads,
+            )
+
+        from m8flow_core.services.signal_registry import (
+            _ensure_registry,
+            sync_definition_signals,
         )
 
-    from m8flow_core.services.signal_registry import (
-        _ensure_registry,
-        sync_definition_signals,
-    )
+        _ensure_registry(session, tenant_id, snapshot_timestamp)
+        sync_definition_signals(session, definition, snapshot_timestamp)
+        from m8flow_core.services.conditional_starts import (
+            sync_definition_conditional_starts,
+        )
 
-    _ensure_registry(session, tenant_id, snapshot_timestamp)
-    sync_definition_signals(session, definition, snapshot_timestamp)
-    from m8flow_core.services.conditional_starts import (
-        sync_definition_conditional_starts,
-    )
-
-    try:
-        sync_definition_conditional_starts(session, definition, snapshot_timestamp)
-    except ValidationError:
-        raise
-    except Exception as exc:
-        raise ValidationError(f"Invalid conditional start: {exc}") from exc
-    enroll_definition_lane_owners(
-        session,
-        tenant_id=tenant_id,
-        properties_json=effective_properties_json,
-    )
-    return definition
+        try:
+            sync_definition_conditional_starts(session, definition, snapshot_timestamp)
+        except ValidationError:
+            raise
+        except Exception as exc:
+            raise ValidationError(f"Invalid conditional start: {exc}") from exc
+        enroll_definition_lane_owners(
+            session,
+            tenant_id=tenant_id,
+            properties_json=effective_properties_json,
+        )
+        return definition
+    finally:
+        detach_import_decision_sources(definition)
 
 
 def _hash_text(value: str) -> str:
