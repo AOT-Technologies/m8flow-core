@@ -141,6 +141,7 @@ class InitializeProcessInstanceFromDefinitionCommand:
     collaboration_correlation_key: str | None = None
     start_input: dict[str, Any] | None = None
     start_key: str | None = None
+    start_caller_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

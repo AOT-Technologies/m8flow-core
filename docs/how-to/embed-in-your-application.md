@@ -161,11 +161,12 @@ To seed metadata when the process starts, use
 
 For structured start data, pass a JSON object through `start_input`. Unlike
 `submission_metadata`, it preserves JSON types and is limited to 1 MiB of
-serialized UTF-8. Use `start_key` when a caller may retry after a timeout:
-matching requests return the same instance. Check `result.created` to tell
-whether this call created it, and use `result.instance` for the process model.
-The host chooses the key and should not assume this prevents an external call
-from running more than once.
+serialized UTF-8. Use `start_key` when a caller may retry after a timeout, and
+provide a stable `start_caller_id` for the host integration. Matching requests
+in that caller and process model scope return the same instance. Check
+`result.created` to tell whether this call created it, and use `result.instance`
+for the process model. Keep the caller ID stable when replacing a client. These
+keys do not prevent an external call from running more than once.
 
 ## Assign tasks through lanes
 

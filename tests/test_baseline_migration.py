@@ -57,7 +57,9 @@ START_INPUT_REVISION = "start_input_idempotency"
 INTERRUPTED_START_REVISION = "interrupted_start_marker"
 SERVICE_ACCOUNT_REVISION = "service_account_task_assignment"
 TASK_SEARCH_REVISION = "task_search_variables"
-HEAD_REVISION = "merge_start_task_search"
+MERGE_START_TASK_SEARCH_REVISION = "merge_start_task_search"
+DMN_VERSION_REVISION = "dmn_version_snapshot"
+HEAD_REVISION = "start_key_scope"
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
 
@@ -144,7 +146,12 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
 
     assert all(len(revision.revision) <= 32 for revision in revisions)
     assert {revision.revision: revision.down_revision for revision in revisions} == {
-        HEAD_REVISION: (SERVICE_ACCOUNT_REVISION, TASK_SEARCH_REVISION),
+        HEAD_REVISION: DMN_VERSION_REVISION,
+        DMN_VERSION_REVISION: MERGE_START_TASK_SEARCH_REVISION,
+        MERGE_START_TASK_SEARCH_REVISION: (
+            SERVICE_ACCOUNT_REVISION,
+            TASK_SEARCH_REVISION,
+        ),
         SERVICE_ACCOUNT_REVISION: INTERRUPTED_START_REVISION,
         INTERRUPTED_START_REVISION: START_INPUT_REVISION,
         START_INPUT_REVISION: PREVIOUS_HEAD_REVISION,
@@ -201,6 +208,8 @@ _DATABASES = [
         INTERRUPTED_START_REVISION,
         SERVICE_ACCOUNT_REVISION,
         TASK_SEARCH_REVISION,
+        MERGE_START_TASK_SEARCH_REVISION,
+        DMN_VERSION_REVISION,
     ),
 )
 def test_upgrade_from_existing_revision_matches_models_and_downgrade_removes_tables(
@@ -328,13 +337,15 @@ def test_additive_upgrade_preserves_baseline_data(migration_database: str) -> No
             }
             assert {
                 "start_input",
+                "start_caller_id",
                 "start_key",
                 "start_request_digest",
                 "execution_started_at",
             } <= process_instance_columns
             assert connection.scalar(
                 sa.text(
-                    "SELECT start_input IS NULL AND start_key IS NULL "
+                    "SELECT start_input IS NULL AND start_caller_id IS NULL "
+                    "AND start_key IS NULL "
                     "AND start_request_digest IS NULL AND execution_started_at IS NULL "
                     "FROM process_instance WHERE id = :instance_id"
                 ),

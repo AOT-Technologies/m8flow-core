@@ -16,6 +16,19 @@ and what each version part means.
 
 ## [Unreleased]
 
+### Fixed
+
+- Interrupted process starts now resume with the DMN snapshot paired with the
+  BPMN version that originally started, so business rule tasks retain their
+  decision behavior after a later definition import.
+- Keyed process starts now scope idempotency by tenant, stable host caller, and
+  process model. A caller must provide `start_caller_id` with `start_key`.
+- Repeating a key resumes an interrupted start only when the instance is still
+  `not_started`; suspended instances remain suspended.
+- BPMN imports now reject fallback groups without an eligible human tenant
+  member. Membership may change after import; tasks retain their lane assignment
+  while fallback membership is empty.
+
 ### Changed
 
 - **Behavior change:** Overdue recurring cron timers inside a running process
@@ -43,6 +56,7 @@ and what each version part means.
 - Added typed, size-limited JSON `start_input` and tenant-scoped idempotency
   `start_key` support to process starts. Repeated matching keys return the
   original instance; conflicting request data raises `StartKeyConflictError`.
+  The `data_objects` key is reserved for SpiffWorkflow-managed BPMN data objects.
 - Added `execution_started_at` to keyed starts so concurrent retries can claim
   an interrupted start once. A marker with no saved workflow state is surfaced
   for host recovery and is not executed again automatically.

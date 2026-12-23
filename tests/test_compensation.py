@@ -95,6 +95,7 @@ def start(
     dmn: str | None = None,
     start_input: dict[str, object] | None = None,
     start_key: str | None = None,
+    start_caller_id: str | None = None,
 ) -> tuple[int, int]:
     tenant = M8flowTenantModel(id="comp", name="Compensation", slug="comp")
     user = UserModel(
@@ -128,6 +129,13 @@ def start(
             process_initiator_id=user.id,
             start_input=start_input,
             start_key=start_key,
+            start_caller_id=(
+                start_caller_id
+                if start_caller_id is not None
+                else "compensation-tests"
+                if start_key is not None
+                else None
+            ),
         ),
     )
     return instance.id, user.id
@@ -162,6 +170,7 @@ def test_keyed_start_input_reaches_compensation_workflow_script(
         xml,
         start_input={"launch_value": {"typed": True}},
         start_key="compensation-start-key",
+        start_caller_id="compensation-tests",
     )
     instance = api.execute_query(
         session,

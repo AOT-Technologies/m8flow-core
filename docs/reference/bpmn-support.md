@@ -155,8 +155,8 @@ is empty or only whitespace, counts as no lane.
    `fallback_group` label. Its ID becomes the work item's `lane_assignment_id`
    so later group members can be assigned with `assign_pending_tasks_for_user`.
 8. **No eligible owners.** A work item with no potential owners waits as
-   `READY`. Find it with `GetPendingTasksQuery(unassigned_only=True)`. A missing
-   or empty fallback group is logged without task data.
+   `READY`. Find it with `GetPendingTasksQuery(unassigned_only=True)`. An
+   unavailable or later-empty fallback group is logged without task data.
 
 When a task is materialized again, for example after a resume or retry, users
 who now qualify are added. Existing potential owners are never removed.
@@ -168,9 +168,11 @@ user as initiator, so put their human tasks in a lane.
 names that exist in the BPMN, and none of them may also be a key in
 `lane_owners`.
 `fallback_group_id`, when supplied, must be a positive integer ID for a
-tenant-qualified group. Existing users with `is_service_account = NULL` count
-as people; the host sets this nullable field and core does not infer it from
-usernames.
+tenant-qualified group with at least one human tenant member. Existing users
+with `is_service_account = NULL` count as people; service accounts do not. If a
+group later loses all eligible members, the task remains open and can still be
+assigned when someone joins its current assignment group. The host sets this
+nullable field and core does not infer it from usernames.
 
 ## Not supported yet
 

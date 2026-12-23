@@ -10,7 +10,7 @@ import hashlib
 import json
 import logging
 import math
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn, cast
 from uuid import UUID, uuid4
@@ -283,15 +283,30 @@ def initialize_process_instance_workflow(
         for task in workflow.get_tasks(state=TaskState.READY | TaskState.WAITING):
             if task.workflow is workflow and task.task_spec.name in signal_starts:
                 task.cancel()
+    before_execution: Callable[[], bool] | None = None
+    if process_instance.start_key is not None:
+
+        def claim_before_first_step() -> bool:
+            return _claim_start_execution_before_first_step(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+                occurred_at=occurred_at,
+            )
+
+        before_execution = claim_before_first_step
     try:
-        _run_workflow_with_service_task_failure_handling(
+        claimed = _run_workflow_with_service_task_failure_handling(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
             autonomous_failure_state_persistence=True,
+            before_execution=before_execution,
         )
+        if not claimed:
+            return process_instance
     except WorkflowTaskException as exc:
         _transition_failed_workflow_task_if_needed(
             session,
@@ -327,9 +342,10 @@ def initialize_process_instance_from_definition(
     collaboration_correlation_key: str | None = None,
     start_input: dict[str, Any] | None = None,
     start_key: str | None = None,
+    start_caller_id: str | None = None,
 ) -> ProcessInstanceModel | ProcessInstanceStartResult:
     _validate_start_input(start_input, submission_metadata)
-    _validate_start_key(start_key)
+    _validate_start_key(start_key, start_caller_id)
     ensure_user_belongs_to_tenant(
         session, tenant_id=tenant_id, user_id=process_initiator_id
     )
@@ -351,25 +367,30 @@ def initialize_process_instance_from_definition(
             requested_bpmn_process_id=bpmn_process_id,
         ),
     )
-    participant = bpmn_process_id
-    if participant is None:
-        participant = _select_process_identifier(
-            _require_source_bpmn_xml(definition), bpmn_process_id=None
-        )
     digest = _start_request_digest(
         process_model_identifier=model_identifier,
-        participant=participant,
+        # Only include an explicitly requested participant in the request
+        # digest. A single-process definition's implicit BPMN process ID can
+        # change between versions without changing the caller's start request.
+        participant=bpmn_process_id,
         start_input=start_input,
         submission_metadata=submission_metadata,
     )
     if start_key is not None:
-        existing = _find_start_key(session, tenant_id=tenant_id, start_key=start_key)
+        assert start_caller_id is not None
+        existing = _find_start_key(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=model_identifier,
+            start_caller_id=start_caller_id,
+            start_key=start_key,
+        )
         if existing is not None:
             _require_matching_start_digest(existing, digest)
             if (
                 existing.workflow_state_json is None
                 and existing.execution_started_at is None
-                and not existing.has_terminal_status()
+                and existing.status == ProcessInstanceStatus.not_started.value
             ):
                 resumed = _resume_interrupted_start(
                     session,
@@ -409,6 +430,7 @@ def initialize_process_instance_from_definition(
                         collaboration_correlation_key=collaboration_correlation_key,
                         start_input=start_input,
                         start_key=start_key,
+                        start_caller_id=start_caller_id,
                         start_request_digest=(
                             digest if start_key is not None else None
                         ),
@@ -441,19 +463,27 @@ def initialize_process_instance_from_definition(
                 collaboration_correlation_key=collaboration_correlation_key,
                 start_input=start_input,
                 start_key=start_key,
+                start_caller_id=start_caller_id,
                 start_request_digest=(digest if start_key is not None else None),
             )
     except IntegrityError as exc:
         if start_key is None or not _is_start_key_unique_violation(exc):
             raise
-        existing = _find_start_key(session, tenant_id=tenant_id, start_key=start_key)
+        assert start_caller_id is not None
+        existing = _find_start_key(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=model_identifier,
+            start_caller_id=start_caller_id,
+            start_key=start_key,
+        )
         if existing is None:
             raise
         _require_matching_start_digest(existing, digest)
         if (
             existing.workflow_state_json is None
             and existing.execution_started_at is None
-            and not existing.has_terminal_status()
+            and existing.status == ProcessInstanceStatus.not_started.value
         ):
             resumed = _resume_interrupted_start(
                 session,
@@ -498,6 +528,7 @@ def _initialize_process_instance_from_definition(
     collaboration_correlation_key: str | None = None,
     start_input: dict[str, Any] | None = None,
     start_key: str | None = None,
+    start_caller_id: str | None = None,
     start_request_digest: str | None = None,
 ) -> ProcessInstanceModel:
     ensure_user_belongs_to_tenant(
@@ -541,6 +572,7 @@ def _initialize_process_instance_from_definition(
                 started_at=started_at,
                 call_activity_resolver=call_activity_resolver,
                 start_key=start_key,
+                start_caller_id=start_caller_id,
                 start_request_digest=start_request_digest,
             )
     if collaboration_correlation_key is not None:
@@ -568,17 +600,9 @@ def _initialize_process_instance_from_definition(
         bpmn_process_id=bpmn_process_id,
         start_input=start_input,
         start_key=start_key,
+        start_caller_id=start_caller_id,
         start_request_digest=start_request_digest,
     )
-
-    if start_key is not None:
-        if _process_start_uses_shared_transaction(session, process_definition):
-            process_instance.execution_started_at = _resolve_timestamp(started_at)
-        elif not _claim_start_execution_independently(
-            session, tenant_id=tenant_id, process_instance=process_instance
-        ):
-            session.refresh(process_instance)
-            return process_instance
 
     return initialize_process_instance_workflow(
         session,
@@ -771,6 +795,7 @@ def _start_collaboration_participant(
     submission_metadata: Mapping[str, Any] | None = None,
     start_input: dict[str, Any] | None = None,
     start_key: str | None = None,
+    start_caller_id: str | None = None,
     start_request_digest: str | None = None,
     summary: str | None = None,
     process_version: int = 1,
@@ -805,6 +830,7 @@ def _start_collaboration_participant(
         submission_metadata=submission_metadata,
         start_input=start_input,
         start_key=start_key,
+        start_caller_id=start_caller_id,
         start_request_digest=start_request_digest,
         summary=summary,
         process_version=process_version,
@@ -812,8 +838,6 @@ def _start_collaboration_participant(
         bpmn_process_id=bpmn_process_id,
     )
     process_instance.collaboration_correlation_key = collaboration_correlation_key
-    if start_key is not None:
-        process_instance.execution_started_at = occurred_at
     workflow = _build_workflow(
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
@@ -864,14 +888,29 @@ def _start_collaboration_participant(
             workflow,
             selected_start_event_name=start_event_id,
         )
+    before_execution: Callable[[], bool] | None = None
+    if start_key is not None:
+
+        def claim_before_first_step() -> bool:
+            return _claim_start_execution_before_first_step(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+                occurred_at=occurred_at,
+            )
+
+        before_execution = claim_before_first_step
     try:
-        _run_workflow_with_service_task_failure_handling(
+        claimed = _run_workflow_with_service_task_failure_handling(
             session,
             tenant_id=tenant_id,
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
+            before_execution=before_execution,
         )
+        if not claimed:
+            return process_instance
     except (ServiceTaskExecutionError, CompensationExecutionError):
         if not timer_start and conditional_data is None:
             raise
@@ -1396,6 +1435,7 @@ def _prepare_process_instance_from_definition(
     bpmn_process_id: str | None,
     start_input: dict[str, Any] | None = None,
     start_key: str | None = None,
+    start_caller_id: str | None = None,
     start_request_digest: str | None = None,
 ) -> tuple[ProcessInstanceModel, str]:
     # Publications, receipts and signal instances share the caller's transaction.
@@ -1419,6 +1459,7 @@ def _prepare_process_instance_from_definition(
             submission_metadata=submission_metadata,
             start_input=start_input,
             start_key=start_key,
+            start_caller_id=start_caller_id,
             start_request_digest=start_request_digest,
             summary=summary,
             process_version=process_version,
@@ -1434,6 +1475,7 @@ def _prepare_process_instance_from_definition(
         submission_metadata=submission_metadata,
         start_input=start_input,
         start_key=start_key,
+        start_caller_id=start_caller_id,
         start_request_digest=start_request_digest,
         summary=summary,
         process_version=process_version,
@@ -1458,6 +1500,7 @@ def _prepare_process_instance_from_definition(
         submission_metadata=submission_metadata,
         start_input=start_input,
         start_key=start_key,
+        start_caller_id=start_caller_id,
         start_request_digest=start_request_digest,
         summary=summary,
         process_version=process_version,
@@ -1480,6 +1523,7 @@ def _prepare_process_instance_baseline_in_independent_session(
     bpmn_process_id: str | None,
     start_input: dict[str, Any] | None = None,
     start_key: str | None = None,
+    start_caller_id: str | None = None,
     start_request_digest: str | None = None,
 ) -> tuple[int, str] | None:
     if "compensateEventDefinition" in (process_definition.source_bpmn_xml or ""):
@@ -1525,6 +1569,7 @@ def _prepare_process_instance_baseline_in_independent_session(
                 submission_metadata=submission_metadata,
                 start_input=start_input,
                 start_key=start_key,
+                start_caller_id=start_caller_id,
                 start_request_digest=start_request_digest,
                 summary=summary,
                 process_version=process_version,
@@ -1552,6 +1597,7 @@ def _prepare_process_instance_from_definition_in_session(
     bpmn_process_id: str | None,
     start_input: dict[str, Any] | None = None,
     start_key: str | None = None,
+    start_caller_id: str | None = None,
     start_request_digest: str | None = None,
 ) -> tuple[ProcessInstanceModel, str]:
     source_bpmn_xml = _require_source_bpmn_xml(process_definition)
@@ -1591,6 +1637,7 @@ def _prepare_process_instance_from_definition_in_session(
         updated_at=started_at,
     )
     process_instance.start_input = start_input
+    process_instance.start_caller_id = start_caller_id
     process_instance.start_key = start_key
     process_instance.start_request_digest = start_request_digest
     # Keep the inserted ORM row attached through a caller rollback. A lazy
@@ -1612,6 +1659,7 @@ def _prepare_process_instance_from_definition_in_session(
         tenant_id=tenant_id,
         process_model_identifier=process_model_identifier,
         bpmn_xml_text=process_definition.source_bpmn_xml,
+        dmn_xml_text=process_definition.source_dmn_xml,
         occurred_at=metadata_timestamp,
     ).id
     for key, value in (submission_metadata or {}).items():
@@ -2016,7 +2064,8 @@ def _run_workflow_with_service_task_failure_handling(
     workflow: BpmnWorkflow,
     occurred_at: datetime,
     autonomous_failure_state_persistence: bool = False,
-) -> None:
+    before_execution: Callable[[], bool] | None = None,
+) -> bool:
     from m8flow_core.services.conditional_starts import bind_fact_runtime
     from m8flow_core.services.signal_registry import bind_signal_runtime
 
@@ -2034,7 +2083,10 @@ def _run_workflow_with_service_task_failure_handling(
         retry_limits_by_scope = getattr(
             workflow, "_m8f_manual_retry_limits_by_scope", {}
         )
-        if comp := coordinator(workflow):
+        comp = coordinator(workflow)
+        if before_execution is not None and not before_execution():
+            return False
+        if comp:
             comp.run(
                 retry_limits=retry_limits,
                 checkpoint_factory=_serialize_task_retry_checkpoint,
@@ -2045,6 +2097,7 @@ def _run_workflow_with_service_task_failure_handling(
                 retry_limits,
                 retry_limits_by_scope=retry_limits_by_scope,
             )
+        return True
     except (
         ServiceTaskExecutionError,
         CompensationExecutionError,
@@ -2498,6 +2551,7 @@ def _ensure_bpmn_version_snapshot(
     tenant_id: str,
     process_model_identifier: str,
     bpmn_xml_text: str | bytes | None,
+    dmn_xml_text: str | bytes | None,
     occurred_at: datetime,
 ) -> ProcessModelBpmnVersionModel:
     if bpmn_xml_text is None:
@@ -2509,12 +2563,21 @@ def _ensure_bpmn_version_snapshot(
         else bpmn_xml_text
     )
     bpmn_xml_hash = hashlib.sha256(normalized_bpmn_xml.encode("utf-8")).hexdigest()
+    normalized_dmn_xml = (
+        dmn_xml_text.decode("utf-8")
+        if isinstance(dmn_xml_text, bytes)
+        else dmn_xml_text
+    )
+    dmn_xml_hash = hashlib.sha256(
+        (normalized_dmn_xml or "").encode("utf-8")
+    ).hexdigest()
     snapshot = session.scalar(
         select(ProcessModelBpmnVersionModel).where(
             ProcessModelBpmnVersionModel.m8f_tenant_id == tenant_id,
             ProcessModelBpmnVersionModel.process_model_identifier
             == process_model_identifier,
             ProcessModelBpmnVersionModel.bpmn_xml_hash == bpmn_xml_hash,
+            ProcessModelBpmnVersionModel.dmn_xml_hash == dmn_xml_hash,
         )
     )
     if snapshot is None:
@@ -2523,6 +2586,8 @@ def _ensure_bpmn_version_snapshot(
             process_model_identifier=process_model_identifier,
             bpmn_xml_hash=bpmn_xml_hash,
             bpmn_xml_file_contents=normalized_bpmn_xml,
+            dmn_xml_hash=dmn_xml_hash,
+            dmn_xml_file_contents=normalized_dmn_xml,
             created_at=occurred_at,
         )
         session.add(snapshot)
@@ -2592,7 +2657,7 @@ def _validate_start_input(
         for key, value in start_input.items():
             if not isinstance(key, str):
                 raise ValidationError("start_input top-level keys must be strings")
-            if key == "lane_owners" or key.startswith("__m8f_"):
+            if key in {"lane_owners", "data_objects"} or key.startswith("__m8f_"):
                 raise ValidationError(f"start_input key {key!r} is reserved")
             if submission_metadata is not None and key in submission_metadata:
                 raise ValidationError(
@@ -2614,14 +2679,20 @@ def _validate_start_input(
         raise ValidationError(
             "start_input must be finite-depth JSON without circular references"
         ) from exc
-    if len(serialized.encode("utf-8")) > _START_INPUT_MAX_BYTES:
+    try:
+        serialized_size = len(serialized.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValidationError("start_input must contain valid UTF-8 text") from exc
+    if serialized_size > _START_INPUT_MAX_BYTES:
         raise ValidationError(
             "start_input exceeds the 1 MiB serialized UTF-8 size limit"
         )
 
 
-def _validate_start_key(start_key: str | None) -> None:
+def _validate_start_key(start_key: str | None, start_caller_id: str | None) -> None:
     if start_key is None:
+        if start_caller_id is not None:
+            raise ValidationError("A start caller requires a start key")
         return
     if (
         not isinstance(start_key, str)
@@ -2630,12 +2701,31 @@ def _validate_start_key(start_key: str | None) -> None:
         or "\x00" in start_key
     ):
         raise ValidationError("A start key must contain 1 to 255 characters")
+    try:
+        start_key.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError("A start key must contain valid UTF-8 text") from exc
+    if (
+        not isinstance(start_caller_id, str)
+        or not start_caller_id.strip()
+        or len(start_caller_id) > 255
+        or "\x00" in start_caller_id
+    ):
+        raise ValidationError(
+            "A start_caller_id must contain 1 to 255 characters when start_key is set"
+        )
+    try:
+        start_caller_id.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError(
+            "A start_caller_id must contain valid UTF-8 text"
+        ) from exc
 
 
 def _start_request_digest(
     *,
     process_model_identifier: str,
-    participant: str,
+    participant: str | None,
     start_input: Mapping[str, Any] | None,
     submission_metadata: Mapping[str, Any] | None,
 ) -> str:
@@ -2659,12 +2749,19 @@ def _start_request_digest(
 
 
 def _find_start_key(
-    session: Session, *, tenant_id: str, start_key: str
+    session: Session,
+    *,
+    tenant_id: str,
+    process_model_identifier: str,
+    start_caller_id: str,
+    start_key: str,
 ) -> ProcessInstanceModel | None:
     return session.scalar(
         select(ProcessInstanceModel)
         .where(
             ProcessInstanceModel.m8f_tenant_id == tenant_id,
+            ProcessInstanceModel.process_model_identifier == process_model_identifier,
+            ProcessInstanceModel.start_caller_id == start_caller_id,
             ProcessInstanceModel.start_key == start_key,
         )
         .execution_options(populate_existing=True)
@@ -2683,13 +2780,22 @@ def _require_matching_start_digest(
 def _is_start_key_unique_violation(exc: IntegrityError) -> bool:
     diagnostic = getattr(getattr(exc, "orig", None), "diag", None)
     if getattr(diagnostic, "constraint_name", None) == (
-        "uq_process_instance_tenant_start_key"
+        "uq_process_instance_start_scope_key"
     ):
         return True
     message = str(getattr(exc, "orig", exc)).lower()
+    if any(
+        index_name in message
+        for index_name in (
+            "uq_process_instance_start_scope_key",
+            "uq_process_instance_tenant_start_key",
+        )
+    ):
+        return True
     return (
         "unique constraint failed: process_instance.m8f_tenant_id, "
-        "process_instance.start_key"
+        "process_instance.start_caller_id, "
+        "process_instance.process_model_identifier, process_instance.start_key"
     ) in message
 
 
@@ -2790,6 +2896,27 @@ def _claim_start_execution_independently(
     return claimed
 
 
+def _claim_start_execution_before_first_step(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance: ProcessInstanceModel,
+    occurred_at: datetime,
+) -> bool:
+    definition = process_instance.bpmn_process_definition
+    if definition is not None and _process_start_uses_shared_transaction(
+        session, definition
+    ):
+        process_instance.execution_started_at = occurred_at
+        session.flush()
+        return True
+    return _claim_start_execution_independently(
+        session,
+        tenant_id=tenant_id,
+        process_instance=process_instance,
+    )
+
+
 def _resume_interrupted_start(
     session: Session,
     *,
@@ -2807,13 +2934,6 @@ def _resume_interrupted_start(
     )
     if version is None:
         return None
-    if not _claim_start_execution_independently(
-        session,
-        tenant_id=process_instance.m8f_tenant_id,
-        process_instance=process_instance,
-    ):
-        session.refresh(process_instance)
-        return process_instance
     stored_process = process_instance.bpmn_process
     stored_properties = (
         stored_process.properties_json if stored_process is not None else None
@@ -2836,6 +2956,7 @@ def _resume_interrupted_start(
         tenant_id=process_instance.m8f_tenant_id,
         process_instance_id=process_instance.id,
         bpmn_xml=version.bpmn_xml_file_contents,
+        dmn_xml=version.dmn_xml_file_contents,
         bpmn_process_id=participant,
         started_at=process_instance.started_at,
         call_activity_resolver=call_activity_resolver,

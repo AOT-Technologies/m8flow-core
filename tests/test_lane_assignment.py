@@ -657,14 +657,17 @@ def test_service_account_initiator_uses_fallback_group_and_late_join(
         name="Fallback operators",
         identifier=f"{TENANT_A}:fallback-operators",
     )
+    initial_member = _user(session, "fallback-initial-member")
     session.add(group)
     session.flush()
+    _join(session, group, initial_member)
     definition = _import(
         session,
         admin,
         _bpmn(None),
         properties_json={"fallback_group_id": group.id},
     )
+    _leave(session, group, initial_member)
 
     work_item = _start(session, definition, service_account)
     assert work_item.lane_assignment_id == group.id
@@ -688,6 +691,71 @@ def test_service_account_initiator_uses_fallback_group_and_late_join(
 
     assert [item.id for item in assigned] == [work_item.id]
     assert _owners(session, work_item) == {("fallback-late-joiner", "fallback_group")}
+
+
+def test_empty_fallback_group_keeps_lane_group_for_late_joiner(
+    session: Session,
+) -> None:
+    admin = _user(session, "empty-fallback-admin", admin=True)
+    initial_member = _user(session, "empty-fallback-initial-member")
+    fallback = GroupModel(
+        name="Empty fallback operators",
+        identifier=f"{TENANT_A}:empty-fallback-operators",
+    )
+    session.add(fallback)
+    session.flush()
+    _join(session, fallback, initial_member)
+    definition = _import(
+        session,
+        admin,
+        _bpmn("Finance", process_id="Process_empty_fallback_lane"),
+        properties_json={"fallback_group_id": fallback.id},
+    )
+    _leave(session, fallback, initial_member)
+
+    work_item = _start(session, definition, admin)
+    lane_group = _lane_group(session, "Finance")
+    assert work_item.lane_assignment_id == lane_group.id
+    assert _owners(session, work_item) == set()
+
+    late_joiner = _user(session, "empty-fallback-late-joiner")
+    _join(session, lane_group, late_joiner)
+    assigned = api.assign_pending_tasks_for_user(
+        session, tenant_id=TENANT_A, user_id=late_joiner.id
+    )
+
+    assert [item.id for item in assigned] == [work_item.id]
+    assert work_item.lane_assignment_id == lane_group.id
+    assert _owners(session, work_item) == {
+        ("empty-fallback-late-joiner", "lane_assignment")
+    }
+
+
+def test_fallback_with_eligible_members_replaces_empty_lane_group(
+    session: Session,
+) -> None:
+    admin = _user(session, "populated-fallback-admin", admin=True)
+    fallback_member = _user(session, "populated-fallback-member")
+    fallback = GroupModel(
+        name="Populated fallback operators",
+        identifier=f"{TENANT_A}:populated-fallback-operators",
+    )
+    session.add(fallback)
+    session.flush()
+    _join(session, fallback, fallback_member)
+    definition = _import(
+        session,
+        admin,
+        _bpmn("Finance", process_id="Process_populated_fallback_lane"),
+        properties_json={"fallback_group_id": fallback.id},
+    )
+
+    work_item = _start(session, definition, admin)
+
+    assert work_item.lane_assignment_id == fallback.id
+    assert _owners(session, work_item) == {
+        ("populated-fallback-member", "fallback_group")
+    }
 
 
 def test_lane_owner_and_task_actions_exclude_service_accounts(
@@ -807,6 +875,35 @@ def test_fallback_group_import_rejects_foreign_or_missing_group(
             properties_json={"fallback_group_id": mixed_group.id},
             bpmn_identifier="fallback-cross-tenant-member",
         )
+
+
+def test_fallback_group_import_requires_an_eligible_human_member(
+    session: Session,
+) -> None:
+    admin = _user(session, "fallback-empty-validation-admin", admin=True)
+    empty_group = GroupModel(
+        name="Empty fallback",
+        identifier=f"{TENANT_A}:empty-fallback",
+    )
+    service_account_group = GroupModel(
+        name="Service-account fallback",
+        identifier=f"{TENANT_A}:service-account-fallback",
+    )
+    service_account = _user(session, "fallback-only-service-account")
+    service_account.is_service_account = True
+    session.add_all([empty_group, service_account_group])
+    session.flush()
+    _join(session, service_account_group, service_account)
+
+    for index, group in enumerate((empty_group, service_account_group)):
+        with pytest.raises(api.ValidationError, match="at least one human member"):
+            _import(
+                session,
+                admin,
+                _bpmn("Finance"),
+                properties_json={"fallback_group_id": group.id},
+                bpmn_identifier=f"fallback-without-human-{index}",
+            )
 
 
 # -- Scenario 17: re-materialization ------------------------------------------

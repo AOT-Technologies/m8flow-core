@@ -276,6 +276,7 @@ def test_keyed_start_input_maps_into_call_activity_child(session: Session) -> No
             process_initiator_id=user.id,
             start_input={"customerName": "Ada"},
             start_key="start-input-call-key",
+            start_caller_id="call-activity-tests",
             call_activity_resolver=resolver,
         ),
     )

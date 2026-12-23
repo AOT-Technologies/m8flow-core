@@ -306,6 +306,7 @@ def import_bpmn_process_definition(
         tenant_id=tenant_id,
         process_model_identifier=bpmn_identifier,
         bpmn_xml_text=source_bpmn_xml_text,
+        dmn_xml_text=effective_source_dmn_xml_text,
         occurred_at=snapshot_timestamp,
     )
     if collaboration is None or is_new_definition:
@@ -370,15 +371,18 @@ def _ensure_bpmn_version_snapshot(
     tenant_id: str,
     process_model_identifier: str,
     bpmn_xml_text: str,
+    dmn_xml_text: str | None,
     occurred_at: datetime,
 ) -> None:
     bpmn_xml_hash = _hash_text(bpmn_xml_text)
+    dmn_xml_hash = _hash_text(dmn_xml_text or "")
     snapshot = session.scalar(
         select(ProcessModelBpmnVersionModel).where(
             ProcessModelBpmnVersionModel.m8f_tenant_id == tenant_id,
             ProcessModelBpmnVersionModel.process_model_identifier
             == process_model_identifier,
             ProcessModelBpmnVersionModel.bpmn_xml_hash == bpmn_xml_hash,
+            ProcessModelBpmnVersionModel.dmn_xml_hash == dmn_xml_hash,
         )
     )
     if snapshot is None:
@@ -388,6 +392,8 @@ def _ensure_bpmn_version_snapshot(
                 process_model_identifier=process_model_identifier,
                 bpmn_xml_hash=bpmn_xml_hash,
                 bpmn_xml_file_contents=bpmn_xml_text,
+                dmn_xml_hash=dmn_xml_hash,
+                dmn_xml_file_contents=dmn_xml_text,
                 created_at=occurred_at,
             )
         )

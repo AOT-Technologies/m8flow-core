@@ -84,8 +84,10 @@ class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
             "collaboration_correlation_key",
         ),
         Index(
-            "uq_process_instance_tenant_start_key",
+            "uq_process_instance_start_scope_key",
             "m8f_tenant_id",
+            "start_caller_id",
+            "process_model_identifier",
             "start_key",
             unique=True,
         ),
@@ -139,6 +141,7 @@ class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
     )
     collaboration_correlation_key: Mapped[str | None] = mapped_column(String(255))
     start_input: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    start_caller_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     start_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     start_request_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
     execution_started_at: Mapped[datetime | None] = mapped_column(

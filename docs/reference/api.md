@@ -315,9 +315,10 @@ tasks:
   initiator lane. Lane names are compared after trimming outer whitespace,
   ignoring case.
 - `fallback_group_id`: an optional positive integer ID for a tenant-qualified
-  group. When normal assignment finds no eligible person, eligible group
-  members become potential owners. An empty or unavailable group leaves the
-  task open; later group members can be assigned by
+  group with at least one eligible human member at import. When normal
+  assignment finds no eligible person, eligible group members become potential
+  owners. If the group later becomes empty or unavailable, the task stays open;
+  later group members can be assigned by
   `assign_pending_tasks_for_user`.
 
 When `properties_json` is `None` and the BPMN matches a stored definition, the
@@ -333,7 +334,8 @@ Raises:
   or names a lane that also has a key in `lane_owners`. The message lists the
   offending lanes. Nothing is stored.
 - `ValidationError` if `fallback_group_id` isn't a positive ID for a
-  tenant-qualified group. Nothing is stored.
+  tenant-qualified group with at least one human tenant member. Nothing is
+  stored.
 - `NotFoundError` if the user doesn't exist.
 - `AuthorizationError` if the user is outside the tenant or lacks the
   permission.
@@ -356,8 +358,9 @@ It takes the following fields:
 | `bpmn_process_id` | `str \| None` | No | Required for a collaboration. Use the participant's process ID from `executable_process_ids` |
 | `call_activity_resolver` | `CallActivityResolver \| None` | No | Resolves external `calledElement` references in the starting tenant |
 | `collaboration_correlation_key` | `str \| None` | No | For a collaboration only. An exact, case-sensitive key of 1 to 255 characters containing at least one non-whitespace character. The library generates a unique key when omitted |
-| `start_input` | `dict[str, Any] \| None` | No | Typed JSON object copied into workflow data. Maximum serialized UTF-8 size is 1 MiB. Rejects non-JSON values, non-string keys, non-finite numbers, `lane_owners`, and keys starting with `__m8f_`. A key cannot also appear in `submission_metadata` |
-| `start_key` | `str \| None` | No | Optional opaque key, 1 to 255 characters, with at least one non-whitespace character and no NUL. Within a tenant, the key identifies one request and one process instance |
+| `start_input` | `dict[str, Any] \| None` | No | Typed JSON object copied into workflow data. Maximum serialized UTF-8 size is 1 MiB. Rejects non-JSON values, non-string keys, non-finite numbers, `lane_owners`, `data_objects`, and keys starting with `__m8f_`. A key cannot also appear in `submission_metadata` |
+| `start_key` | `str \| None` | No | Optional opaque key, 1 to 255 characters, with at least one non-whitespace character and no NUL. Requires `start_caller_id`; scoped by tenant, caller, and process model |
+| `start_caller_id` | `str \| None` | No | Stable host-supplied identifier, 1 to 255 characters, required when `start_key` is set. Keep it stable across client replacement so retries resolve to the same instance |
 
 Without `start_key`, this command returns `ProcessInstanceModel`, preserving the
 existing return type. With `start_key`, it returns `ProcessInstanceStartResult`,
@@ -366,19 +369,29 @@ repeated matching start key returns the original instance with `created=False`;
 a new keyed start returns `created=True`. Keyed callers should use
 `result.instance` explicitly.
 
-The start request digest covers the process model identifier, participant,
-`start_input`, and `submission_metadata`. It excludes the definition ID and
+The idempotency scope is `(tenant_id, start_caller_id,
+process_model_identifier, start_key)`. The host supplies `start_caller_id` as a
+stable integration or caller identity; it is independent of the user who
+initiates the process. The start request digest covers the process model
+identifier, an explicitly selected participant (when supplied), `start_input`,
+and `submission_metadata`. For a single-process definition where
+`bpmn_process_id` is omitted, the BPMN process ID is resolved from that
+definition but is not part of the digest. Renaming that process ID in a newer
+version therefore does not change an otherwise identical retry. The digest
+excludes the definition ID and
 `started_at`, so retrying after a new definition version is published still
 returns the original instance. Reusing a key with different inputs raises
-`StartKeyConflictError`. The caller chooses the key; core guarantees one
-instance per key, not that external calls run only once.
+`StartKeyConflictError`. Core guarantees one instance per idempotency scope,
+not that external calls run only once.
 
 For an interrupted keyed start, inspect the returned instance's
 `execution_started_at` and `workflow_state_json`. A non-null
 `execution_started_at` with no workflow state means execution was claimed but
 its state was not saved. Reusing the key returns that instance without running
-the workflow again. Core has no automatic recovery command for this state; the
-host must investigate possible external effects before deciding how to proceed.
+the workflow again. Core resumes a missing workflow state only when the
+instance status is `not_started`; suspended and other statuses remain unchanged.
+Core has no automatic recovery command for this state; the host must investigate
+possible external effects before deciding how to proceed.
 
 `start_input` is stored as JSON on the process instance and reaches workflow
 data with its JSON types preserved. Conditional start expressions can read
@@ -399,15 +412,17 @@ Raises:
 - `AuthorizationError` if the initiator is outside the tenant or lacks the
   permission.
 - `ValidationError` if the stored definition is unusable or the process ID is
-  ambiguous, or the collaboration correlation key is invalid.
+  ambiguous, the collaboration correlation key is invalid, or the keyed-start
+  caller scope is missing or invalid.
 - `NotFoundError` if a selected process ID is outside the executable participants.
 - `InvalidStateError` if a collaboration participant has no matching explicit start.
 - `StartConditionNotMetError` if every start event of the process is conditional
   and neither `submission_metadata` nor `start_input` meets any condition. An
   unset variable counts as false. No instance is created. A condition that
   fails to evaluate for another reason raises `ValidationError`.
-- `StartKeyConflictError` if `start_key` was already used for different request
-  inputs. The error does not disclose the existing process instance ID.
+- `StartKeyConflictError` if `start_key` was already used in the same caller and
+  process-model scope for different request inputs. The error does not disclose
+  the existing process instance ID.
 - `ValidationError` if `start_input` is not a valid JSON object, exceeds 1 MiB,
   contains reserved keys, or overlaps `submission_metadata`.
 - `ServiceTaskExecutionError` if the workflow reaches a service task and the

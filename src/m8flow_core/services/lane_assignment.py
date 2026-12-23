@@ -212,12 +212,20 @@ def validate_fallback_group(
             UserGroupAssignmentModel.group_id == group.id
         )
     ).all()
+    has_eligible_person = False
     for user_id in user_ids:
         user = session.get(UserModel, user_id)
         if user is None or not user_belongs_to_tenant(user, tenant_identifiers):
             raise ValidationError(
                 f"Group {raw_group_id} contains a user outside the definition tenant"
             )
+        if user.is_service_account is not True:
+            has_eligible_person = True
+    if not has_eligible_person:
+        raise ValidationError(
+            f"Group {raw_group_id} must contain at least one human member "
+            "from the definition tenant"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -511,7 +519,7 @@ def assign_work_item_potential_owners(
             if fallback_group is not None
             else []
         )
-        if fallback_group is not None:
+        if fallback_group is not None and fallback_members:
             work_item.lane_assignment_id = fallback_group.id
             owners.update(
                 {
@@ -519,6 +527,8 @@ def assign_work_item_potential_owners(
                     for member in fallback_members
                 }
             )
+        elif fallback_group is not None and work_item.lane_assignment_id is None:
+            work_item.lane_assignment_id = fallback_group.id
         if not owners:
             logger.warning(
                 "No eligible task owner for tenant %s; task remains unassigned",

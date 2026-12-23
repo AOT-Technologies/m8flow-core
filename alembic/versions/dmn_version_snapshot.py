@@ -1,0 +1,61 @@
+#
+# SPDX-FileCopyrightText: 2026 AOT Technologies
+# SPDX-License-Identifier: Apache-2.0
+#
+
+"""Pin DMN content alongside each BPMN process-model snapshot."""
+
+from __future__ import annotations
+
+import hashlib
+
+import sqlalchemy as sa
+from alembic import op
+
+revision = "dmn_version_snapshot"
+down_revision = "merge_start_task_search"
+branch_labels = None
+depends_on = None
+
+_EMPTY_DMN_HASH = hashlib.sha256(b"").hexdigest()
+_TABLE = "process_model_bpmn_version"
+_OLD_UNIQUE = "uq_process_model_bpmn_version_tenant_model_hash"
+_NEW_UNIQUE = "uq_process_model_bpmn_version_tenant_model_bpmn_dmn_hash"
+_DMN_HASH_INDEX = "ix_process_model_bpmn_version_dmn_xml_hash"
+
+
+def upgrade() -> None:
+    with op.batch_alter_table(_TABLE) as batch:
+        batch.add_column(
+            sa.Column(
+                "dmn_xml_hash",
+                sa.String(64),
+                nullable=False,
+                server_default=_EMPTY_DMN_HASH,
+            )
+        )
+        batch.add_column(sa.Column("dmn_xml_file_contents", sa.Text(), nullable=True))
+        batch.drop_constraint(_OLD_UNIQUE, type_="unique")
+        batch.create_unique_constraint(
+            _NEW_UNIQUE,
+            [
+                "m8f_tenant_id",
+                "process_model_identifier",
+                "bpmn_xml_hash",
+                "dmn_xml_hash",
+            ],
+        )
+        batch.create_index(_DMN_HASH_INDEX, ["dmn_xml_hash"], unique=False)
+        batch.alter_column("dmn_xml_hash", server_default=None)
+
+
+def downgrade() -> None:
+    with op.batch_alter_table(_TABLE) as batch:
+        batch.drop_constraint(_NEW_UNIQUE, type_="unique")
+        batch.drop_index(_DMN_HASH_INDEX)
+        batch.drop_column("dmn_xml_file_contents")
+        batch.drop_column("dmn_xml_hash")
+        batch.create_unique_constraint(
+            _OLD_UNIQUE,
+            ["m8f_tenant_id", "process_model_identifier", "bpmn_xml_hash"],
+        )

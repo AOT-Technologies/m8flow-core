@@ -103,6 +103,7 @@ def _start(
             process_initiator_id=user_id,
             start_input={"key_in_form": key},
             start_key=key,
+            start_caller_id="postgres-test-host",
             started_at=_START,
         ),
     )
@@ -276,6 +277,7 @@ api.execute_command(session, api.InitializeProcessInstanceFromDefinitionCommand(
     process_initiator_id=int(user_id),
     start_input={"key_in_form": key},
     start_key=key,
+    start_caller_id="postgres-test-host",
 ))
 """
     key = f"crash-key-{crash_point}"

@@ -25,8 +25,10 @@ and retry migration histories. `task_search_variables` adds the task search
 configuration and variable index tables. `start_input_idempotency`,
 `interrupted_start_marker`, and `service_account_task_assignment` add process
 start input and idempotency, interrupted-start tracking, and service-account
-assignment metadata. The current head, `merge_start_task_search`, joins these
-two migration histories. See
+assignment metadata. `merge_start_task_search` joins these two migration
+histories, `dmn_version_snapshot` stores the DMN paired with each BPMN version,
+and `start_key_scope` scopes idempotency keys by host caller and process model.
+See
 [Upgrade to 1.0](../how-to/upgrade-to-1.0.md) for existing databases.
 
 Table and column names are part of the compatibility contract, because host
@@ -60,8 +62,8 @@ The library defines the following tables:
 | `permission_target` | `PermissionTargetModel` | No | A command and a resource: `command`, `resource_type`, and an optional `resource_id` |
 | `permission_assignment` | `PermissionAssignmentModel` | No | A grant of a target to a principal, with a permission and `permit` or `deny` |
 | `bpmn_process_definition` | `BpmnProcessDefinitionModel` | Yes | Imported BPMN and DMN source and properties, such as `lane_owners`, `initiator_lanes`, and `fallback_group_id` |
-| `process_model_bpmn_version` | `ProcessModelBpmnVersionModel` | Yes | Versions of a process model's BPMN |
-| `process_instance` | `ProcessInstanceModel` | Yes | Process instances: status, initiator, timestamps, `workflow_engine_version`, nullable `collaboration_correlation_key`, typed `start_input`, idempotency `start_key` / `start_request_digest`, and nullable UTC `execution_started_at` |
+| `process_model_bpmn_version` | `ProcessModelBpmnVersionModel` | Yes | Paired BPMN and optional DMN snapshots for a process model version |
+| `process_instance` | `ProcessInstanceModel` | Yes | Process instances: status, initiator, timestamps, `workflow_engine_version`, nullable `collaboration_correlation_key`, typed `start_input`, idempotency `start_caller_id` / `start_key` / `start_request_digest`, and nullable UTC `execution_started_at` |
 | `bpmn_process` | `BpmnProcessModel` | Yes | The serialized workflow of a process instance |
 | `task_definition` | `TaskDefinitionModel` | Yes | BPMN task specifications |
 | `task` | `TaskModel` | Yes | Runtime task state, using SpiffWorkflow state names such as `READY` and `COMPLETED` |

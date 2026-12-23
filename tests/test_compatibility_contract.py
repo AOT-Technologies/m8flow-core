@@ -126,6 +126,7 @@ EXPECTED_COMMAND_FIELDS = {
         "collaboration_correlation_key",
         "start_input",
         "start_key",
+        "start_caller_id",
     ],
     InitializeProcessInstanceWorkflowCommand: [
         "tenant_id",
@@ -195,6 +196,7 @@ def test_public_result_models_retain_response_attributes() -> None:
         "collaboration_correlation_key",
         "start_input",
         "start_key",
+        "start_caller_id",
         "start_request_digest",
         "execution_started_at",
     }.issubset(ProcessInstanceModel.__mapper__.attrs.keys())

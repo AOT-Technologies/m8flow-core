@@ -29,8 +29,10 @@ The library covers the following:
 
 ## Idempotent process starts
 
-`start_key` guarantees one process instance per tenant and key. A repeated
-request with the same digest returns the stored instance. `execution_started_at`
+`start_key` guarantees one process instance per tenant, host-supplied caller,
+process model, and key. A caller is required when a key is supplied and should
+remain stable across client replacement. A repeated request in that scope with
+the same digest returns the stored instance. `execution_started_at`
 marks when workflow execution may have begun. If it is set while workflow state
 is missing, core returns the instance without running it again; hosts should
 surface this state for recovery or investigation. Core does not determine

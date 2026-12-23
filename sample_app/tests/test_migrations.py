@@ -35,7 +35,7 @@ COMPENSATION_TABLES = {"compensation_scope", "compensation_run", "compensation_r
 COLLABORATION_REVISION = "20261112_0005"
 COLLABORATION_INDEX = "ix_process_instance_collaboration_lookup"
 COLLABORATION_FK = "fk_process_instance_definition_tenant"
-HEAD_REVISION = "20261222_0015"
+HEAD_REVISION = "20261222_0017"
 PROCESS_TENANT_INDEX = "m8f_bpmn_process_tenant_id_key"
 PROCESS_TENANT_FK = "fk_process_instance_process_tenant"
 PARENT_INDEXES = {
@@ -284,6 +284,7 @@ def test_upgrade_from_previous_head_adds_indexes_and_preserves_data(migration_da
         }
         assert {
             "start_input",
+            "start_caller_id",
             "start_key",
             "start_request_digest",
             "execution_started_at",
