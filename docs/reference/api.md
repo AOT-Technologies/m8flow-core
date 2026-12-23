@@ -474,7 +474,11 @@ Sources reach a workflow build in two ways:
    `bpmn_version_control_identifier`, `called_decision_ids`, `bpmn_xml` and
    `session` (the definition's own session, already scoped to the tenant, so the
    resolver reads in the same transaction), and returns the
-   mapping, or `None` to keep the single-document path. Install it once with
+   mapping, or `None` to keep the single-document path. A definition imported
+   with `decision_sources` can't take that path: if no resolver is installed, or
+   the resolver returns `None`, its builds fail with `DecisionResolutionError`
+   instead of running its Business Rule Tasks as no-ops. Re-import it without
+   `decision_sources` to return it to the single-document path. Install it once with
    `set_default_decision_source_resolver(resolver)` (pass `None` to remove it),
    or for one block with `decision_source_resolver_scope(resolver)`. Every
    process that starts or advances workflows must install it.

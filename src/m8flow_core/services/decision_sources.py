@@ -32,6 +32,7 @@ from lxml import etree
 from sqlalchemy.orm import object_session
 
 from m8flow_core.errors import DecisionResolutionError
+from m8flow_core.models.bpmn_process_definition import DECISION_SOURCES_PROPERTY_KEY
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,12 +188,22 @@ def detach_import_decision_sources(definition: Any) -> None:
 def decision_sources_for_definition(
     definition: Any,
 ) -> dict[str, DecisionSource] | None:
-    """Sources for a stored definition, or ``None`` to keep today's path."""
+    """Sources for a stored definition, or ``None`` to keep today's path.
+
+    A definition imported with decision sources never takes today's path: if no
+    resolver is installed, or the resolver returns ``None``, this raises
+    :class:`DecisionResolutionError` instead of running its rules as no-ops.
+    """
     explicit = getattr(definition, _IMPORT_SOURCES_ATTRIBUTE, None)
     if explicit is not None:
         return normalize_decision_sources(explicit)
+    if definition is None:
+        return None
     resolver = active_decision_source_resolver()
-    if resolver is None or definition is None:
+    if resolver is None:
+        _require_no_decision_sources(
+            definition, "no decision source resolver is installed"
+        )
         return None
     context = DecisionResolutionContext(
         tenant_id=definition.m8f_tenant_id,
@@ -214,7 +225,20 @@ def decision_sources_for_definition(
         raise DecisionResolutionError(
             f"Decision source resolver failed for definition {definition.id!r}: {exc}"
         ) from exc
-    return normalize_decision_sources(result)
+    sources = normalize_decision_sources(result)
+    if sources is None:
+        _require_no_decision_sources(definition, "the resolver returned no sources")
+    return sources
+
+
+def _require_no_decision_sources(definition: Any, reason: str) -> None:
+    properties = getattr(definition, "properties_json", None) or {}
+    required = properties.get(DECISION_SOURCES_PROPERTY_KEY)
+    if required:
+        raise DecisionResolutionError(
+            f"Definition {definition.id!r} was imported with decision sources for "
+            f"{', '.join(required)}, but {reason}"
+        )
 
 
 __all__ = [

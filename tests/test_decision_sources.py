@@ -622,8 +622,49 @@ def test_import_sources_do_not_outlive_the_import(session: Session) -> None:
     assert reloaded is definition  # the identity map hands back the same object
     assert not hasattr(definition, "_m8f_import_decision_sources")
     assert not hasattr(definition, "_m8f_import_session")
-    with api.decision_source_resolver_scope(lambda _context: None):
+    calls: list[api.DecisionResolutionContext] = []
+
+    def resolver(context):
+        calls.append(context)
+        return two_file_sources()
+
+    with api.decision_source_resolver_scope(resolver):
         instance = _start(session, tenant, user, definition)
+    assert len(calls) == 1
+    assert _data(instance)["discount_percent"] == 15
+
+
+@pytest.mark.parametrize(
+    "resolver",
+    [None, lambda _context: None],
+    ids=["no-resolver", "resolver-returns-none"],
+)
+def test_definition_imported_with_sources_never_skips_its_rules(
+    session: Session, resolver
+) -> None:
+    """Without sources at start, the rules fail loudly instead of running as no-ops."""
+    tenant, user = _seed(session)
+    definition = _import(
+        session, tenant, user, order_bpmn(), decision_sources=two_file_sources()
+    )
+    assert definition.properties_json["__m8f_decision_sources"] == [
+        "dmn2_discount",
+        "dmn2_risk",
+    ]
+    with (
+        api.decision_source_resolver_scope(resolver),
+        pytest.raises(api.DecisionResolutionError, match="dmn2_discount, dmn2_risk"),
+    ):
+        _start(session, tenant, user, definition)
+
+
+def test_reimport_without_sources_returns_to_todays_path(session: Session) -> None:
+    tenant, user = _seed(session)
+    bpmn = order_bpmn()
+    _import(session, tenant, user, bpmn, decision_sources=two_file_sources())
+    definition = _import(session, tenant, user, bpmn)
+    assert "__m8f_decision_sources" not in definition.properties_json
+    instance = _start(session, tenant, user, definition)
     assert instance.status == api.ProcessInstanceStatus.complete
     assert "discount_percent" not in _data(instance)
 

@@ -18,6 +18,9 @@ SOURCE_BPMN_XML_PROPERTY_KEY = "__m8f_source_bpmn_xml"
 SOURCE_DMN_XML_PROPERTY_KEY = "__m8f_source_dmn_xml"
 PROCESS_MODEL_IDENTIFIER_PROPERTY_KEY = "__m8f_process_model_identifier"
 COLLABORATION_PROPERTY_KEY = "__m8f_collaboration"
+# Decision ids of a definition imported with decision sources. Every later build
+# must find sources for it, so a missing resolver fails instead of skipping rules.
+DECISION_SOURCES_PROPERTY_KEY = "__m8f_decision_sources"
 
 
 class BpmnProcessDefinitionModel(M8fTenantScopedMixin, TenantScoped, Base):

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from m8flow_core.errors import ValidationError
 from m8flow_core.models.bpmn_process_definition import (
     COLLABORATION_PROPERTY_KEY,
+    DECISION_SOURCES_PROPERTY_KEY,
     SOURCE_BPMN_XML_PROPERTY_KEY,
     SOURCE_DMN_XML_PROPERTY_KEY,
     BpmnProcessDefinitionModel,
@@ -299,6 +300,22 @@ def import_bpmn_process_definition(
             definition.properties_json = {
                 **definition.properties_json,
                 COLLABORATION_PROPERTY_KEY: collaboration,
+            }
+        # Record that this definition needs decision sources, so a later build
+        # without a resolver fails instead of running its rules as no-ops. A
+        # re-import without sources returns the definition to today's path.
+        if decision_sources is not None:
+            definition.properties_json = {
+                **definition.properties_json,
+                DECISION_SOURCES_PROPERTY_KEY: sorted(
+                    called_decision_ids(source_bpmn_xml_text)
+                ),
+            }
+        elif DECISION_SOURCES_PROPERTY_KEY in definition.properties_json:
+            definition.properties_json = {
+                key: value
+                for key, value in definition.properties_json.items()
+                if key != DECISION_SOURCES_PROPERTY_KEY
             }
 
         searchable = (

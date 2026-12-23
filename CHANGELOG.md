@@ -58,7 +58,8 @@ and what each version part means.
   an optional `decision_sources` field for called processes; processes can
   share a decision from the same document. Missing, conflicting (one id from
   two different documents), chained (DRD) and non-table decisions fail with
-  the new `DecisionResolutionError`. Without decision sources, every definition runs
+  the new `DecisionResolutionError`, as does a build of a definition imported
+  with decision sources when no resolver supplies them. Without decision sources, every definition runs
   exactly as before, including the single `source_dmn_xml` document and the
   no-op engine when a definition has no DMN.
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
