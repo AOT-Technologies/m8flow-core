@@ -539,6 +539,12 @@ It takes the following fields:
 | `started_at` | `datetime \| None` | No |
 | `dmn_xml` | `str \| bytes \| None` | No |
 | `call_activity_resolver` | `CallActivityResolver \| None` | No |
+| `decision_sources` | `Mapping[str, DecisionSource] \| None` | No |
+
+Without `decision_sources`, an instance that belongs to a stored definition
+gets that definition's sources the same way as any other start: from the
+active resolver, failing if the definition was imported with sources and none
+are found.
 
 Returns `ProcessInstanceModel`.
 
@@ -546,6 +552,8 @@ Raises:
 
 - `NotFoundError` if the process instance doesn't exist.
 - `InvalidStateError` if the instance is terminal or already initialized.
+- `DecisionResolutionError` if a decision source is missing, conflicting or
+  invalid, or the definition needs decision sources and none are supplied.
 - `ValidationError` if the BPMN or DMN fails to parse or validate, or a start
   condition fails to evaluate.
 - `StartConditionNotMetError` if every start event of the process is conditional

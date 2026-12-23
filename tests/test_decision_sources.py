@@ -945,3 +945,106 @@ def test_signal_registration_skips_definitions_without_signals(
     assert calls == []
     # Without a resolver, the same call doesn't fail on the marker either.
     _register_definition_starts(session, definition, datetime.now(UTC))
+
+
+def _created_instance(session: Session, tenant, user, definition):
+    from m8flow_core.models.bpmn_process import BpmnProcessModel
+
+    process = BpmnProcessModel(
+        m8f_tenant_id=tenant.id,
+        bpmn_process_definition_id=definition.id,
+        properties_json={},
+        json_data_hash="uninitialized",
+    )
+    session.add(process)
+    session.flush()
+    return api.execute_command(
+        session,
+        api.CreateProcessInstanceCommand(
+            tenant.id,
+            "rules/order-rules",
+            "Order rules",
+            user.id,
+            definition.id,
+            process.id,
+        ),
+    )
+
+
+def _initialize(session: Session, tenant, instance, bpmn: str, **kwargs):
+    return api.execute_command(
+        session,
+        api.InitializeProcessInstanceWorkflowCommand(
+            tenant.id, instance.id, bpmn, **kwargs
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "resolver",
+    [None, lambda _context: None],
+    ids=["no-resolver", "resolver-returns-none"],
+)
+def test_workflow_command_never_skips_a_marked_definitions_rules(
+    session: Session, resolver
+) -> None:
+    tenant, user = _seed(session)
+    bpmn = order_bpmn()
+    definition = _import(
+        session, tenant, user, bpmn, decision_sources=two_file_sources()
+    )
+    instance = _created_instance(session, tenant, user, definition)
+    with (
+        api.decision_source_resolver_scope(resolver),
+        pytest.raises(api.DecisionResolutionError, match="dmn2_discount, dmn2_risk"),
+    ):
+        _initialize(session, tenant, instance, bpmn)
+
+
+def test_workflow_command_asks_the_resolver_for_the_instances_definition(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    bpmn = order_bpmn()
+    definition = _import(
+        session, tenant, user, bpmn, decision_sources=two_file_sources()
+    )
+    instance = _created_instance(session, tenant, user, definition)
+    contexts: list[api.DecisionResolutionContext] = []
+
+    def resolver(context):
+        contexts.append(context)
+        return two_file_sources()
+
+    with api.decision_source_resolver_scope(resolver):
+        instance = _initialize(session, tenant, instance, bpmn, dmn_xml=RISK_DMN)
+    assert [c.process_definition_id for c in contexts] == [definition.id]
+    data = _data(instance)
+    assert (data["discount_percent"], data["risk_level"]) == (15, "low")
+
+
+def test_workflow_command_accepts_explicit_sources(session: Session) -> None:
+    tenant, user = _seed(session)
+    bpmn = order_bpmn()
+    definition = _import(session, tenant, user, bpmn)
+    instance = _created_instance(session, tenant, user, definition)
+    instance = _initialize(
+        session, tenant, instance, bpmn, decision_sources=two_file_sources()
+    )
+    assert _data(instance)["risk_level"] == "low"
+
+
+def test_start_from_definition_asks_the_resolver_once(session: Session) -> None:
+    tenant, user = _seed(session)
+    definition = _import(
+        session, tenant, user, order_bpmn(), decision_sources=two_file_sources()
+    )
+    calls: list[object] = []
+
+    def resolver(context):
+        calls.append(context)
+        return two_file_sources()
+
+    with api.decision_source_resolver_scope(resolver):
+        _start(session, tenant, user, definition)
+    assert len(calls) == 1

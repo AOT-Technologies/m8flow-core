@@ -153,6 +153,7 @@ class InitializeProcessInstanceWorkflowCommand:
     started_at: datetime | None = None
     dmn_xml: str | bytes | None = None
     call_activity_resolver: CallActivityResolver | None = None
+    decision_sources: Mapping[str, DecisionSource] | None = None
 
 
 @dataclass(frozen=True, slots=True)

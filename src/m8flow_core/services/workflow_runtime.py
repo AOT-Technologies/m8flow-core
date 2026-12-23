@@ -234,6 +234,10 @@ def initialize_process_instance_workflow(
         raise InvalidStateError("Cannot initialize a terminal process instance")
     if process_instance.workflow_state_json is not None:
         raise InvalidStateError("Process instance workflow already initialized")
+    if decision_sources is None and definition is not None:
+        # Same rules as every other start: ask the resolver, and fail instead of
+        # running the rules as no-ops when the definition needs sources.
+        decision_sources = decision_sources_for_definition(definition)
 
     occurred_at = _resolve_timestamp(started_at)
     workflow = _build_workflow(
@@ -399,7 +403,6 @@ def initialize_process_instance_from_definition(
         bpmn_process_id=selected_process_id,
         started_at=started_at,
         call_activity_resolver=call_activity_resolver,
-        decision_sources=decision_sources_for_definition(process_definition),
     )
 
 

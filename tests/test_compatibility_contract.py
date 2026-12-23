@@ -134,6 +134,7 @@ EXPECTED_COMMAND_FIELDS = {
         "started_at",
         "dmn_xml",
         "call_activity_resolver",
+        "decision_sources",
     ],
     RecordProcessInstanceEventCommand: [
         "tenant_id",

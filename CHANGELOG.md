@@ -56,7 +56,9 @@ and what each version part means.
   `decision_source_resolver_scope`) that supplies the same sources whenever core
   builds a workflow from the stored definition. `CallActivityDefinition` gains
   an optional `decision_sources` field for called processes; processes can
-  share a decision from the same document. Missing, conflicting (one id from
+  share a decision from the same document. `InitializeProcessInstanceWorkflowCommand`
+  gains one too, and without it uses the instance's stored definition like
+  every other start. Missing, conflicting (one id from
   two different documents), chained (DRD) and non-table decisions fail with
   the new `DecisionResolutionError`, as does a build of a definition imported
   with decision sources when no resolver supplies them. An import without

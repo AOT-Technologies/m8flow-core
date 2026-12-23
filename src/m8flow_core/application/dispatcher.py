@@ -248,6 +248,7 @@ def execute_command(
                 bpmn_process_id=command.bpmn_process_id,
                 started_at=command.started_at,
                 call_activity_resolver=command.call_activity_resolver,
+                decision_sources=command.decision_sources,
             )
         if isinstance(command, UpsertProcessInstanceMetadataCommand):
             return upsert_process_instance_metadata(
