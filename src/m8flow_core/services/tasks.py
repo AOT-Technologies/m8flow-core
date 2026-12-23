@@ -138,14 +138,11 @@ def assign_pending_tasks_for_user(
             ].as_integer(),
         )
     )
-    member_of_lane_group = (
-        exists(
-            select(1).where(
-                UserGroupAssignmentModel.group_id == WorkItemModel.lane_assignment_id,
-                UserGroupAssignmentModel.user_id == user_id,
-            )
+    member_of_lane_group = exists(
+        select(1).where(
+            UserGroupAssignmentModel.group_id == WorkItemModel.lane_assignment_id,
+            UserGroupAssignmentModel.user_id == user_id,
         )
-        & ~lane_assignment_is_fallback_group
     )
     has_normal_human_potential_owner = exists(
         select(1)
@@ -159,6 +156,9 @@ def assign_pending_tasks_for_user(
             ),
             UserModel.is_service_account.is_not(True),
         )
+    )
+    lane_member = member_of_lane_group & (
+        ~lane_assignment_is_fallback_group | has_normal_human_potential_owner
     )
     member_of_fallback_group = (
         exists(
@@ -193,7 +193,7 @@ def assign_pending_tasks_for_user(
     )
     newly_assigned_rows = list(
         session.execute(
-            select(WorkItemModel, member_of_lane_group.label("lane_member"))
+            select(WorkItemModel, lane_member.label("lane_member"))
             .where(
                 WorkItemModel.m8f_tenant_id == tenant_id,
                 WorkItemModel.completed.is_(False),

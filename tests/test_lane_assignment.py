@@ -784,6 +784,39 @@ def test_fallback_members_and_late_lane_members_keep_lane_assignment(
     assert reassigned.actual_owner_id == fallback_member.id
 
 
+def test_lane_group_can_also_be_its_configured_fallback_group(
+    session: Session,
+) -> None:
+    admin = _user(session, "shared-lane-fallback-admin", admin=True)
+    initial_member = _user(session, "shared-lane-fallback-initial")
+    late_member = _user(session, "shared-lane-fallback-late")
+    lane_group = _lane_group(session, "Finance")
+    _join(session, lane_group, initial_member)
+    definition = _import(
+        session,
+        admin,
+        _bpmn("Finance", process_id="Process_shared_lane_fallback"),
+        properties_json={"fallback_group_id": lane_group.id},
+        bpmn_identifier="shared-lane-fallback",
+    )
+
+    work_item = _start(session, definition, admin)
+    assert _owners(session, work_item) == {
+        ("shared-lane-fallback-initial", "lane_assignment")
+    }
+    _join(session, lane_group, late_member)
+
+    assigned = api.assign_pending_tasks_for_user(
+        session, tenant_id=TENANT_A, user_id=late_member.id
+    )
+
+    assert [item.id for item in assigned] == [work_item.id]
+    assert _owners(session, work_item) == {
+        ("shared-lane-fallback-initial", "lane_assignment"),
+        ("shared-lane-fallback-late", "lane_assignment"),
+    }
+
+
 @pytest.mark.parametrize("lane", [None, "Finance"], ids=["no-lane", "lane"])
 def test_late_fallback_members_do_not_get_tasks_with_normal_human_owners(
     session: Session, lane: str | None
