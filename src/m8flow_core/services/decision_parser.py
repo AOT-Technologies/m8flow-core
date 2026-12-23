@@ -116,7 +116,10 @@ def add_decision_sources(
         _reject_unsupported(element, decision_id, source.file_name)
         if decision_id in parser.dmn_parsers:
             if documents_by_id.get(decision_id) == xml:
-                continue  # the same decision, shared: already registered
+                # The same decision from the same document, already loaded from
+                # sources or a single DMN: keep it, and protect it from now on.
+                registered.add(decision_id)
+                continue
             raise DecisionResolutionError(
                 f"Decision id {decision_id!r}{_in_file(source.file_name)} is "
                 "defined more than once"
@@ -136,20 +139,20 @@ def add_single_dmn(parser: Any, dmn_xml: bytes, *, filename: str) -> None:
     Spiff's ``add_dmn_str`` silently replaces a decision id that is already
     registered. A decision registered by :func:`add_decision_sources`, for
     example by a call-activity child, must not be replaced by a different
-    document; the same document is allowed.
+    document; the same document is allowed. The document is recorded, so
+    decision sources that supply it later share it, in either order.
     """
     registered = registered_decision_ids(parser)
-    before = {
-        decision_id: parser.dmn_parsers.get(decision_id) for decision_id in registered
-    }
+    before = dict(parser.dmn_parsers)
     parser.add_dmn_str(dmn_xml, filename=filename)
     documents_by_id: dict[str, bytes] = getattr(
         parser, _REGISTERED_DOCUMENTS_ATTRIBUTE, {}
     )
+    setattr(parser, _REGISTERED_DOCUMENTS_ATTRIBUTE, documents_by_id)
     replaced = sorted(
         decision_id
-        for decision_id, dmn_parser in before.items()
-        if parser.dmn_parsers.get(decision_id) is not dmn_parser
+        for decision_id in registered
+        if parser.dmn_parsers.get(decision_id) is not before.get(decision_id)
         and documents_by_id.get(decision_id) != dmn_xml
     )
     if replaced:
@@ -157,6 +160,9 @@ def add_single_dmn(parser: Any, dmn_xml: bytes, *, filename: str) -> None:
             f"Decision id {', '.join(repr(r) for r in replaced)} in {filename} is "
             "defined more than once"
         )
+    for decision_id, dmn_parser in parser.dmn_parsers.items():
+        if dmn_parser is not before.get(decision_id):
+            documents_by_id[decision_id] = dmn_xml
 
 
 def require_called_decisions(

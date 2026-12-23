@@ -614,6 +614,32 @@ def test_single_dmn_cannot_replace_a_registered_source() -> None:
         add_single_dmn(parser, OTHER_RISK_DMN.encode("utf-8"), filename="child.dmn")
 
 
+def _child_dmn_and_parent_sources(parent_dmn: str):
+    return _build_workflow(
+        bpmn_xml=_parent_bpmn(parent_decision="dmn2_risk"),
+        dmn_xml=None,
+        bpmn_process_id="parent",
+        call_activity_resolver=lambda _c: api.CallActivityDefinition(
+            CHILD_ID, CHILD_BPMN, dmn_xml=RISK_DMN
+        ),
+        call_activity_context=_call_context(),
+        decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", parent_dmn)},
+    )
+
+
+def test_child_single_dmn_and_parent_sources_can_share_a_document() -> None:
+    """The child's single DMN loads first; the parent's sources may reuse it."""
+    workflow = _child_dmn_and_parent_sources(RISK_DMN)
+    workflow.do_engine_steps()
+    assert workflow.completed
+    assert workflow.last_task.data["risk_level"] == "high"
+
+
+def test_child_single_dmn_and_parent_sources_from_different_documents_fail() -> None:
+    with pytest.raises(api.DecisionResolutionError, match="more than once"):
+        _child_dmn_and_parent_sources(OTHER_RISK_DMN)
+
+
 def test_single_dmns_still_replace_each_other_as_before() -> None:
     """Without decision sources, the single-DMN path is unchanged."""
     parser = _RuntimeSpiffBpmnParser(validator=None, use_noop_dmn_engine=False)
@@ -896,3 +922,26 @@ def test_resolver_is_not_asked_when_the_bpmn_calls_no_decisions(
         definition = _import(session, tenant, user, bpmn)
     assert calls == []
     assert "__m8f_decision_sources" not in definition.properties_json
+
+
+def test_signal_registration_skips_definitions_without_signals(
+    session: Session,
+) -> None:
+    """A marked definition without signals never asks for sources there."""
+    from m8flow_core.services.signal_registry import _register_definition_starts
+
+    tenant, user = _seed(session)
+    definition = _import(
+        session, tenant, user, order_bpmn(), decision_sources=two_file_sources()
+    )
+    calls: list[object] = []
+
+    def resolver(context):
+        calls.append(context)
+        return two_file_sources()
+
+    with api.decision_source_resolver_scope(resolver):
+        _register_definition_starts(session, definition, datetime.now(UTC))
+    assert calls == []
+    # Without a resolver, the same call doesn't fail on the marker either.
+    _register_definition_starts(session, definition, datetime.now(UTC))

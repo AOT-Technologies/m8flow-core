@@ -237,6 +237,11 @@ def _register_definition_starts(
     source = definition.source_bpmn_xml
     if source is None or definition.collaboration_metadata is not None:
         return
+    if "signalEventDefinition" not in source:
+        # No signals: don't ask for decision sources. A definition that needs
+        # them would fail here in a process without a resolver, and stop the
+        # signal registry for every other definition of the tenant.
+        return
     parsed = validate_signal_source(
         source,
         definition.source_dmn_xml,

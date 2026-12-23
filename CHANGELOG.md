@@ -63,7 +63,8 @@ and what each version part means.
   `decision_sources` asks the active resolver, and validates what it returns.
   A single `dmn_xml` document can't replace a decision that a call-activity
   child or parent registered from decision sources; that fails with
-  `DecisionResolutionError` too. Without decision sources, every definition runs
+  `DecisionResolutionError` too. The same document may be shared between the
+  two paths in either order. Without decision sources, every definition runs
   exactly as before, including the single `source_dmn_xml` document and the
   no-op engine when a definition has no DMN.
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
