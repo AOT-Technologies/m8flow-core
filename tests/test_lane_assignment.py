@@ -10,7 +10,7 @@ from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
@@ -729,9 +729,20 @@ def test_empty_fallback_group_keeps_lane_group_for_late_joiner(
     assert _owners(session, work_item) == {
         ("empty-fallback-late-joiner", "lane_assignment")
     }
+    fallback_late_joiner = _user(session, "empty-fallback-group-late-joiner")
+    _join(session, fallback, fallback_late_joiner)
+    assigned = api.assign_pending_tasks_for_user(
+        session, tenant_id=TENANT_A, user_id=fallback_late_joiner.id
+    )
+    assert [item.id for item in assigned] == [work_item.id]
+    assert work_item.lane_assignment_id == lane_group.id
+    assert _owners(session, work_item) == {
+        ("empty-fallback-late-joiner", "lane_assignment"),
+        ("empty-fallback-group-late-joiner", "fallback_group"),
+    }
 
 
-def test_fallback_with_eligible_members_replaces_empty_lane_group(
+def test_fallback_members_and_late_lane_members_keep_lane_assignment(
     session: Session,
 ) -> None:
     admin = _user(session, "populated-fallback-admin", admin=True)
@@ -751,11 +762,65 @@ def test_fallback_with_eligible_members_replaces_empty_lane_group(
     )
 
     work_item = _start(session, definition, admin)
+    lane_group = _lane_group(session, "Finance")
 
-    assert work_item.lane_assignment_id == fallback.id
+    assert work_item.lane_assignment_id == lane_group.id
     assert _owners(session, work_item) == {
         ("populated-fallback-member", "fallback_group")
     }
+    late_lane_member = _user(session, "populated-fallback-lane-late-joiner")
+    _join(session, lane_group, late_lane_member)
+    assigned = api.assign_pending_tasks_for_user(
+        session, tenant_id=TENANT_A, user_id=late_lane_member.id
+    )
+    assert [item.id for item in assigned] == [work_item.id]
+    assert _owners(session, work_item) == {
+        ("populated-fallback-member", "fallback_group"),
+        ("populated-fallback-lane-late-joiner", "lane_assignment"),
+    }
+
+
+def test_assign_pending_tasks_query_count_does_not_grow_with_task_count(
+    session: Session,
+) -> None:
+    admin = _user(session, "query-count-admin", admin=True)
+    first_late_member = _user(session, "query-count-late-one")
+    second_late_member = _user(session, "query-count-late-two")
+    definition = _import(session, admin, _bpmn("Finance"), properties_json={})
+    tasks = [_start(session, definition, admin) for _ in range(2)]
+    lane_group = _lane_group(session, "Finance")
+    _join(session, lane_group, first_late_member, second_late_member)
+
+    def count_assignment_queries(user_id: int) -> tuple[int, list[WorkItemModel]]:
+        statement_count = 0
+
+        def count_selects(
+            _connection, _cursor, statement: str, _parameters, _context, _many
+        ) -> None:
+            nonlocal statement_count
+            if statement.lstrip().upper().startswith("SELECT"):
+                statement_count += 1
+
+        engine = session.get_bind()
+        event.listen(engine, "before_cursor_execute", count_selects)
+        try:
+            assigned = api.assign_pending_tasks_for_user(
+                session, tenant_id=TENANT_A, user_id=user_id
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", count_selects)
+        return statement_count, assigned
+
+    small_count, small_assignment = count_assignment_queries(first_late_member.id)
+    assert [item.id for item in small_assignment] == [item.id for item in tasks]
+
+    _leave(session, lane_group, first_late_member)
+    _leave(session, lane_group, second_late_member)
+    tasks.extend(_start(session, definition, admin) for _ in range(10))
+    _join(session, lane_group, second_late_member)
+    large_count, large_assignment = count_assignment_queries(second_late_member.id)
+    assert [item.id for item in large_assignment] == [item.id for item in tasks]
+    assert large_count == small_count
 
 
 def test_lane_owner_and_task_actions_exclude_service_accounts(

@@ -46,6 +46,17 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    duplicate = bind.execute(
+        sa.text(
+            "SELECT 1 FROM process_instance WHERE start_key IS NOT NULL "
+            "GROUP BY m8f_tenant_id, start_key HAVING COUNT(*) > 1 LIMIT 1"
+        )
+    ).first()
+    if duplicate is not None:
+        raise RuntimeError(
+            "Cannot remove caller and process-model start-key scope while a key "
+            "is shared across scopes"
+        )
     indexes = {index["name"] for index in sa.inspect(bind).get_indexes(_TABLE)}
     if _NEW_INDEX in indexes:
         op.drop_index(_NEW_INDEX, table_name=_TABLE)

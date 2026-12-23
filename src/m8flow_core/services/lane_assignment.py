@@ -520,7 +520,8 @@ def assign_work_item_potential_owners(
             else []
         )
         if fallback_group is not None and fallback_members:
-            work_item.lane_assignment_id = fallback_group.id
+            if work_item.lane_assignment_id is None:
+                work_item.lane_assignment_id = fallback_group.id
             owners.update(
                 {
                     member.id: WorkItemUserAddedBy.fallback_group

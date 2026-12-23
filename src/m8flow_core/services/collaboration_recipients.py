@@ -51,7 +51,6 @@ def capture_gateway_activations(
         session,
         tenant_id=sender.m8f_tenant_id,
         definition_id=sender.bpmn_process_definition_id,
-        version_id=sender.bpmn_version_id,
         key=sender.collaboration_correlation_key,
         route=route,
         activations={},
@@ -72,7 +71,6 @@ def _target_workflows(
     *,
     tenant_id: str,
     definition_id: int | None,
-    version_id: int | None,
     key: str | None,
     process_id: str,
     statuses: tuple[ProcessInstanceStatus, ...] | None,
@@ -81,7 +79,6 @@ def _target_workflows(
     query = select(ProcessInstanceModel).where(
         ProcessInstanceModel.m8f_tenant_id == tenant_id,
         ProcessInstanceModel.bpmn_process_definition_id == definition_id,
-        ProcessInstanceModel.bpmn_version_id == version_id,
         ProcessInstanceModel.collaboration_correlation_key == key,
     )
     if statuses is not None:
@@ -152,7 +149,6 @@ def _find_gateway_recipients(
     *,
     tenant_id: str,
     definition_id: int | None,
-    version_id: int | None,
     key: str | None,
     route: dict[str, Any],
     activations: GatewayActivations,
@@ -165,7 +161,6 @@ def _find_gateway_recipients(
         session,
         tenant_id=tenant_id,
         definition_id=definition_id,
-        version_id=version_id,
         key=key,
         process_id=route["target_process_id"],
         statuses=None if first_only else _GATEWAY_PENDING_STATUSES,

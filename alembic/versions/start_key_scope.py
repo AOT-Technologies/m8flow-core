@@ -32,6 +32,21 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    duplicate = (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT 1 FROM process_instance WHERE start_key IS NOT NULL "
+                "GROUP BY m8f_tenant_id, start_key HAVING COUNT(*) > 1 LIMIT 1"
+            )
+        )
+        .first()
+    )
+    if duplicate is not None:
+        raise RuntimeError(
+            "Cannot remove caller and process-model start-key scope while a key "
+            "is shared across scopes"
+        )
     op.drop_index(_NEW_INDEX, table_name=_TABLE)
     op.create_index(_OLD_INDEX, _TABLE, ["m8f_tenant_id", "start_key"], unique=True)
     op.drop_column(_TABLE, "start_caller_id")

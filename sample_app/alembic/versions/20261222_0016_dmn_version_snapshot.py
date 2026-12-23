@@ -68,6 +68,22 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    duplicate = (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT 1 FROM process_model_bpmn_version "
+                "GROUP BY m8f_tenant_id, process_model_identifier, bpmn_xml_hash "
+                "HAVING COUNT(*) > 1 LIMIT 1"
+            )
+        )
+        .first()
+    )
+    if duplicate is not None:
+        raise RuntimeError(
+            "Cannot remove DMN versioning while one BPMN version has multiple "
+            "DMN snapshots; merge the snapshots and repoint process instances first"
+        )
     inspector = sa.inspect(op.get_bind())
     columns = {column["name"] for column in inspector.get_columns(_TABLE)}
     unique_constraints = {
