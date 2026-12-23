@@ -1166,3 +1166,15 @@ def test_signal_start_registration_never_asks_for_decision_sources(
         )
     ).all()
     assert [s.signal_name for s in starts] == ["order_decided"]
+
+
+@pytest.mark.parametrize(
+    "dmn_xml", [None, "", b"", 42], ids=["none", "empty", "empty-bytes", "int"]
+)
+def test_a_source_without_a_dmn_document_fails_clearly(dmn_xml) -> None:
+    """For example a resolver reading an empty database column."""
+    from m8flow_core.services.decision_sources import normalize_decision_sources
+
+    source = api.DecisionSource("dmn2_risk", dmn_xml)
+    with pytest.raises(api.DecisionResolutionError, match="has no DMN document"):
+        normalize_decision_sources({"dmn2_risk": source})

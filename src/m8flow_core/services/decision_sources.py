@@ -152,6 +152,13 @@ def normalize_decision_sources(
             raise DecisionResolutionError(
                 f"Decision source for {decision_id!r} must be a DecisionSource"
             )
+        if (
+            not isinstance(source.dmn_xml, (str, bytes, bytearray, memoryview))
+            or not source.dmn_xml
+        ):
+            raise DecisionResolutionError(
+                f"Decision source {decision_id!r} has no DMN document"
+            )
         if not isinstance(decision_id, str) or not decision_id.strip():
             raise DecisionResolutionError("Decision ids must be non-empty strings")
         if source.decision_id != decision_id:
