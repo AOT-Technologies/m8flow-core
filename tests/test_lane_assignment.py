@@ -734,11 +734,10 @@ def test_empty_fallback_group_keeps_lane_group_for_late_joiner(
     assigned = api.assign_pending_tasks_for_user(
         session, tenant_id=TENANT_A, user_id=fallback_late_joiner.id
     )
-    assert [item.id for item in assigned] == [work_item.id]
+    assert assigned == []
     assert work_item.lane_assignment_id == lane_group.id
     assert _owners(session, work_item) == {
-        ("empty-fallback-late-joiner", "lane_assignment"),
-        ("empty-fallback-group-late-joiner", "fallback_group"),
+        ("empty-fallback-late-joiner", "lane_assignment")
     }
 
 
@@ -778,6 +777,60 @@ def test_fallback_members_and_late_lane_members_keep_lane_assignment(
         ("populated-fallback-member", "fallback_group"),
         ("populated-fallback-lane-late-joiner", "lane_assignment"),
     }
+    reassigned = api.execute_command(
+        session,
+        api.ReassignTaskCommand(TENANT_A, work_item.id, admin.id, fallback_member.id),
+    )
+    assert reassigned.actual_owner_id == fallback_member.id
+
+
+@pytest.mark.parametrize("lane", [None, "Finance"], ids=["no-lane", "lane"])
+def test_late_fallback_members_do_not_get_tasks_with_normal_human_owners(
+    session: Session, lane: str | None
+) -> None:
+    admin = _user(session, f"normal-owner-admin-{lane}", admin=True)
+    normal_owner = _user(session, f"normal-owner-lane-member-{lane}")
+    fallback_member = _user(session, f"normal-owner-fallback-member-{lane}")
+    fallback = GroupModel(
+        name=f"Normal owner fallback {lane}",
+        identifier=f"{TENANT_A}:normal-owner-fallback-{lane}",
+    )
+    session.add(fallback)
+    session.flush()
+    _join(session, fallback, fallback_member)
+    process_id = (
+        "Process_normal_owner_no_lane" if lane is None else "Process_normal_owner_lane"
+    )
+    definition = _import(
+        session,
+        admin,
+        _bpmn(lane, process_id=process_id),
+        properties_json={"fallback_group_id": fallback.id},
+        bpmn_identifier=process_id,
+    )
+    if lane is not None:
+        _join(session, _lane_group(session, lane), normal_owner)
+
+    work_item = _start(session, definition, admin)
+    normal_owners = _owners(session, work_item)
+    assert normal_owners
+    assert not any(label == "fallback_group" for _, label in normal_owners)
+
+    assert (
+        api.assign_pending_tasks_for_user(
+            session, tenant_id=TENANT_A, user_id=fallback_member.id
+        )
+        == []
+    )
+    late_fallback_member = _user(session, f"normal-owner-fallback-late-{lane}")
+    _join(session, fallback, late_fallback_member)
+    assert (
+        api.assign_pending_tasks_for_user(
+            session, tenant_id=TENANT_A, user_id=late_fallback_member.id
+        )
+        == []
+    )
+    assert _owners(session, work_item) == normal_owners
 
 
 def test_assign_pending_tasks_query_count_does_not_grow_with_task_count(

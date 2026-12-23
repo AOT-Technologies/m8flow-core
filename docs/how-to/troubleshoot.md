@@ -165,10 +165,13 @@ This can happen if the host or process stops during start initialization.
 **Fix:** inspect the instance returned by `GetProcessInstanceQuery`. If
 `execution_started_at` is set and `workflow_state_json` is `None`, investigate
 whether the workflow ran any external effects before choosing a recovery
-action. Repeating the same `start_key` with the same `start_caller_id` and
-process model returns the existing instance and does not run it again. Core
-does not provide an automatic recovery command for this
-state.
+action. First confirm that no other request is still processing this start:
+the marker is saved before workflow state, so a concurrent request can observe
+this state while the original request is still running. A caller timeout alone
+does not prove that the original request stopped. Repeating the same `start_key`
+with the same `start_caller_id` and process model returns the existing instance
+and does not run it again. Core does not provide an automatic recovery command
+for this state.
 
 ## A table is missing, or `alembic current` isn't at the head
 

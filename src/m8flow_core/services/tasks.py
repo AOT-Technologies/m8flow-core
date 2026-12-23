@@ -109,12 +109,13 @@ def get_pending_tasks(
 def assign_pending_tasks_for_user(
     session: Session, *, tenant_id: str, user_id: int
 ) -> list[WorkItemModel]:
-    """Add ``user_id`` to open lane work items of the groups they belong to.
+    """Add a group member as a potential owner of eligible open work items.
 
-    Covers every open work item in the tenant whose lane group currently
-    includes the user and that the user is not yet a potential owner of. Each
-    gets a ``lane_assignment`` row. Returns the newly assigned work items in
-    ID order; work items without a lane group are never touched.
+    Lane-group members get the ``lane_assignment`` label. Configured fallback-
+    group members get ``fallback_group`` only when the task has no normal human
+    potential owner. The fallback group is checked separately from the lane
+    group, including for laned tasks. Work items the user already owns are
+    skipped. Returns newly assigned work items in ID order.
     """
     user = ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
     if user.is_service_account is True:
@@ -146,27 +147,43 @@ def assign_pending_tasks_for_user(
         )
         & ~lane_assignment_is_fallback_group
     )
-    member_of_fallback_group = exists(
+    has_normal_human_potential_owner = exists(
         select(1)
-        .select_from(UserGroupAssignmentModel)
-        .join(
-            ProcessInstanceModel,
-            ProcessInstanceModel.id == WorkItemModel.process_instance_id,
-        )
-        .join(
-            BpmnProcessDefinitionModel,
-            BpmnProcessDefinitionModel.id
-            == ProcessInstanceModel.bpmn_process_definition_id,
-        )
+        .select_from(WorkItemUserModel)
+        .join(UserModel, UserModel.id == WorkItemUserModel.user_id)
         .where(
-            ProcessInstanceModel.m8f_tenant_id == tenant_id,
-            BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
-            UserGroupAssignmentModel.user_id == user_id,
-            UserGroupAssignmentModel.group_id
-            == BpmnProcessDefinitionModel.properties_json[
-                "fallback_group_id"
-            ].as_integer(),
+            WorkItemUserModel.m8f_tenant_id == tenant_id,
+            WorkItemUserModel.work_item_id == WorkItemModel.id,
+            WorkItemUserModel.added_by.is_distinct_from(
+                WorkItemUserAddedBy.fallback_group.value
+            ),
+            UserModel.is_service_account.is_not(True),
         )
+    )
+    member_of_fallback_group = (
+        exists(
+            select(1)
+            .select_from(UserGroupAssignmentModel)
+            .join(
+                ProcessInstanceModel,
+                ProcessInstanceModel.id == WorkItemModel.process_instance_id,
+            )
+            .join(
+                BpmnProcessDefinitionModel,
+                BpmnProcessDefinitionModel.id
+                == ProcessInstanceModel.bpmn_process_definition_id,
+            )
+            .where(
+                ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
+                UserGroupAssignmentModel.user_id == user_id,
+                UserGroupAssignmentModel.group_id
+                == BpmnProcessDefinitionModel.properties_json[
+                    "fallback_group_id"
+                ].as_integer(),
+            )
+        )
+        & ~has_normal_human_potential_owner
     )
     already_potential_owner = exists(
         select(1).where(
@@ -291,7 +308,17 @@ def _authorize_assignee(
             )
         )
     )
-    if not in_group:
+    is_fallback_potential_owner = session.scalar(
+        select(
+            exists().where(
+                WorkItemUserModel.m8f_tenant_id == item.m8f_tenant_id,
+                WorkItemUserModel.work_item_id == item.id,
+                WorkItemUserModel.user_id == assignee_id,
+                WorkItemUserModel.added_by == WorkItemUserAddedBy.fallback_group.value,
+            )
+        )
+    )
+    if not in_group and not is_fallback_potential_owner:
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
 
 

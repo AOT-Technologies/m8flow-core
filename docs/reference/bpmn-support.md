@@ -152,8 +152,10 @@ is empty or only whitespace, counts as no lane.
    is also a group member is labelled `lane_owner`.
 7. **Fallback group.** If normal rules find no eligible human owner,
    `properties_json["fallback_group_id"]` supplies potential owners with the
-   `fallback_group` label. Its ID becomes the work item's `lane_assignment_id`
-   so later group members can be assigned with `assign_pending_tasks_for_user`.
+   `fallback_group` label. For tasks outside a lane, its ID becomes the work
+   item's `lane_assignment_id`. For laned tasks, the lane group stays in that
+   field, and `assign_pending_tasks_for_user` also checks the configured
+   fallback group so late members of either group can be assigned.
 8. **No eligible owners.** A work item with no potential owners waits as
    `READY`. Find it with `GetPendingTasksQuery(unassigned_only=True)`. An
    unavailable or later-empty fallback group is logged without task data.
@@ -171,8 +173,8 @@ names that exist in the BPMN, and none of them may also be a key in
 tenant-qualified group with at least one human tenant member. Existing users
 with `is_service_account = NULL` count as people; service accounts do not. If a
 group later loses all eligible members, the task remains open and can still be
-assigned when someone joins its current assignment group. The host sets this
-nullable field and core does not infer it from usernames.
+assigned when someone joins the lane group or configured fallback group. The
+host sets this nullable field and core does not infer it from usernames.
 
 ## Not supported yet
 
