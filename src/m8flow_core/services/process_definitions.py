@@ -45,6 +45,7 @@ from m8flow_core.services.decision_sources import (
     called_decision_ids,
     detach_import_decision_sources,
     normalize_decision_sources,
+    resolve_import_decision_sources,
 )
 from m8flow_core.services.lane_assignment import (
     enroll_definition_lane_owners,
@@ -96,6 +97,17 @@ def import_bpmn_process_definition(
     source_dmn_xml_text = (
         _coerce_xml_text(source_dmn_xml) if source_dmn_xml is not None else None
     )
+    if decision_sources is None:
+        # A resolver may supply the sources instead. Treat them as explicit, so
+        # they are validated now and the definition is marked as needing them.
+        decision_sources = resolve_import_decision_sources(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=bpmn_identifier,
+            bpmn_version_control_type=bpmn_version_control_type,
+            bpmn_version_control_identifier=bpmn_version_control_identifier,
+            bpmn_xml=source_bpmn_xml_text,
+        )
     source_bytes = source_bpmn_xml_text.encode("utf-8")
     manual_retry_limits(source_bpmn_xml_text)
     collaboration = read_collaboration(source_bytes)

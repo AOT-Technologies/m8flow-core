@@ -205,6 +205,10 @@ def decision_sources_for_definition(
             definition, "no decision source resolver is installed"
         )
         return None
+    called = called_decision_ids(definition.source_bpmn_xml)
+    if not called:
+        # No Business Rule Task: sources would change nothing.
+        return None
     context = DecisionResolutionContext(
         tenant_id=definition.m8f_tenant_id,
         process_definition_id=definition.id,
@@ -212,23 +216,68 @@ def decision_sources_for_definition(
         bpmn_identifier=definition.bpmn_identifier,
         bpmn_version_control_type=definition.bpmn_version_control_type,
         bpmn_version_control_identifier=definition.bpmn_version_control_identifier,
-        called_decision_ids=called_decision_ids(definition.source_bpmn_xml),
+        called_decision_ids=called,
         bpmn_xml=definition.source_bpmn_xml,
         session=object_session(definition)
         or getattr(definition, _IMPORT_SESSION_ATTRIBUTE, None),
     )
+    sources = _call_resolver(resolver, context, f"definition {definition.id!r}")
+    if sources is None:
+        _require_no_decision_sources(definition, "the resolver returned no sources")
+    return sources
+
+
+def resolve_import_decision_sources(
+    session: Any,
+    *,
+    tenant_id: str,
+    process_model_identifier: str,
+    bpmn_version_control_type: str | None,
+    bpmn_version_control_identifier: str | None,
+    bpmn_xml: str,
+) -> dict[str, DecisionSource] | None:
+    """Ask the active resolver for an import that passed no ``decision_sources``.
+
+    Sources a resolver supplies at import are treated like explicit ones: the
+    import validates them and records that the definition needs them, so a later
+    build without a resolver fails instead of skipping the rules. The definition
+    isn't parsed yet, so ``bpmn_identifier`` and ``process_definition_id`` are
+    ``None`` in the context.
+    """
+    resolver = active_decision_source_resolver()
+    if resolver is None:
+        return None
+    called = called_decision_ids(bpmn_xml)
+    if not called:
+        return None
+    context = DecisionResolutionContext(
+        tenant_id=tenant_id,
+        process_definition_id=None,
+        process_model_identifier=process_model_identifier,
+        bpmn_identifier=None,
+        bpmn_version_control_type=bpmn_version_control_type,
+        bpmn_version_control_identifier=bpmn_version_control_identifier,
+        called_decision_ids=called,
+        bpmn_xml=bpmn_xml,
+        session=session,
+    )
+    return _call_resolver(resolver, context, f"import of {process_model_identifier!r}")
+
+
+def _call_resolver(
+    resolver: DecisionSourceResolver,
+    context: DecisionResolutionContext,
+    label: str,
+) -> dict[str, DecisionSource] | None:
     try:
         result = resolver(context)
     except DecisionResolutionError:
         raise
     except Exception as exc:
         raise DecisionResolutionError(
-            f"Decision source resolver failed for definition {definition.id!r}: {exc}"
+            f"Decision source resolver failed for {label}: {exc}"
         ) from exc
-    sources = normalize_decision_sources(result)
-    if sources is None:
-        _require_no_decision_sources(definition, "the resolver returned no sources")
-    return sources
+    return normalize_decision_sources(result)
 
 
 def _require_no_decision_sources(definition: Any, reason: str) -> None:
@@ -251,5 +300,6 @@ __all__ = [
     "decision_source_resolver_scope",
     "decision_sources_for_definition",
     "normalize_decision_sources",
+    "resolve_import_decision_sources",
     "set_default_decision_source_resolver",
 ]

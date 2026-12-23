@@ -308,7 +308,9 @@ defining it.
    conditional starts and call activities. Return the same mapping as at
    import, or `None` to keep the single-DMN path.
 3. Install the resolver in every process that builds workflows, such as the
-   web application and the scheduler worker. For a definition imported with
+   web application and the scheduler worker. If the resolver is installed when
+   you import, you can leave out `decision_sources`: core asks the resolver and
+   validates its sources at import. For a definition imported with
    decision sources, a process without a resolver, or a resolver that returns
    `None`, fails the build with `api.DecisionResolutionError`. It never runs
    the rules as no-ops.

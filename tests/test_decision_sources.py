@@ -790,3 +790,59 @@ def test_import_preflight_gives_the_resolver_a_session(session: Session) -> None
         _import(session, tenant, user, order_bpmn(timer_start=True))
     assert sessions
     assert all(s is session for s in sessions)
+
+
+def test_resolver_only_import_is_marked_and_never_skips_its_rules(
+    session: Session,
+) -> None:
+    """Sources a resolver supplies at import are treated like explicit ones."""
+    tenant, user = _seed(session)
+    contexts: list[api.DecisionResolutionContext] = []
+
+    def resolver(context):
+        contexts.append(context)
+        return two_file_sources()
+
+    with api.decision_source_resolver_scope(resolver):
+        definition = _import(session, tenant, user, order_bpmn())
+    assert contexts[0].process_definition_id is None
+    assert contexts[0].process_model_identifier == "rules/order-rules"
+    assert contexts[0].called_decision_ids == frozenset({"dmn2_discount", "dmn2_risk"})
+    assert definition.properties_json["__m8f_decision_sources"] == [
+        "dmn2_discount",
+        "dmn2_risk",
+    ]
+    with pytest.raises(api.DecisionResolutionError, match="no decision source"):
+        _start(session, tenant, user, definition)
+
+
+def test_resolver_only_import_validates_the_sources(session: Session) -> None:
+    """A resolver missing a called decision fails the import, not the first start."""
+    tenant, user = _seed(session)
+    partial = {"dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)}
+    with (
+        api.decision_source_resolver_scope(lambda _context: partial),
+        pytest.raises(api.DecisionResolutionError, match="dmn2_risk"),
+    ):
+        _import(session, tenant, user, order_bpmn())
+
+
+def test_resolver_is_not_asked_when_the_bpmn_calls_no_decisions(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    calls: list[object] = []
+
+    def resolver(context):
+        calls.append(context)
+        return None
+
+    bpmn = (
+        order_bpmn()
+        .replace("businessRuleTask", "task")
+        .replace("calledDecisionId", "data-unused")
+    )
+    with api.decision_source_resolver_scope(resolver):
+        definition = _import(session, tenant, user, bpmn)
+    assert calls == []
+    assert "__m8f_decision_sources" not in definition.properties_json

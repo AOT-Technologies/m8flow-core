@@ -466,7 +466,9 @@ Sources reach a workflow build in two ways:
 1. **At import**, as `ImportBpmnProcessDefinitionCommand.decision_sources`.
    Import then parses every process fully, so a missing decision or a broken
    decision table fails the import instead of the first start. Sources passed
-   here aren't stored.
+   here aren't stored. When an import passes no `decision_sources` and its BPMN
+   calls decisions, core asks the active resolver (with `process_definition_id`
+   and `bpmn_identifier` set to `None`) and treats what it returns the same way.
 2. **Later builds** (starts, timer, signal and conditional starts, collaboration
    participants) ask the active `DecisionSourceResolver`. It receives a
    `DecisionResolutionContext` with `tenant_id`, `process_definition_id`,
@@ -478,7 +480,9 @@ Sources reach a workflow build in two ways:
    with `decision_sources` can't take that path: if no resolver is installed, or
    the resolver returns `None`, its builds fail with `DecisionResolutionError`
    instead of running its Business Rule Tasks as no-ops. Re-import it without
-   `decision_sources` to return it to the single-document path. Install it once with
+   `decision_sources`, with no resolver installed, to return it to the
+   single-document path. Core doesn't ask the resolver for a BPMN that calls no
+   decisions. Install it once with
    `set_default_decision_source_resolver(resolver)` (pass `None` to remove it),
    or for one block with `decision_source_resolver_scope(resolver)`. Every
    process that starts or advances workflows must install it.
