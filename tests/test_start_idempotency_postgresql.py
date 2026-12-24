@@ -12,11 +12,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier, Event, local
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import func, select
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
@@ -305,6 +305,41 @@ def test_connection_bound_concurrent_keyed_start_claims_once(
     from m8flow_core.services import workflow_runtime
 
     original_claim = workflow_runtime._claim_start_execution_before_first_step
+    original_build = workflow_runtime._build_workflow
+
+    def fail_build(**_kwargs: Any) -> None:
+        raise RuntimeError("leave a persisted keyed instance for claim contention")
+
+    monkeypatch.setattr(workflow_runtime, "_build_workflow", fail_build)
+    with pytest.raises(RuntimeError, match="leave a persisted keyed instance"):
+        _start(
+            session,
+            tenant_id=tenant.id,
+            user_id=user.id,
+            definition_id=definition_id,
+            key="connection-concurrent-key",
+        )
+    monkeypatch.setattr(workflow_runtime, "_build_workflow", original_build)
+    process_instance_id = session.scalar(
+        select(ProcessInstanceModel.id).where(
+            ProcessInstanceModel.m8f_tenant_id == tenant.id,
+            ProcessInstanceModel.start_key == "connection-concurrent-key",
+        )
+    )
+    assert process_instance_id is not None
+    session.commit()
+
+    command = api.InitializeProcessInstanceWorkflowCommand(
+        tenant_id=tenant.id,
+        process_instance_id=process_instance_id,
+        bpmn_xml=_BPMN,
+        started_at=_START,
+    )
+
+    def has_workflow_state(connection: Connection, instance_id: int) -> bool:
+        with Session(bind=connection, autoflush=False) as state_session:
+            instance = state_session.get(ProcessInstanceModel, instance_id)
+            return instance is not None and instance.workflow_state_json is not None
 
     def pause_first_after_claim(*args: Any, **kwargs: Any) -> bool:
         claimed = original_claim(*args, **kwargs)
@@ -319,23 +354,16 @@ def test_connection_bound_concurrent_keyed_start_claims_once(
         "_claim_start_execution_before_first_step",
         pause_first_after_claim,
     )
-    command = api.InitializeProcessInstanceFromDefinitionCommand(
-        tenant_id=tenant.id,
-        bpmn_process_definition_id=definition_id,
-        process_initiator_id=user.id,
-        start_input={"key_in_form": "connection-concurrent-key"},
-        start_key="connection-concurrent-key",
-        start_caller_id="postgres-test-host",
-        started_at=_START,
-    )
 
     def first_start() -> tuple[int, bool]:
         with engine.connect() as connection:
             transaction = connection.begin()
             thread_state.pause_after_claim = True
-            result = api.execute_command(connection, command)
+            result = cast(
+                ProcessInstanceModel, api.execute_command(connection, command)
+            )
             transaction.commit()
-            return result.instance.id, result.instance.workflow_state_json is not None
+            return result.id, has_workflow_state(connection, result.id)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         first_future = pool.submit(first_start)
@@ -343,15 +371,17 @@ def test_connection_bound_concurrent_keyed_start_claims_once(
             assert first_claimed.wait(timeout=30)
             with engine.connect() as connection:
                 transaction = connection.begin()
-                repeated = api.execute_command(connection, command)
-                repeated_has_state = repeated.instance.workflow_state_json is not None
+                repeated = cast(
+                    ProcessInstanceModel, api.execute_command(connection, command)
+                )
+                repeated_has_state = has_workflow_state(connection, repeated.id)
                 transaction.rollback()
         finally:
             release_first.set()
         first_instance_id, first_has_state = first_future.result(timeout=30)
 
     assert repeated.created is False
-    assert repeated.instance.id == first_instance_id
+    assert repeated.id == first_instance_id
     assert repeated_has_state is False
     assert first_has_state is True
 

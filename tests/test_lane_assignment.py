@@ -23,6 +23,7 @@ from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserAddedBy, WorkItemUserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.lane_assignment import lane_group_identifier
+from m8flow_core.services.tasks import _open_task_definition_fallback_group_ids
 
 TENANT_A = "tenant-lanes-a"
 TENANT_B = "tenant-lanes-b"
@@ -639,6 +640,31 @@ def test_assign_pending_tasks_for_user_fills_empty_lane(session: Session) -> Non
         api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=bert.id)
     with pytest.raises(api.NotFoundError):
         api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=99999)
+
+
+def test_assignment_reads_fallback_metadata_once_per_definition(
+    session: Session,
+) -> None:
+    admin = _user(session, "many-open-task-admin", admin=True)
+    fallback = GroupModel(
+        name="Many task fallback",
+        identifier=f"{TENANT_A}:many-task-fallback",
+    )
+    session.add(fallback)
+    session.flush()
+    _join(session, fallback, admin)
+    definition = _import(
+        session,
+        admin,
+        _bpmn(NO_LANE, process_id="Process_many_open_tasks"),
+        properties_json={"fallback_group_id": fallback.id},
+    )
+    work_items = [_start(session, definition, admin) for _ in range(30)]
+
+    definitions = _open_task_definition_fallback_group_ids(session, tenant_id=TENANT_A)
+
+    assert len(work_items) == 30
+    assert definitions == [(definition.id, fallback.id)]
 
 
 def test_service_account_initiator_uses_fallback_group_and_late_join(

@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -795,15 +796,28 @@ def test_repeated_start_revalidates_current_size_limit_without_changing_instance
     assert unchanged.workflow_state_json == original_state
 
 
+@pytest.mark.parametrize(
+    "rollback_kind",
+    [
+        "explicit",
+        "close",
+        "session_savepoint",
+        "connection_rollback",
+        "connection_savepoint",
+        "connection_commit_error",
+    ],
+)
 def test_independent_start_claim_is_cleared_after_caller_rollback(
-    session: Session,
+    engine, session: Session, rollback_kind: str
 ) -> None:
-    tenant, user = _seed_timer_start_admin(session, "rollback-independent-claim")
+    tenant, user = _seed_timer_start_admin(
+        session, f"rollback-independent-claim-{rollback_kind}"
+    )
     definition = api.execute_command(
         session,
         api.ImportBpmnProcessDefinitionCommand(
             tenant_id=tenant.id,
-            bpmn_identifier="rollback-independent-claim-process",
+            bpmn_identifier=f"rollback-independent-claim-{rollback_kind}-process",
             user_id=user.id,
             source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
         ),
@@ -814,7 +828,7 @@ def test_independent_start_claim_is_cleared_after_caller_rollback(
             tenant_id=tenant.id,
             bpmn_process_definition_id=definition.id,
             process_initiator_id=user.id,
-            start_key="rollback-independent-claim-key",
+            start_key=f"rollback-independent-claim-{rollback_kind}-key",
             start_caller_id="timer-tests",
         ),
     )
@@ -835,19 +849,104 @@ def test_independent_start_claim_is_cleared_after_caller_rollback(
     assert process_instance is not None
     from m8flow_core.services import workflow_runtime
 
-    workflow_runtime._track_independent_start_claim(
-        session,
-        tenant_id=tenant.id,
-        process_instance=process_instance,
-        claimed_at=claimed_at,
-    )
-    session.rollback()
+    if rollback_kind == "explicit":
+        workflow_runtime._track_independent_start_claim(
+            session,
+            tenant_id=tenant.id,
+            process_instance=process_instance,
+            claimed_at=claimed_at,
+        )
+        session.rollback()
+    elif rollback_kind == "close":
+        workflow_runtime._track_independent_start_claim(
+            session,
+            tenant_id=tenant.id,
+            process_instance=process_instance,
+            claimed_at=claimed_at,
+        )
+        session.close()
+    elif rollback_kind == "session_savepoint":
+        savepoint = session.begin_nested()
+        workflow_runtime._track_independent_start_claim(
+            session,
+            tenant_id=tenant.id,
+            process_instance=process_instance,
+            claimed_at=claimed_at,
+        )
+        savepoint.rollback()
+        session.commit()
+    elif rollback_kind in {"connection_rollback", "connection_savepoint"}:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            # Hold a row lock while rollback callbacks run. Cleanup must not
+            # block the caller before its rollback can release this lock.
+            connection.execute(
+                update(ProcessInstanceModel)
+                .where(ProcessInstanceModel.id == process_instance.id)
+                .values(execution_started_at=claimed_at)
+            )
+            savepoint = (
+                connection.begin_nested()
+                if rollback_kind == "connection_savepoint"
+                else None
+            )
+            connection_session = Session(bind=connection)
+            workflow_runtime._track_independent_start_claim(
+                connection_session,
+                tenant_id=tenant.id,
+                process_instance=process_instance,
+                claimed_at=claimed_at,
+            )
+            connection_session.close()
+            if savepoint is not None:
+                savepoint.rollback()
+                transaction.commit()
+            else:
+                transaction.rollback()
+    else:
+        parent_table = "start_claim_commit_parent"
+        child_table = "start_claim_commit_child"
+        with engine.begin() as setup:
+            setup.exec_driver_sql(
+                f"CREATE TABLE {parent_table} (id INTEGER PRIMARY KEY)"
+            )
+            setup.exec_driver_sql(
+                f"CREATE TABLE {child_table} (parent_id INTEGER, "
+                f"FOREIGN KEY(parent_id) REFERENCES {parent_table}(id) "
+                "DEFERRABLE INITIALLY DEFERRED)"
+            )
+        try:
+            with engine.connect() as connection:
+                transaction = connection.begin()
+                connection_session = Session(bind=connection)
+                workflow_runtime._track_independent_start_claim(
+                    connection_session,
+                    tenant_id=tenant.id,
+                    process_instance=process_instance,
+                    claimed_at=claimed_at,
+                )
+                connection_session.close()
+                connection.exec_driver_sql(
+                    f"INSERT INTO {child_table} (parent_id) VALUES (999999)"
+                )
+                with pytest.raises(IntegrityError):
+                    transaction.commit()
+        finally:
+            with engine.begin() as cleanup:
+                cleanup.exec_driver_sql(f"DROP TABLE {child_table}")
+                cleanup.exec_driver_sql(f"DROP TABLE {parent_table}")
 
-    session.expire_all()
-    rolled_back = session.get(ProcessInstanceModel, result.instance.id)
-    assert rolled_back is not None
-    assert rolled_back.execution_started_at is None
-    assert rolled_back.workflow_state_json is None
+    deadline = time.monotonic() + 5
+    while True:
+        with Session(bind=engine) as verifier:
+            rolled_back = verifier.get(ProcessInstanceModel, result.instance.id)
+            assert rolled_back is not None
+            cleared = rolled_back.execution_started_at is None
+            assert rolled_back.workflow_state_json is None
+        if cleared or time.monotonic() >= deadline:
+            break
+        time.sleep(0.02)
+    assert cleared
 
 
 def test_connection_keyed_start_stays_in_caller_transaction(

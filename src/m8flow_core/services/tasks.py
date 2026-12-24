@@ -106,6 +106,37 @@ def get_pending_tasks(
     return list(session.scalars(stmt.order_by(WorkItemModel.id)).all())
 
 
+def _open_task_definition_fallback_group_ids(
+    session: Session, *, tenant_id: str
+) -> list[tuple[int, object]]:
+    open_definition_ids = (
+        select(ProcessInstanceModel.bpmn_process_definition_id)
+        .join(
+            WorkItemModel,
+            WorkItemModel.process_instance_id == ProcessInstanceModel.id,
+        )
+        .where(
+            ProcessInstanceModel.m8f_tenant_id == tenant_id,
+            WorkItemModel.m8f_tenant_id == tenant_id,
+            WorkItemModel.completed.is_(False),
+            ProcessInstanceModel.bpmn_process_definition_id.is_not(None),
+        )
+        .distinct()
+    )
+    return [
+        (definition_id, fallback_group_id)
+        for definition_id, fallback_group_id in session.execute(
+            select(
+                BpmnProcessDefinitionModel.id,
+                BpmnProcessDefinitionModel.properties_json["fallback_group_id"],
+            ).where(
+                BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
+                BpmnProcessDefinitionModel.id.in_(open_definition_ids),
+            )
+        ).all()
+    ]
+
+
 def assign_pending_tasks_for_user(
     session: Session, *, tenant_id: str, user_id: int
 ) -> list[WorkItemModel]:
@@ -121,29 +152,10 @@ def assign_pending_tasks_for_user(
     if user.is_service_account is True:
         raise AuthorizationError("Service accounts cannot be assigned workflow tasks")
     fallback_group_ids: dict[int, int] = {}
-    definitions_with_open_tasks = session.execute(
-        select(
-            BpmnProcessDefinitionModel.id,
-            BpmnProcessDefinitionModel.properties_json,
-        )
-        .join(
-            ProcessInstanceModel,
-            ProcessInstanceModel.bpmn_process_definition_id
-            == BpmnProcessDefinitionModel.id,
-        )
-        .join(
-            WorkItemModel,
-            WorkItemModel.process_instance_id == ProcessInstanceModel.id,
-        )
-        .where(
-            BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
-            ProcessInstanceModel.m8f_tenant_id == tenant_id,
-            WorkItemModel.m8f_tenant_id == tenant_id,
-            WorkItemModel.completed.is_(False),
-        )
-    ).all()
-    for definition_id, properties_json in definitions_with_open_tasks:
-        fallback_group_id = properties_json.get("fallback_group_id")
+    definitions_with_open_tasks = _open_task_definition_fallback_group_ids(
+        session, tenant_id=tenant_id
+    )
+    for definition_id, fallback_group_id in definitions_with_open_tasks:
         if isinstance(fallback_group_id, int) and not isinstance(
             fallback_group_id, bool
         ):

@@ -12,6 +12,7 @@ import logging
 import math
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime, timedelta
+from threading import Thread
 from typing import Any, NoReturn, cast
 from uuid import UUID, uuid4
 
@@ -222,6 +223,7 @@ def initialize_process_instance_workflow(
     bpmn_process_id: str | None = None,
     started_at: datetime | None = None,
     call_activity_resolver: CallActivityResolver | None = None,
+    use_independent_start_claim: bool = True,
 ) -> ProcessInstanceModel:
     process_instance = _load_process_instance(
         session,
@@ -257,16 +259,19 @@ def initialize_process_instance_workflow(
             parent_process_definition_id=process_instance.bpmn_process_definition_id,
         ),
     )
-    if process_instance.start_key is not None and not (
-        _claim_start_execution_before_first_step(
-            session,
-            tenant_id=tenant_id,
-            process_instance=process_instance,
-            occurred_at=occurred_at,
-        )
-    ):
-        session.refresh(process_instance)
-        return process_instance
+    if process_instance.start_key is not None:
+        if use_independent_start_claim:
+            if not _claim_start_execution_before_first_step(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+                occurred_at=occurred_at,
+            ):
+                session.refresh(process_instance)
+                return process_instance
+        else:
+            process_instance.execution_started_at = occurred_at
+            session.flush()
     _seed_runtime_definitions(
         session,
         tenant_id=tenant_id,
@@ -622,6 +627,7 @@ def _initialize_process_instance_from_definition(
         bpmn_process_id=selected_process_id,
         started_at=started_at,
         call_activity_resolver=call_activity_resolver,
+        use_independent_start_claim=not isinstance(session.get_bind(), Connection),
     )
 
 
@@ -1533,7 +1539,11 @@ def _prepare_process_instance_baseline_in_independent_session(
     if "compensateEventDefinition" in (process_definition.source_bpmn_xml or ""):
         return None
     engine = _session_engine(session)
-    if engine is None or process_definition.id is None:
+    if (
+        engine is None
+        or process_definition.id is None
+        or isinstance(session.get_bind(), Connection)
+    ):
         return None
     # SQLite in-memory engines may hand multiple Sessions the same DBAPI
     # connection. Committing this "independent" Session can then commit the
@@ -2863,7 +2873,9 @@ def _process_start_uses_shared_transaction(
 
 
 _PENDING_START_CLAIMS_KEY = "_m8f_pending_independent_start_claims"
+_COMMITTING_START_CLAIMS_KEY = "_m8f_committing_independent_start_claims"
 _START_CLAIM_HOOKS_KEY = "_m8f_start_claim_rollback_hooks_registered"
+_START_CLAIM_COMMIT_ERROR_ROLLBACK_KEY = "_m8f_start_claim_commit_error_rollback"
 
 
 def _finish_pending_start_claims(
@@ -2891,9 +2903,46 @@ def _finish_pending_start_claims(
         )
 
 
+def _schedule_pending_start_claim_cleanup(
+    engine: Engine, claims: Sequence[tuple[str, int, datetime]]
+) -> None:
+    # ConnectionEvents.rollback and rollback_savepoint fire before the DBAPI
+    # transaction is rolled back. Run the cleanup separately so it cannot wait
+    # on locks still held by the caller's transaction and prevent that rollback.
+    Thread(
+        target=_finish_pending_start_claims,
+        args=(engine, tuple(claims)),
+        name="m8f-start-claim-cleanup",
+        daemon=True,
+    ).start()
+
+
+def _claim_transaction_is_rolled_back(owner: Any, rolled_back: Any) -> bool:
+    transaction = owner
+    while transaction is not None:
+        if transaction is rolled_back:
+            return True
+        transaction = transaction.parent
+    return False
+
+
 def _discard_pending_start_claims(session: Session) -> None:
-    # A nested savepoint commit is not the caller's transaction boundary.
-    if session.in_nested_transaction():
+    # A savepoint commit is not the caller's transaction boundary. Reparent
+    # its claims so an outer rollback can still clear them.
+    nested_transaction = session.get_nested_transaction()
+    if nested_transaction is not None:
+        parent = nested_transaction.parent
+        pending = session.info.get(_PENDING_START_CLAIMS_KEY, ())
+        if pending:
+            session.info[_PENDING_START_CLAIMS_KEY] = [
+                (
+                    tenant_id,
+                    process_instance_id,
+                    claimed_at,
+                    parent if owner is nested_transaction else owner,
+                )
+                for tenant_id, process_instance_id, claimed_at, owner in pending
+            ]
         return
     session.info.pop(_PENDING_START_CLAIMS_KEY, None)
 
@@ -2901,27 +2950,130 @@ def _discard_pending_start_claims(session: Session) -> None:
 def _clear_pending_start_claims_after_rollback(
     session: Session, previous_transaction: Any
 ) -> None:
-    # Keep claims across savepoint rollback. The root rollback handler clears
-    # them once the transaction that owns the completed start is rolled back.
-    if previous_transaction.parent is not None:
+    pending = session.info.get(_PENDING_START_CLAIMS_KEY, ())
+    if not pending:
         return
-    claims = session.info.pop(_PENDING_START_CLAIMS_KEY, ())
-    if not claims:
-        return
-    engine = _session_engine(session)
-    if engine is None:
-        return
-    _finish_pending_start_claims(engine, claims)
+    rolled_back = []
+    remaining = []
+    for tenant_id, process_instance_id, claimed_at, owner in pending:
+        claim = (tenant_id, process_instance_id, claimed_at)
+        if _claim_transaction_is_rolled_back(owner, previous_transaction):
+            rolled_back.append(claim)
+        else:
+            remaining.append((tenant_id, process_instance_id, claimed_at, owner))
+    if remaining:
+        session.info[_PENDING_START_CLAIMS_KEY] = remaining
+    else:
+        session.info.pop(_PENDING_START_CLAIMS_KEY, None)
+    if rolled_back:
+        engine = _session_engine(session)
+        if engine is not None:
+            _finish_pending_start_claims(engine, rolled_back)
 
 
-def _discard_connection_start_claims(connection: Connection) -> None:
-    connection.info.pop(_PENDING_START_CLAIMS_KEY, None)
+def _finish_session_transaction_claims(session: Session, transaction: Any) -> None:
+    pending = session.info.get(_PENDING_START_CLAIMS_KEY, ())
+    if not pending:
+        return
+    if transaction.parent is None:
+        claims = [
+            (tenant_id, process_instance_id, claimed_at)
+            for tenant_id, process_instance_id, claimed_at, _owner in pending
+        ]
+        session.info.pop(_PENDING_START_CLAIMS_KEY, None)
+        engine = _session_engine(session)
+        if engine is not None:
+            _finish_pending_start_claims(engine, claims)
 
 
 def _clear_connection_start_claims_after_rollback(connection: Connection) -> None:
+    if connection.info.get(_START_CLAIM_COMMIT_ERROR_ROLLBACK_KEY):
+        return
+    claims = connection.info.pop(_PENDING_START_CLAIMS_KEY, ())
+    connection.info.pop(_COMMITTING_START_CLAIMS_KEY, None)
+    if claims:
+        _schedule_pending_start_claim_cleanup(
+            connection.engine,
+            [
+                (tenant_id, process_instance_id, claimed_at)
+                for tenant_id, process_instance_id, claimed_at, _path in claims
+            ],
+        )
+
+
+def _mark_connection_start_claims_committing(connection: Connection) -> None:
     claims = connection.info.pop(_PENDING_START_CLAIMS_KEY, ())
     if claims:
-        _finish_pending_start_claims(connection.engine, claims)
+        connection.info[_COMMITTING_START_CLAIMS_KEY] = claims
+
+
+def _clear_connection_savepoint_claims(
+    connection: Connection, savepoint: str, _context: Any
+) -> None:
+    pending = connection.info.get(_PENDING_START_CLAIMS_KEY, ())
+    rolled_back = []
+    remaining = []
+    for tenant_id, process_instance_id, claimed_at, path in pending:
+        claim = (tenant_id, process_instance_id, claimed_at)
+        if savepoint in path:
+            rolled_back.append(claim)
+        else:
+            remaining.append((tenant_id, process_instance_id, claimed_at, path))
+    if remaining:
+        connection.info[_PENDING_START_CLAIMS_KEY] = remaining
+    else:
+        connection.info.pop(_PENDING_START_CLAIMS_KEY, None)
+    if rolled_back:
+        _schedule_pending_start_claim_cleanup(connection.engine, rolled_back)
+
+
+def _reparent_connection_savepoint_claims(
+    connection: Connection, savepoint: str, _context: Any
+) -> None:
+    pending = connection.info.get(_PENDING_START_CLAIMS_KEY, ())
+    if pending:
+        connection.info[_PENDING_START_CLAIMS_KEY] = [
+            (
+                tenant_id,
+                process_instance_id,
+                claimed_at,
+                tuple(name for name in path if name != savepoint),
+            )
+            for tenant_id, process_instance_id, claimed_at, path in pending
+        ]
+
+
+def _clear_connection_start_claims_after_commit_error(
+    exception_context: Any,
+) -> None:
+    connection = exception_context.connection
+    if (
+        connection is not None
+        and exception_context.statement is None
+        and (
+            connection.info.get(_PENDING_START_CLAIMS_KEY)
+            or connection.info.get(_COMMITTING_START_CLAIMS_KEY)
+        )
+    ):
+        connection.info[_START_CLAIM_COMMIT_ERROR_ROLLBACK_KEY] = True
+        try:
+            # A failed DBAPI commit can leave the database transaction open.
+            # Roll it back before a separate session clears the claim.
+            connection.rollback()
+        except Exception:
+            logger.exception("Could not roll back a failed keyed-start commit")
+        finally:
+            connection.info.pop(_START_CLAIM_COMMIT_ERROR_ROLLBACK_KEY, None)
+        claims = connection.info.pop(_COMMITTING_START_CLAIMS_KEY, ())
+        claims += connection.info.pop(_PENDING_START_CLAIMS_KEY, ())
+        if claims:
+            _finish_pending_start_claims(
+                connection.engine,
+                [
+                    (tenant_id, process_instance_id, claimed_at)
+                    for tenant_id, process_instance_id, claimed_at, _path in claims
+                ],
+            )
 
 
 def _track_independent_start_claim(
@@ -2933,16 +3085,47 @@ def _track_independent_start_claim(
 ) -> None:
     bind = session.get_bind()
     if isinstance(bind, Connection):
-        if not bind.info.get(_START_CLAIM_HOOKS_KEY):
-            sqlalchemy_event.listen(bind, "commit", _discard_connection_start_claims)
+        if not sqlalchemy_event.contains(
+            bind, "rollback", _clear_connection_start_claims_after_rollback
+        ):
+            sqlalchemy_event.listen(
+                bind, "commit", _mark_connection_start_claims_committing
+            )
             sqlalchemy_event.listen(
                 bind,
                 "rollback",
                 _clear_connection_start_claims_after_rollback,
             )
-            bind.info[_START_CLAIM_HOOKS_KEY] = True
+            sqlalchemy_event.listen(
+                bind,
+                "rollback_savepoint",
+                _clear_connection_savepoint_claims,
+            )
+            sqlalchemy_event.listen(
+                bind,
+                "release_savepoint",
+                _reparent_connection_savepoint_claims,
+            )
+        engine = bind.engine
+        if not sqlalchemy_event.contains(
+            engine, "handle_error", _clear_connection_start_claims_after_commit_error
+        ):
+            sqlalchemy_event.listen(
+                engine,
+                "handle_error",
+                _clear_connection_start_claims_after_commit_error,
+            )
+        current_savepoint = bind.get_nested_transaction()
+        path: list[str] = []
+        while current_savepoint is not None:
+            path.append(current_savepoint._savepoint)
+            current_savepoint = current_savepoint._previous_nested
+        # A prior successful transaction leaves its claims in the committing
+        # slot until this connection is used again. They are no longer eligible
+        # for rollback cleanup.
+        bind.info.pop(_COMMITTING_START_CLAIMS_KEY, None)
         claims = bind.info.setdefault(_PENDING_START_CLAIMS_KEY, [])
-        claims.append((tenant_id, process_instance.id, claimed_at))
+        claims.append((tenant_id, process_instance.id, claimed_at, tuple(path)))
         return
     if not session.info.get(_START_CLAIM_HOOKS_KEY):
         sqlalchemy_event.listen(session, "after_commit", _discard_pending_start_claims)
@@ -2951,9 +3134,15 @@ def _track_independent_start_claim(
             "after_soft_rollback",
             _clear_pending_start_claims_after_rollback,
         )
+        sqlalchemy_event.listen(
+            session,
+            "after_transaction_end",
+            _finish_session_transaction_claims,
+        )
         session.info[_START_CLAIM_HOOKS_KEY] = True
+    owner = session.get_nested_transaction() or session.get_transaction()
     claims = session.info.setdefault(_PENDING_START_CLAIMS_KEY, [])
-    claims.append((tenant_id, process_instance.id, claimed_at))
+    claims.append((tenant_id, process_instance.id, claimed_at, owner))
 
 
 def _claim_start_execution_independently(
