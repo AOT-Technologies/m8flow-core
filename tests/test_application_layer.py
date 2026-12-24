@@ -9,7 +9,7 @@ import hashlib
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import insert, select
+from sqlalchemy import insert, inspect, select
 from sqlalchemy.orm import Session
 
 from m8flow_core.application import (
@@ -22,6 +22,7 @@ from m8flow_core.application import (
     GetProcessInstanceQuery,
     ImportBpmnProcessDefinitionCommand,
     ListErrorProcessInstancesQuery,
+    ListProcessInstancesQuery,
     ListSuspendedProcessInstancesQuery,
     ListTerminatedProcessInstancesQuery,
     RecordProcessInstanceEventCommand,
@@ -500,6 +501,33 @@ def test_schedule_retry_command_persists_scheduler_job(session: Session) -> None
         )
         is None
     )
+
+
+def test_process_instance_listing_defers_start_input_for_session_callers(
+    engine, session: Session
+) -> None:
+    _tenant, _user, process_instance, _task, _human_task = _seed_process_instance(
+        session
+    )
+    payload = {"large": "x" * 1_000_000}
+    process_instance.start_input = payload
+    session.commit()
+    session.expunge_all()
+
+    listed = execute_query(
+        session, ListProcessInstancesQuery(tenant_id=process_instance.m8f_tenant_id)
+    )
+
+    assert len(listed) == 1
+    assert "start_input" in inspect(listed[0]).unloaded
+    assert listed[0].start_input == payload
+
+    with engine.connect() as connection:
+        connection_listed = execute_query(
+            connection,
+            ListProcessInstancesQuery(tenant_id=process_instance.m8f_tenant_id),
+        )
+    assert connection_listed[0].start_input == payload
 
 
 def test_application_layer_imports_bpmn_process_definition(session: Session) -> None:

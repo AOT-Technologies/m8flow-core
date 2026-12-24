@@ -178,7 +178,8 @@ Read this setting from trusted host configuration. Do not let an external
 request choose its own limit. Core stores `start_input` on the process instance
 and in the workflow state, so account for both persisted copies when sizing
 database storage. Pass references to large files instead of embedding file
-contents in start input. The configured limit is checked on every repeated
+contents in start input. Nested JSON values can be at most 100 levels deep. The
+configured size limit is checked on every repeated
 start request too; lowering it can cause a retry to be rejected even when the
 original start was accepted under a larger limit.
 

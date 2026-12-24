@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import Select, exists, or_, select, update
+from sqlalchemy import Integer, Select, case, exists, literal, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -120,6 +120,43 @@ def assign_pending_tasks_for_user(
     user = ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
     if user.is_service_account is True:
         raise AuthorizationError("Service accounts cannot be assigned workflow tasks")
+    fallback_group_ids: dict[int, int] = {}
+    definitions_with_open_tasks = session.execute(
+        select(
+            BpmnProcessDefinitionModel.id,
+            BpmnProcessDefinitionModel.properties_json,
+        )
+        .join(
+            ProcessInstanceModel,
+            ProcessInstanceModel.bpmn_process_definition_id
+            == BpmnProcessDefinitionModel.id,
+        )
+        .join(
+            WorkItemModel,
+            WorkItemModel.process_instance_id == ProcessInstanceModel.id,
+        )
+        .where(
+            BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
+            ProcessInstanceModel.m8f_tenant_id == tenant_id,
+            WorkItemModel.m8f_tenant_id == tenant_id,
+            WorkItemModel.completed.is_(False),
+        )
+    ).all()
+    for definition_id, properties_json in definitions_with_open_tasks:
+        fallback_group_id = properties_json.get("fallback_group_id")
+        if isinstance(fallback_group_id, int) and not isinstance(
+            fallback_group_id, bool
+        ):
+            fallback_group_ids[definition_id] = fallback_group_id
+    fallback_group_id_for_definition = (
+        case(
+            fallback_group_ids,
+            value=BpmnProcessDefinitionModel.id,
+            else_=None,
+        )
+        if fallback_group_ids
+        else literal(None, type_=Integer)
+    )
     lane_assignment_is_fallback_group = exists(
         select(1)
         .select_from(ProcessInstanceModel)
@@ -132,10 +169,7 @@ def assign_pending_tasks_for_user(
             ProcessInstanceModel.id == WorkItemModel.process_instance_id,
             ProcessInstanceModel.m8f_tenant_id == tenant_id,
             BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
-            WorkItemModel.lane_assignment_id
-            == BpmnProcessDefinitionModel.properties_json[
-                "fallback_group_id"
-            ].as_integer(),
+            WorkItemModel.lane_assignment_id == fallback_group_id_for_definition,
         )
     )
     member_of_lane_group = exists(
@@ -177,10 +211,7 @@ def assign_pending_tasks_for_user(
                 ProcessInstanceModel.m8f_tenant_id == tenant_id,
                 BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
                 UserGroupAssignmentModel.user_id == user_id,
-                UserGroupAssignmentModel.group_id
-                == BpmnProcessDefinitionModel.properties_json[
-                    "fallback_group_id"
-                ].as_integer(),
+                UserGroupAssignmentModel.group_id == fallback_group_id_for_definition,
             )
         )
         & ~has_normal_human_potential_owner

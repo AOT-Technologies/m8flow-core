@@ -40,6 +40,7 @@ from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 from SpiffWorkflow.task import Task
 from SpiffWorkflow.util.task import TaskFilter, TaskState
 from sqlalchemy import delete, exists, select, update
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, CursorResult, Engine
@@ -387,7 +388,11 @@ def initialize_process_instance_from_definition(
             start_key=start_key,
         )
         if existing is not None:
-            _require_matching_start_digest(existing, digest)
+            _require_matching_start_digest(
+                existing,
+                digest,
+                collaboration_correlation_key=collaboration_correlation_key,
+            )
             if (
                 existing.workflow_state_json is None
                 and existing.execution_started_at is None
@@ -479,7 +484,11 @@ def initialize_process_instance_from_definition(
         )
         if existing is None:
             raise
-        _require_matching_start_digest(existing, digest)
+        _require_matching_start_digest(
+            existing,
+            digest,
+            collaboration_correlation_key=collaboration_correlation_key,
+        )
         if (
             existing.workflow_state_json is None
             and existing.execution_started_at is None
@@ -2612,6 +2621,7 @@ def _select_process_identifier(
 
 
 _START_INPUT_MAX_BYTES = 1_048_576
+_START_INPUT_MAX_NESTING = 100
 
 
 def _validate_start_input(
@@ -2636,7 +2646,18 @@ def _validate_start_input(
     if not isinstance(start_input, dict):
         raise ValidationError("start_input must be a JSON object")
 
-    def validate_json_value(value: object, path: str) -> None:
+    def validate_json_value(
+        value: object,
+        path: str,
+        depth: int = 1,
+        ancestors: frozenset[int] = frozenset(),
+    ) -> None:
+        if isinstance(value, (list, dict)) and id(value) in ancestors:
+            raise ValidationError(
+                "start_input must be finite-depth JSON without circular references"
+            )
+        if depth > _START_INPUT_MAX_NESTING:
+            raise ValidationError("start_input must not exceed 100 nested JSON levels")
         if value is None or isinstance(value, (str, bool, int)):
             return
         if isinstance(value, float):
@@ -2644,14 +2665,18 @@ def _validate_start_input(
                 raise ValidationError(f"start_input {path} must be a finite number")
             return
         if isinstance(value, list):
+            nested_ancestors = ancestors | {id(value)}
             for index, item in enumerate(value):
-                validate_json_value(item, f"{path}[{index}]")
+                validate_json_value(
+                    item, f"{path}[{index}]", depth + 1, nested_ancestors
+                )
             return
         if isinstance(value, dict):
+            nested_ancestors = ancestors | {id(value)}
             for key, item in value.items():
                 if not isinstance(key, str):
                     raise ValidationError(f"start_input {path} keys must be strings")
-                validate_json_value(item, f"{path}.{key}")
+                validate_json_value(item, f"{path}.{key}", depth + 1, nested_ancestors)
             return
         raise ValidationError(
             f"start_input {path} contains unsupported JSON value {type(value).__name__}"
@@ -2742,13 +2767,18 @@ def _start_request_digest(
             for key, value in sorted((submission_metadata or {}).items())
         },
     }
-    canonical = json.dumps(
-        request,
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    try:
+        canonical = json.dumps(
+            request,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except RecursionError as exc:
+        raise ValidationError(
+            "start_input must not exceed 100 nested JSON levels"
+        ) from exc
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -2773,9 +2803,15 @@ def _find_start_key(
 
 
 def _require_matching_start_digest(
-    instance: ProcessInstanceModel, request_digest: str
+    instance: ProcessInstanceModel,
+    request_digest: str,
+    *,
+    collaboration_correlation_key: str | None = None,
 ) -> None:
-    if instance.start_request_digest != request_digest:
+    if instance.start_request_digest != request_digest or (
+        collaboration_correlation_key is not None
+        and instance.collaboration_correlation_key != collaboration_correlation_key
+    ):
         raise StartKeyConflictError(
             "The start key was already used with different request inputs"
         )
@@ -2824,6 +2860,100 @@ def _process_start_uses_shared_transaction(
             "callActivity",
         )
     )
+
+
+_PENDING_START_CLAIMS_KEY = "_m8f_pending_independent_start_claims"
+_START_CLAIM_HOOKS_KEY = "_m8f_start_claim_rollback_hooks_registered"
+
+
+def _finish_pending_start_claims(
+    engine: Engine, claims: Sequence[tuple[str, int, datetime]]
+) -> None:
+    try:
+        with Session(bind=engine, autoflush=False) as cleanup_session:
+            for tenant_id, process_instance_id, claimed_at in claims:
+                process_instance = cleanup_session.scalar(
+                    select(ProcessInstanceModel).where(
+                        ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                        ProcessInstanceModel.id == process_instance_id,
+                        ProcessInstanceModel.execution_started_at == claimed_at,
+                    )
+                )
+                if (
+                    process_instance is not None
+                    and process_instance.workflow_state_json is None
+                ):
+                    process_instance.execution_started_at = None
+            cleanup_session.commit()
+    except Exception:
+        logger.exception(
+            "Could not clear keyed-start execution claims after caller rollback"
+        )
+
+
+def _discard_pending_start_claims(session: Session) -> None:
+    # A nested savepoint commit is not the caller's transaction boundary.
+    if session.in_nested_transaction():
+        return
+    session.info.pop(_PENDING_START_CLAIMS_KEY, None)
+
+
+def _clear_pending_start_claims_after_rollback(
+    session: Session, previous_transaction: Any
+) -> None:
+    # Keep claims across savepoint rollback. The root rollback handler clears
+    # them once the transaction that owns the completed start is rolled back.
+    if previous_transaction.parent is not None:
+        return
+    claims = session.info.pop(_PENDING_START_CLAIMS_KEY, ())
+    if not claims:
+        return
+    engine = _session_engine(session)
+    if engine is None:
+        return
+    _finish_pending_start_claims(engine, claims)
+
+
+def _discard_connection_start_claims(connection: Connection) -> None:
+    connection.info.pop(_PENDING_START_CLAIMS_KEY, None)
+
+
+def _clear_connection_start_claims_after_rollback(connection: Connection) -> None:
+    claims = connection.info.pop(_PENDING_START_CLAIMS_KEY, ())
+    if claims:
+        _finish_pending_start_claims(connection.engine, claims)
+
+
+def _track_independent_start_claim(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance: ProcessInstanceModel,
+    claimed_at: datetime,
+) -> None:
+    bind = session.get_bind()
+    if isinstance(bind, Connection):
+        if not bind.info.get(_START_CLAIM_HOOKS_KEY):
+            sqlalchemy_event.listen(bind, "commit", _discard_connection_start_claims)
+            sqlalchemy_event.listen(
+                bind,
+                "rollback",
+                _clear_connection_start_claims_after_rollback,
+            )
+            bind.info[_START_CLAIM_HOOKS_KEY] = True
+        claims = bind.info.setdefault(_PENDING_START_CLAIMS_KEY, [])
+        claims.append((tenant_id, process_instance.id, claimed_at))
+        return
+    if not session.info.get(_START_CLAIM_HOOKS_KEY):
+        sqlalchemy_event.listen(session, "after_commit", _discard_pending_start_claims)
+        sqlalchemy_event.listen(
+            session,
+            "after_soft_rollback",
+            _clear_pending_start_claims_after_rollback,
+        )
+        session.info[_START_CLAIM_HOOKS_KEY] = True
+    claims = session.info.setdefault(_PENDING_START_CLAIMS_KEY, [])
+    claims.append((tenant_id, process_instance.id, claimed_at))
 
 
 def _claim_start_execution_independently(
@@ -2897,6 +3027,13 @@ def _claim_start_execution_independently(
         session.flush()
         claimed = isinstance(result, CursorResult) and result.rowcount == 1
     session.refresh(process_instance, attribute_names=["execution_started_at"])
+    if claimed:
+        _track_independent_start_claim(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            claimed_at=started_at,
+        )
     return claimed
 
 
@@ -2911,6 +3048,19 @@ def _claim_start_execution_before_first_step(
     if definition is not None and _process_start_uses_shared_transaction(
         session, definition
     ):
+        # A Connection-bound Session is short-lived. Committing the marker in
+        # its caller-owned transaction leaves a concurrency window where other
+        # connections see the durable instance without seeing the marker or
+        # workflow state. Claim independently, and bind rollback cleanup to
+        # the caller's Connection transaction.
+        if process_instance.start_key is not None and isinstance(
+            session.get_bind(), Connection
+        ):
+            return _claim_start_execution_independently(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+            )
         process_instance.execution_started_at = occurred_at
         session.flush()
         return True

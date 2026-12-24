@@ -54,13 +54,16 @@ and what each version part means.
 ### Added
 
 - Added typed JSON `start_input` with a configurable serialized UTF-8 byte
-  limit (1 MiB by default) and tenant-scoped idempotency
+  limit (1 MiB by default), a 100-level nesting limit, and tenant-scoped idempotency
   `start_key` support to process starts. Repeated matching keys return the
-  original instance; conflicting request data raises `StartKeyConflictError`.
+  original instance; conflicting request data or collaboration correlation
+  keys raise `StartKeyConflictError`.
   The `data_objects` key is reserved for SpiffWorkflow-managed BPMN data objects.
 - Added `execution_started_at` to keyed starts so concurrent retries can claim
   an interrupted start once. A marker with no saved workflow state is surfaced
-  for host recovery and is not executed again automatically.
+  for host recovery and is not executed again automatically. A host transaction
+  rollback clears the marker when no workflow state was committed, allowing a
+  retry to run the start again.
 - Added a tenant-qualified task `fallback_group_id`, a host-managed
   `UserModel.is_service_account` flag, and `GetPendingTasksQuery.unassigned_only`
   for tasks with no eligible human owner. Service accounts are filtered from

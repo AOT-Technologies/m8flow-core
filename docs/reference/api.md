@@ -359,7 +359,7 @@ It takes the following fields:
 | `bpmn_process_id` | `str \| None` | No | Required for a collaboration. Use the participant's process ID from `executable_process_ids` |
 | `call_activity_resolver` | `CallActivityResolver \| None` | No | Resolves external `calledElement` references in the starting tenant |
 | `collaboration_correlation_key` | `str \| None` | No | For a collaboration only. An exact, case-sensitive key of 1 to 255 characters containing at least one non-whitespace character. The library generates a unique key when omitted |
-| `start_input` | `dict[str, Any] \| None` | No | Typed JSON object copied into workflow data. Maximum serialized UTF-8 size is 1 MiB by default; configure `start_input_max_bytes` to use a different positive byte limit. Rejects non-JSON values, non-string keys, non-finite numbers, `lane_owners`, `data_objects`, and keys starting with `__m8f_`. A key cannot also appear in `submission_metadata` |
+| `start_input` | `dict[str, Any] \| None` | No | Typed JSON object copied into workflow data. Maximum serialized UTF-8 size is 1 MiB by default; configure `start_input_max_bytes` to use a different positive byte limit. Nested JSON values are limited to 100 levels. Rejects non-JSON values, non-string keys, non-finite numbers, `lane_owners`, `data_objects`, and keys starting with `__m8f_`. A key cannot also appear in `submission_metadata` |
 | `start_key` | `str \| None` | No | Optional opaque key, 1 to 255 characters, with at least one non-whitespace character and no NUL. Requires `start_caller_id`; scoped by tenant, caller, and process model |
 | `start_caller_id` | `str \| None` | No | Stable host-supplied identifier, 1 to 255 characters, required when `start_key` is set. Keep it stable across client replacement so retries resolve to the same instance |
 | `start_input_max_bytes` | `int \| None` | No | Positive serialized UTF-8 byte limit for `start_input`; defaults to 1,048,576 bytes. Booleans and non-integers are rejected. Validated even when `start_input` is `None` |
@@ -376,7 +376,9 @@ process_model_identifier, start_key)`. The host supplies `start_caller_id` as a
 stable integration or caller identity; it is independent of the user who
 initiates the process. The start request digest covers the process model
 identifier, an explicitly selected participant (when supplied), `start_input`,
-and `submission_metadata`. For a single-process definition where
+and `submission_metadata`. If a caller supplies
+`collaboration_correlation_key`, a repeated start must supply the same value.
+For a single-process definition where
 `bpmn_process_id` is omitted, the BPMN process ID is resolved from that
 definition but is not part of the digest. Renaming that process ID in a newer
 version therefore does not change an otherwise identical retry. The digest
@@ -398,7 +400,10 @@ missing workflow state only when the instance status is `not_started` and the
 execution marker is unset; suspended and other statuses remain unchanged. Core
 has no automatic recovery command for a claimed start without saved state. The
 host must first determine whether execution is still active and investigate
-possible external effects before deciding how to proceed.
+possible external effects before deciding how to proceed. If the host rolls
+back the transaction that contains the workflow state, core clears the
+independent execution marker when no workflow state was committed, allowing a
+retry with the same key to run the start again.
 
 `start_input` is stored as JSON on the process instance and reaches workflow
 data with its JSON types preserved. Conditional start expressions can read
@@ -874,6 +879,10 @@ All queries are read-only. The following table lists each one:
 | `ListTerminatedProcessInstancesQuery` | `tenant_id` | `list[ProcessInstanceModel]` in `terminated` | None |
 
 There's no cross-tenant read path.
+
+`ListProcessInstancesQuery` defers `start_input` when called with a `Session`;
+accessing that attribute loads it on demand. Calls made with a `Connection`
+return detached model instances, so their `start_input` values remain loaded.
 
 A `WorkItemModel` holds the claim state of one human task: `id`,
 `process_instance_id`, `task_guid`, `lane_assignment_id`, `actual_owner_id`,

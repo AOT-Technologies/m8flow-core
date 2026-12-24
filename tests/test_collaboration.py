@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
+from m8flow_core.errors import StartKeyConflictError
 from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.process_model_bpmn_version import (
@@ -765,6 +766,54 @@ def test_message_starts_exact_event_and_is_delivered_once(session):
     assert states.get("UnrelatedMessageStart") != "COMPLETED"
     assert states.get("FulfilmentStart") != "COMPLETED"
     assert api.run_due_scheduler_jobs(session, now=NOW) == 0
+
+
+def test_keyed_collaboration_start_conflicts_on_correlation_key(
+    session: Session,
+) -> None:
+    user_id = _tenant(session, "collaboration-idempotency")
+    definition = _deploy(
+        session,
+        user_id,
+        tenant_id="collaboration-idempotency",
+        model_id="collaboration-idempotency-model",
+    )
+    common = {
+        "tenant_id": "collaboration-idempotency",
+        "bpmn_process_definition_id": definition.id,
+        "process_initiator_id": user_id,
+        "bpmn_process_id": "Order",
+        "start_key": "same-collaboration-start-key",
+        "start_caller_id": "collaboration-host",
+        "started_at": NOW,
+    }
+    first = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            **common,
+            collaboration_correlation_key="order-correlation-a",
+        ),
+    )
+    repeated = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            **common,
+            collaboration_correlation_key="order-correlation-a",
+        ),
+    )
+
+    assert first.created is True
+    assert repeated.created is False
+    assert repeated.instance.id == first.instance.id
+    assert repeated.instance.collaboration_correlation_key == "order-correlation-a"
+    with pytest.raises(StartKeyConflictError, match="different request inputs"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                **common,
+                collaboration_correlation_key="order-correlation-b",
+            ),
+        )
 
 
 def test_message_waits_until_exact_correlated_catch_is_ready(session):

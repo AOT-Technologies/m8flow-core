@@ -9,7 +9,8 @@ from datetime import UTC, datetime
 
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Session, defer
 
 from m8flow_core.errors import InvalidStateError, NotFoundError
 from m8flow_core.models.bpmn_process import BpmnProcessModel
@@ -131,6 +132,8 @@ def list_process_instances(
     stmt = select(ProcessInstanceModel).where(
         ProcessInstanceModel.m8f_tenant_id == tenant_id
     )
+    if not isinstance(session.get_bind(), Connection):
+        stmt = stmt.options(defer(ProcessInstanceModel.start_input))
     if status is not None:
         stmt = stmt.where(ProcessInstanceModel.status == _normalize_status(status))
     stmt = stmt.order_by(ProcessInstanceModel.id)

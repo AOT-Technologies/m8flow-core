@@ -11,7 +11,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Barrier, local
+from threading import Barrier, Event, local
 from typing import Any
 
 import pytest
@@ -247,6 +247,113 @@ def test_keyed_start_with_uncommitted_definition_runs_in_caller_transaction(
     assert first.instance.execution_started_at is not None
     assert repeated.created is False
     assert repeated.instance.id == first.instance.id
+
+
+def test_keyed_start_retry_after_caller_rollback_runs_workflow_again(
+    engine, session: Session
+) -> None:
+    _postgres_only(engine)
+    tenant, user, definition_id = _seed(session, "caller-rollback")
+    first = _start(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        definition_id=definition_id,
+        key="caller-rollback-key",
+    )
+    process_instance_id = first.instance.id
+
+    assert first.created is True
+    assert first.instance.workflow_state_json is not None
+    assert first.instance.execution_started_at is not None
+
+    session.rollback()
+    rolled_back_instance = session.scalar(
+        select(ProcessInstanceModel).where(
+            ProcessInstanceModel.m8f_tenant_id == tenant.id,
+            ProcessInstanceModel.id == process_instance_id,
+        )
+    )
+    assert rolled_back_instance is not None
+    assert rolled_back_instance.execution_started_at is None
+    assert rolled_back_instance.workflow_state_json is None
+
+    retried = _start(
+        session,
+        tenant_id=tenant.id,
+        user_id=user.id,
+        definition_id=definition_id,
+        key="caller-rollback-key",
+    )
+    session.commit()
+
+    assert retried.created is False
+    assert retried.instance.id == process_instance_id
+    assert retried.instance.workflow_state_json is not None
+    assert retried.instance.execution_started_at is not None
+
+
+def test_connection_bound_concurrent_keyed_start_claims_once(
+    engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _postgres_only(engine)
+    tenant, user, definition_id = _seed(session, "connection-concurrent")
+    first_claimed = Event()
+    release_first = Event()
+    thread_state = local()
+
+    from m8flow_core.services import workflow_runtime
+
+    original_claim = workflow_runtime._claim_start_execution_before_first_step
+
+    def pause_first_after_claim(*args: Any, **kwargs: Any) -> bool:
+        claimed = original_claim(*args, **kwargs)
+        if claimed and getattr(thread_state, "pause_after_claim", False):
+            first_claimed.set()
+            if not release_first.wait(timeout=30):
+                raise TimeoutError("the concurrent Connection start did not finish")
+        return claimed
+
+    monkeypatch.setattr(
+        workflow_runtime,
+        "_claim_start_execution_before_first_step",
+        pause_first_after_claim,
+    )
+    command = api.InitializeProcessInstanceFromDefinitionCommand(
+        tenant_id=tenant.id,
+        bpmn_process_definition_id=definition_id,
+        process_initiator_id=user.id,
+        start_input={"key_in_form": "connection-concurrent-key"},
+        start_key="connection-concurrent-key",
+        start_caller_id="postgres-test-host",
+        started_at=_START,
+    )
+
+    def first_start() -> tuple[int, bool]:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            thread_state.pause_after_claim = True
+            result = api.execute_command(connection, command)
+            transaction.commit()
+            return result.instance.id, result.instance.workflow_state_json is not None
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first_future = pool.submit(first_start)
+        try:
+            assert first_claimed.wait(timeout=30)
+            with engine.connect() as connection:
+                transaction = connection.begin()
+                repeated = api.execute_command(connection, command)
+                repeated_has_state = repeated.instance.workflow_state_json is not None
+                transaction.rollback()
+        finally:
+            release_first.set()
+        first_instance_id, first_has_state = first_future.result(timeout=30)
+
+    assert repeated.created is False
+    assert repeated.instance.id == first_instance_id
+    assert repeated_has_state is False
+    assert first_has_state is True
 
 
 def test_shared_transaction_key_conflict_uses_savepoint_and_one_instance(

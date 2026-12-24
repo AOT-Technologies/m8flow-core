@@ -784,6 +784,45 @@ def test_fallback_members_and_late_lane_members_keep_lane_assignment(
     assert reassigned.actual_owner_id == fallback_member.id
 
 
+def test_non_integer_stored_fallback_group_id_is_ignored_for_assignment(
+    session: Session,
+) -> None:
+    admin = _user(session, "invalid-fallback-admin", admin=True)
+    lane_member = _user(session, "invalid-fallback-lane-member")
+    fallback_member = _user(session, "invalid-fallback-member")
+    fallback = GroupModel(
+        name="Invalid fallback operators",
+        identifier=f"{TENANT_A}:invalid-fallback-operators",
+    )
+    session.add(fallback)
+    session.flush()
+    definition = _import(
+        session,
+        admin,
+        _bpmn("Finance", process_id="Process_invalid_stored_fallback"),
+        properties_json={},
+    )
+    work_item = _start(session, definition, admin)
+    definition.properties_json = {"fallback_group_id": str(fallback.id)}
+    session.flush()
+    lane_group = _lane_group(session, "Finance")
+    _join(session, lane_group, lane_member)
+    _join(session, fallback, fallback_member)
+
+    assigned_lane_tasks = api.assign_pending_tasks_for_user(
+        session, tenant_id=TENANT_A, user_id=lane_member.id
+    )
+    assigned_fallback_tasks = api.assign_pending_tasks_for_user(
+        session, tenant_id=TENANT_A, user_id=fallback_member.id
+    )
+
+    assert [item.id for item in assigned_lane_tasks] == [work_item.id]
+    assert assigned_fallback_tasks == []
+    assert _owners(session, work_item) == {
+        ("invalid-fallback-lane-member", "lane_assignment")
+    }
+
+
 def test_lane_group_can_also_be_its_configured_fallback_group(
     session: Session,
 ) -> None:

@@ -171,7 +171,9 @@ this state while the original request is still running. A caller timeout alone
 does not prove that the original request stopped. Repeating the same `start_key`
 with the same `start_caller_id` and process model returns the existing instance
 and does not run it again. Core does not provide an automatic recovery command
-for this state.
+for this state. If the host rolls back the transaction containing the workflow
+state, core clears the independent execution marker when no state was
+committed, so a retry with the same key can run the start again.
 
 ## A table is missing, or `alembic current` isn't at the head
 

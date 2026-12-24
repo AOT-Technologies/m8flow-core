@@ -795,6 +795,111 @@ def test_repeated_start_revalidates_current_size_limit_without_changing_instance
     assert unchanged.workflow_state_json == original_state
 
 
+def test_independent_start_claim_is_cleared_after_caller_rollback(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "rollback-independent-claim")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="rollback-independent-claim-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    result = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=user.id,
+            start_key="rollback-independent-claim-key",
+            start_caller_id="timer-tests",
+        ),
+    )
+    session.commit()
+    claimed_at = datetime.now(UTC)
+    with Session(bind=session.get_bind()) as claim_session:
+        persisted = claim_session.get(ProcessInstanceModel, result.instance.id)
+        assert persisted is not None
+        persisted.execution_started_at = claimed_at
+        assert persisted.bpmn_process is not None
+        persisted.bpmn_process.json_data_hash = (
+            JsonDataModel.create_or_update_from_payload(claim_session, tenant.id, {})
+        )
+        claim_session.commit()
+
+    session.expire_all()
+    process_instance = session.get(ProcessInstanceModel, result.instance.id)
+    assert process_instance is not None
+    from m8flow_core.services import workflow_runtime
+
+    workflow_runtime._track_independent_start_claim(
+        session,
+        tenant_id=tenant.id,
+        process_instance=process_instance,
+        claimed_at=claimed_at,
+    )
+    session.rollback()
+
+    session.expire_all()
+    rolled_back = session.get(ProcessInstanceModel, result.instance.id)
+    assert rolled_back is not None
+    assert rolled_back.execution_started_at is None
+    assert rolled_back.workflow_state_json is None
+
+
+def test_connection_keyed_start_stays_in_caller_transaction(
+    engine, session: Session
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "connection-keyed-rollback")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="connection-keyed-rollback-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    session.commit()
+
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        started = api.execute_command(
+            connection,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                start_key="connection-keyed-rollback-key",
+                start_caller_id="timer-tests",
+            ),
+        )
+        assert (
+            connection.scalar(
+                select(ProcessInstanceModel.id).where(
+                    ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                    ProcessInstanceModel.id == started.instance.id,
+                )
+            )
+            == started.instance.id
+        )
+        transaction.rollback()
+
+    session.expire_all()
+    assert (
+        session.scalar(
+            select(ProcessInstanceModel.id).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.start_key == "connection-keyed-rollback-key",
+            )
+        )
+        is None
+    )
+
+
 def test_workflow_build_failure_leaves_keyed_start_retryable(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1090,6 +1195,47 @@ def test_invalid_start_input_is_rejected_before_instance_creation(
                 bpmn_process_definition_id=definition.id,
                 process_initiator_id=user.id,
                 start_input=start_input,  # type: ignore[arg-type]
+            ),
+        )
+
+    assert (
+        session.scalar(
+            select(ProcessInstanceModel.id).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant.id,
+                ProcessInstanceModel.bpmn_process_definition_id == definition.id,
+            )
+        )
+        is None
+    )
+
+
+def test_deep_start_input_is_a_validation_error_before_instance_creation(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "deep-start-input")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="deep-start-input-process",
+            user_id=user.id,
+            source_bpmn_xml=MIXED_MANUAL_TIMER_START_BPMN,
+        ),
+    )
+    nested: object = "small value"
+    for _ in range(101):
+        nested = [nested]
+
+    with pytest.raises(ValidationError, match="100 nested JSON levels"):
+        api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=user.id,
+                start_input={"nested": nested},  # type: ignore[dict-item]
+                start_key="deep-start-input-key",
+                start_caller_id="timer-tests",
             ),
         )
 
