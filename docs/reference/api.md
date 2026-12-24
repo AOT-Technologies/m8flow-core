@@ -1005,9 +1005,19 @@ the workflow runtime:
 | `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant where they currently belong to a group listed in the lane or an existing group with the whole lane name and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |
 
 Lane group lookups, pending-task reconciliation, and in-group reassignment
-require tenant-scoped groups. A legacy unqualified group is eligible only
-when it has members and exactly one registered tenant contains all of them.
-Hosts can sync ambiguous or empty legacy groups using tenant-qualified IDs.
+require tenant-scoped groups. An identifier is tenant-qualified only when the
+part before its first `:` is a tenant ID or slug, so lane names such as
+`Billing: West` keep their legacy group. A legacy unqualified group is
+eligible only when it has members and exactly one registered tenant contains
+all of them; a skipped legacy group is logged as a warning. Hosts can sync
+ambiguous or empty legacy groups using tenant-qualified IDs. Each operation
+loads the registered tenants and legacy group members once, whatever the
+number of groups.
+
+A comma-separated part of a lane name that has no group with tenant members
+resolves to the tenant users with that username, email or service ID. Those
+users are potential owners labelled `lane_owner` and join the whole-lane
+group. A part that matches neither is logged as a warning.
 
 ## Enums
 
@@ -1063,7 +1073,8 @@ It has three values:
 
 - `process_initiator`: the user started the instance, and the task has no
   lane or is in one of the definition's `initiator_lanes`.
-- `lane_owner`: the user is named for the task's lane in `lane_owners`.
+- `lane_owner`: the user is named for the task's lane in `lane_owners`, or
+  is named in the lane itself, such as `bob` in `Approvers, bob`.
 - `lane_assignment`: the user is a member of one of the task's lane groups
   and isn't a named lane owner. A lane name can list several groups,
   comma-separated, such as `Approvers, Finance`.

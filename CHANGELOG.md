@@ -80,15 +80,28 @@ and what each version part means.
 
 ### Fixed
 
-- A lane that lists several groups, such as `Approvers, Finance`, now offers
-  its tasks to the members of every listed group and any existing group with
-  the whole lane name, preserving named owners and literal comma-name groups.
-  `assign_pending_tasks_for_user` and the in-group check for reassignment and
-  takeover cover all of these groups; `lane_assignment_id` is the first listed
-  group when available. Legacy unqualified lane groups are reused only when
-  their membership establishes a unique tenant, including for pending-task
-  assignment and reassignment. The public ID resolver continues to hash the
-  whole group name, including literal commas.
+- A lane that lists several groups or users, such as
+  `Approvers, Finance, bob`, now offers its tasks to the members of every
+  listed group, every listed user, and any existing group with the whole lane
+  name, preserving named owners and literal comma-name groups. A listed name
+  is a group when that group has tenant members, otherwise a tenant user with
+  that username, email or service ID (labelled `lane_owner`), otherwise an
+  empty group; a name that matches no group member or user is logged as a
+  warning. `assign_pending_tasks_for_user` and the in-group check for
+  reassignment and takeover cover all of these groups; `lane_assignment_id`
+  is the first listed group when available. The public ID resolver continues
+  to hash the whole group name, including literal commas.
+
+- **Behaviour change:** legacy unqualified lane groups, including groups for
+  single-group lanes such as `Finance`, are reused only when all their
+  members belong to exactly one registered tenant. An empty legacy group, or
+  one with members from several tenants, is skipped with a logged warning,
+  and the tenant-qualified group `<tenant>:<lane>` is used instead; add the
+  members there. This also applies to pending-task assignment and
+  reassignment. Group identifiers count as tenant-qualified only when the
+  part before `:` is a tenant ID or slug, so lane names such as
+  `Billing: West` keep their legacy group. Tenant and legacy-group membership
+  lookups run once per operation.
 
 - BPMN files with one executable pool next to black-box or non-executable pools
   import as single-process definitions again. Before, import required a Receive

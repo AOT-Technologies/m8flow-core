@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from sqlalchemy import event, select, text
@@ -24,6 +25,7 @@ from m8flow_core.models.work_item_user import WorkItemUserAddedBy, WorkItemUserM
 from m8flow_core.services import tasks as task_services
 from m8flow_core.services.authorization import ROLE_ADMIN, ROLE_USER, ensure_v1_role
 from m8flow_core.services.lane_assignment import (
+    LaneGroupScope,
     lane_group_identifier,
     lane_group_names,
 )
@@ -451,7 +453,7 @@ def test_unknown_and_foreign_owners_are_skipped_with_warning(
 
 
 def test_legacy_unqualified_group_with_mixed_tenant_members_is_not_reused(
-    session: Session,
+    session: Session, caplog: pytest.LogCaptureFixture
 ) -> None:
     alice = _user(session, "alice", admin=True)
     anna = _user(session, "anna")
@@ -461,13 +463,20 @@ def test_legacy_unqualified_group_with_mixed_tenant_members_is_not_reused(
     session.flush()
     _join(session, legacy, anna, bert)
 
-    work_item = _run(session, _bpmn("Finance"), None, alice)
+    with caplog.at_level(
+        logging.WARNING, logger="m8flow_core.services.lane_assignment"
+    ):
+        work_item = _run(session, _bpmn("Finance"), None, alice)
 
     assert _owners(session, work_item) == set()
     assert work_item.lane_assignment_id == api.resolve_lane_assignment_id(
         "Finance", TENANT_A
     )
     assert legacy.identifier == " Finance "
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        f"[{legacy.id}]" in message and "skipped" in message for message in messages
+    )
 
 
 @pytest.mark.parametrize("group_name", ["Approvers", "Finance", "Approvers, Finance"])
@@ -827,9 +836,10 @@ def test_late_joiner_of_any_listed_group_is_assigned(
         session: Session,
         item: WorkItemModel,
         groups_by_lane: dict[str, set[int]] | None = None,
+        scope: LaneGroupScope | None = None,
     ) -> set[int]:
         checked_items.append(item.id)
-        return original_lane_group_ids(session, item, groups_by_lane)
+        return original_lane_group_ids(session, item, groups_by_lane, scope)
 
     monkeypatch.setattr(task_services, "_lane_group_ids", record_group_lookup)
     assigned = api.assign_pending_tasks_for_user(
@@ -906,6 +916,211 @@ def test_reassign_within_any_listed_group_needs_no_cross_group_grant(
         session, api.ReassignTaskCommand(TENANT_A, work_item.id, alice.id, fred.id)
     )
     assert work_item.actual_owner_id == fred.id
+
+
+# -- Users and legacy names in lane names ---------------------------------------
+
+
+def test_lane_name_can_list_a_user(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    ann = _user(session, "ann")
+    bob = _user(session, "bob")
+    olga = _user(session, "olga")
+    ensure_v1_role(
+        session, tenant_id=TENANT_A, role_name=ROLE_USER, user_ids=[bob.id, olga.id]
+    )
+    approvers = _lane_group(session, "Approvers")
+    _join(session, approvers, ann)
+
+    item = _run(session, _bpmn("Approvers, bob"), None, alice)
+
+    assert _owners(session, item) == {
+        ("ann", "lane_assignment"),
+        ("bob", "lane_owner"),
+    }
+    assert item.lane_assignment_id == approvers.id
+    assert (
+        session.get(GroupModel, api.resolve_lane_assignment_id("bob", TENANT_A)) is None
+    )
+    assert _group_member_ids(session, "Approvers, bob") == {bob.id}
+
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.ReassignTaskCommand(TENANT_A, item.id, alice.id, olga.id)
+        )
+    api.execute_command(
+        session, api.ReassignTaskCommand(TENANT_A, item.id, alice.id, bob.id)
+    )
+    assert item.actual_owner_id == bob.id
+
+
+def test_single_lane_naming_a_user_assigns_that_user(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    _user(session, "bob", email="bob@example.com")
+    # An empty group left by an earlier run does not hide the user.
+    _lane_group(session, "bob@example.com")
+
+    definition = _import(session, alice, _bpmn("bob@example.com"), properties_json=None)
+    first = _start(session, definition, alice)
+    second = _start(session, definition, alice)
+
+    assert {name for name, _ in _owners(session, first)} == {"bob"}
+    assert {name for name, _ in _owners(session, second)} == {"bob"}
+
+
+def test_group_with_members_wins_over_user_with_the_same_name(
+    session: Session,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    _user(session, "finance")
+    fred = _user(session, "fred")
+    _join(session, _lane_group(session, "Finance"), fred)
+
+    item = _run(session, _bpmn("Approvers, Finance"), None, alice)
+
+    assert _owners(session, item) == {("fred", "lane_assignment")}
+
+
+def test_lane_name_matching_no_group_or_user_is_logged(
+    session: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    ann = _user(session, "ann")
+    _join(session, _lane_group(session, "Approvers"), ann)
+
+    with caplog.at_level(
+        logging.WARNING, logger="m8flow_core.services.lane_assignment"
+    ):
+        item = _run(session, _bpmn("Approvers, ghost"), None, alice)
+
+    assert _owners(session, item) == {("ann", "lane_assignment")}
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("'ghost'" in message and "no group" in message for message in messages)
+    assert not any("'Approvers'" in message for message in messages)
+
+
+def test_colon_lane_name_reuses_its_legacy_group(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    bill = _user(session, "bill")
+    legacy = GroupModel(name="Billing: West", identifier="Billing: West")
+    session.add(legacy)
+    session.flush()
+    _join(session, legacy, bill)
+
+    item = _run(session, _bpmn("Billing: West"), None, alice)
+
+    assert _owners(session, item) == {("bill", "lane_assignment")}
+    assert item.lane_assignment_id == legacy.id
+
+
+def test_tenant_qualified_group_of_another_tenant_is_not_reused(
+    session: Session,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    bert = _user(session, "bert", tenant_id=TENANT_B)
+    other = _lane_group(session, "Finance", TENANT_B)
+    _join(session, other, bert)
+
+    item = _run(session, _bpmn(f"{TENANT_B}:Finance"), None, alice)
+
+    assert _owners(session, item) == set()
+    assert item.lane_assignment_id != other.id
+
+
+def test_legacy_group_checks_use_a_fixed_number_of_queries(session: Session) -> None:
+    _user(session, "alice", admin=True)
+    kim = _user(session, "kim")
+
+    def count_selects() -> int:
+        selects: list[str] = []
+
+        def track(conn, cursor, statement, parameters, context, many):
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement)
+
+        connection = session.connection()
+        event.listen(connection, "before_cursor_execute", track)
+        try:
+            api.assign_pending_tasks_for_user(
+                session, tenant_id=TENANT_A, user_id=kim.id
+            )
+        finally:
+            event.remove(connection, "before_cursor_execute", track)
+        return len(selects)
+
+    def add_legacy_group(name: str) -> None:
+        group = GroupModel(name=name, identifier=name)
+        session.add(group)
+        session.flush()
+        _join(session, group, kim)
+
+    add_legacy_group("Legacy 0")
+    one_group = count_selects()
+    for index in range(1, 4):
+        add_legacy_group(f"Legacy {index}")
+
+    assert count_selects() == one_group
+
+
+def test_sample_multi_group_lanes_workflow(
+    session: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    ann = _user(session, "ann")
+    fred = _user(session, "fred")
+    _user(session, "bob")
+    lena = _user(session, "lena")
+    leo = _user(session, "leo")
+    bill = _user(session, "bill")
+    _join(session, _lane_group(session, "Approvers"), ann)
+    _join(session, _lane_group(session, "Finance"), fred)
+    _join(session, _lane_group(session, "Legal, Risk"), lena)
+    _join(session, _lane_group(session, "Legal"), leo)
+    billing = GroupModel(name="Billing: West", identifier="Billing: West")
+    session.add(billing)
+    session.flush()
+    _join(session, billing, bill)
+    source = (Path(__file__).parent / "fixtures" / "multi_group_lanes.bpmn").read_text(
+        encoding="utf-8"
+    )
+    definition = _import(
+        session,
+        alice,
+        source,
+        properties_json=None,
+        bpmn_identifier="multi_group_lanes",
+    )
+
+    with caplog.at_level(
+        logging.WARNING, logger="m8flow_core.services.lane_assignment"
+    ):
+        process_instance = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=TENANT_A,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=alice.id,
+                started_at=datetime.fromtimestamp(20, UTC),
+            ),
+        )
+
+    owners = {
+        item.lane_name: _owners(session, item)
+        for item in process_instance.work_items
+        if not item.completed
+    }
+    assert owners == {
+        "Approvers, Finance": {
+            ("ann", "lane_assignment"),
+            ("fred", "lane_assignment"),
+        },
+        "Approvers, bob": {("ann", "lane_assignment"), ("bob", "lane_owner")},
+        "Legal, Risk": {("leo", "lane_assignment"), ("lena", "lane_assignment")},
+        "Billing: West": {("bill", "lane_assignment")},
+        "Approvers, ghost": {("ann", "lane_assignment")},
+    }
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("'ghost'" in message for message in messages)
 
 
 # -- Scenario 17: re-materialization ------------------------------------------

@@ -133,16 +133,29 @@ claim it, depend on the task's lane. Lane names are compared after trimming
 outer whitespace, ignoring case. A lane element with no `name`, or a name that
 is empty or only whitespace, counts as no lane.
 
-A lane name can list several groups separated by commas, for example
-`Approvers, Finance`. Each part is trimmed and compared ignoring case; empty
-parts and repeats are dropped. The task goes to the members of every listed
-group and any existing group with the whole lane name. `lane_owners` and
+A lane name can list several groups or users separated by commas, for
+example `Approvers, Finance, bob`. Each part is trimmed and compared ignoring
+case; empty parts and repeats are dropped. Each part resolves in this order:
+
+1. a group with that name that has members in the tenant;
+2. otherwise, tenant users whose username, email or service ID is that name
+   (an email's local part also matches a username, as for `lane_owners`);
+3. otherwise, the group with that name, created empty when missing so that
+   members who join later still get the task. A warning is logged naming the
+   lane and the part that matched no group member or user.
+
+The task goes to the members of every resolved group, every resolved user,
+and any existing group with the whole lane name. `lane_owners` and
 `initiator_lanes` still match the whole lane name.
 
-Groups are scoped to the task's tenant. A legacy unqualified group is
-eligible only when it has members and exactly one registered tenant contains
-all of them. Sync directory memberships to tenant-qualified groups when
-legacy membership cannot establish a unique tenant.
+Groups are scoped to the task's tenant. A group identifier is
+tenant-qualified when the part before its first `:` is a tenant ID or slug;
+any other identifier, such as `Billing: West`, is an unqualified legacy name.
+A legacy unqualified group is eligible only when it has members and exactly
+one registered tenant contains all of them; a skipped legacy group is logged
+as a warning and the tenant-qualified group is used instead. Sync directory
+memberships to tenant-qualified groups when legacy membership cannot
+establish a unique tenant.
 
 1. **No lane.** The user who started the instance is the only potential
    owner, labelled `process_initiator`.
@@ -151,13 +164,15 @@ legacy membership cannot establish a unique tenant.
    only, labelled `process_initiator`. `lane_owners` and the lane group are not
    consulted. A lane is never an initiator lane because of its name.
 3. **Named lane owners.** For any other lane, the users listed for it in
-   `lane_owners` are potential owners, labelled `lane_owner`. The mapping
+   `lane_owners`, and the users named in the lane itself, are potential
+   owners, labelled `lane_owner`. The mapping
    comes from `properties_json["lane_owners"]`, unless the task's data has a
    `lane_owners` mapping (for example, set by an earlier script task), which
    replaces it. Identifiers that match no user in the tenant are skipped with a
    logged warning.
-4. **Owners join the lane group.** Named lane owners are added to the group
-   for the whole lane name, at import and when a task runs.
+4. **Owners join the lane group.** Named lane owners and users named in the
+   lane are added to the group for the whole lane name, at import and when a
+   task runs, so reassigning to them stays within the lane.
 5. **Lane group members.** Every other tenant member of the lane's groups is
    a potential owner, labelled `lane_assignment`. The work item's
    `lane_assignment_id` is the first available listed group, or the existing

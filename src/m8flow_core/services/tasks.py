@@ -46,7 +46,7 @@ from m8flow_core.services.authorization import (
 )
 from m8flow_core.services.collaborations import lock_collaboration_instance
 from m8flow_core.services.lane_assignment import (
-    lane_group_applies_to_tenant,
+    LaneGroupScope,
     lane_groups,
     normalize_lane_name,
 )
@@ -95,9 +95,8 @@ def assign_pending_tasks_for_user(
     work items in ID order; work items without a lane group are never touched.
     """
     ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
-    user_group_ids = _tenant_user_group_ids(
-        session, tenant_id=tenant_id, user_id=user_id
-    )
+    scope = LaneGroupScope(session, tenant_id)
+    user_group_ids = _tenant_user_group_ids(session, scope=scope, user_id=user_id)
     if not user_group_ids:
         return []
     already_potential_owner = exists(
@@ -131,7 +130,7 @@ def assign_pending_tasks_for_user(
         item
         for item in candidates
         if item.lane_assignment_id in user_group_ids
-        or user_group_ids & _lane_group_ids(session, item, groups_by_lane)
+        or user_group_ids & _lane_group_ids(session, item, groups_by_lane, scope)
     ]
     session.add_all(
         WorkItemUserModel(
@@ -224,11 +223,12 @@ def _authorize_assignee(
     ensure_user_belongs_to_tenant(
         session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
     )
-    group_ids = _lane_group_ids(session, item)
+    scope = LaneGroupScope(session, item.m8f_tenant_id)
+    group_ids = _lane_group_ids(session, item, scope=scope)
     in_group = bool(group_ids) and bool(
         _tenant_user_group_ids(
             session,
-            tenant_id=item.m8f_tenant_id,
+            scope=scope,
             user_id=assignee_id,
             group_ids=group_ids,
         )
@@ -240,7 +240,7 @@ def _authorize_assignee(
 def _tenant_user_group_ids(
     session: Session,
     *,
-    tenant_id: str,
+    scope: LaneGroupScope,
     user_id: int,
     group_ids: set[int] | None = None,
 ) -> set[int]:
@@ -253,24 +253,22 @@ def _tenant_user_group_ids(
     )
     if group_ids is not None:
         stmt = stmt.where(GroupModel.id.in_(group_ids))
-    return {
-        group.id
-        for group in session.scalars(stmt)
-        if lane_group_applies_to_tenant(session, group=group, tenant_id=tenant_id)
-    }
+    return {group.id for group in scope.applicable(session.scalars(stmt))}
 
 
 def _lane_group_ids(
     session: Session,
     item: WorkItemModel,
     groups_by_lane: dict[str, set[int]] | None = None,
+    scope: LaneGroupScope | None = None,
 ) -> set[int]:
     """Return the IDs of every group associated with the work item's lane.
 
     ``lane_assignment_id`` holds the first listed group; a lane that lists
-    several groups, such as ``Approvers, Finance``, adds the others and any
-    existing whole-name group. Reconciliation can reuse lookups for identical
-    lane names within a single tenant and call.
+    several groups or users, such as ``Approvers, Finance, bob``, adds the
+    other groups and any existing whole-name group, which holds the named
+    users. Reconciliation can reuse lookups for identical lane names within a
+    single tenant and call.
     """
     if item.lane_assignment_id is None:
         return set()
@@ -283,7 +281,10 @@ def _lane_group_ids(
             groups_by_lane[lane] = {
                 group.id
                 for group in lane_groups(
-                    session, tenant_id=item.m8f_tenant_id, lane=lane
+                    session,
+                    tenant_id=item.m8f_tenant_id,
+                    lane=str(item.lane_name).strip(),
+                    scope=scope,
                 )
             }
         ids.update(groups_by_lane[lane])
