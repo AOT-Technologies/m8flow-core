@@ -397,43 +397,6 @@ def test_service_tasks_execute_before_and_after_manual_task(
     )
 
 
-def test_lane_owners_sync_into_lane_group_membership_on_import(
-    session: Session,
-) -> None:
-    tenant, user = _seed_tenant_and_admin(session)
-    bpmn_xml = SERVICE_TASK_RUNTIME_BPMN_PATH.read_text(encoding="utf-8")
-
-    api.execute_command(
-        session,
-        api.ImportBpmnProcessDefinitionCommand(
-            tenant_id=tenant.id,
-            bpmn_identifier="service-task-runtime-poc-group-sync",
-            user_id=user.id,
-            bpmn_name="Service Task Runtime Group Sync POC",
-            source_bpmn_xml=bpmn_xml,
-            properties_json={
-                "lane_owners": {"Operations": [user.username]},
-            },
-            created_at=datetime.fromtimestamp(10, UTC),
-            updated_at=datetime.fromtimestamp(10, UTC),
-        ),
-    )
-
-    lane_group = session.get(
-        GroupModel,
-        api.resolve_lane_assignment_id("Operations", tenant.id),
-    )
-    assert lane_group is not None
-    assert lane_group.identifier == f"{tenant.id}:operations"
-    assert sorted(
-        session.scalars(
-            select(UserGroupAssignmentModel.user_id).where(
-                UserGroupAssignmentModel.group_id == lane_group.id,
-            )
-        )
-    ) == [user.id]
-
-
 def test_lane_group_identifier_is_case_insensitive(
     session: Session,
 ) -> None:

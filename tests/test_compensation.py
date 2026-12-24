@@ -22,6 +22,7 @@ from m8flow_core.models import (
 )
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.compensation_runtime import coordinator
+from m8flow_core.services.error_escalation_runtime import ERROR_DETAILS_KEY
 from m8flow_core.services.workflow_runtime import (
     _build_workflow,
     _restore_workflow,
@@ -587,6 +588,63 @@ def test_nonconnector_failure_retries_only_failed_handler(session) -> None:
     assert [r.attempts for r in records(session, instance.id)] == [1, 2, 1]
 
 
+def test_failure_beside_compensation_keeps_the_latest_message(session) -> None:
+    class FlakyConnector:
+        connector_key = "crm"
+        reason = "first outage"
+
+        def list_commands(self):
+            return (api.ServiceTaskCommandDefinition("crm", "Run"),)
+
+        def execute(self, request):
+            raise api.ServiceTaskExecutionError(self.reason)
+
+    nodes = (
+        '<startEvent id="start"/><scriptTask id="book"><script>seat = 1</script>'
+        "</scriptTask>"
+        + flow("start", "book")
+        + binding("book", "undo")
+        + '<userTask id="undo" isForCompensation="true"/><serviceTask id="notify">'
+        '<extensionElements><spiff:serviceTaskOperator id="crm/Run">'
+        "<spiff:parameters/></spiff:serviceTaskOperator></extensionElements>"
+        "</serviceTask>"
+        + flow("book", "notify")
+        + '<endEvent id="end"/>'
+        + flow("notify", "end")
+    )
+    xml = definitions(f'<process id="saga" isExecutable="true">{nodes}</process>')
+
+    def failed_instance():
+        [instance] = api.execute_query(
+            session, api.ListErrorProcessInstancesQuery("comp")
+        )
+        return instance
+
+    def saved_message() -> str:
+        workflow = _restore_workflow(failed_instance().workflow_state_json)
+        [failed] = [t for t in workflow.get_tasks() if t.task_spec.name == "notify"]
+        return failed.internal_data[ERROR_DETAILS_KEY]["message"]
+
+    connector = FlakyConnector()
+    with api.service_task_registry_scope(
+        api.ServiceTaskRegistry(connectors=(connector,))
+    ):
+        with pytest.raises(api.ServiceTaskExecutionError):
+            start(session, xml)
+        assert "first outage" in saved_message()
+
+        connector.reason = "second outage"
+        instance = failed_instance()
+        with pytest.raises(api.ServiceTaskExecutionError):
+            api.execute_command(
+                session,
+                api.RetryProcessInstanceCommand(
+                    "comp", instance.id, instance.process_initiator_id
+                ),
+            )
+        assert "second outage" in saved_message()
+
+
 def test_failed_compensation_script_task_can_retry_from_its_checkpoint(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1007,10 +1065,11 @@ def test_human_forward_completion_registers_subscription(session):
     ]
 
 
-def test_legacy_compensation_recovery_is_rejected(session):
+@pytest.mark.parametrize("operation", ["repair", "cancel"])
+def test_legacy_compensation_recovery_is_rejected(session, operation):
     import json
 
-    instance_id, _ = start(session, saga())
+    instance_id, user_id = start(session, saga())
     instance = api.execute_query(
         session, api.GetProcessInstanceQuery("comp", instance_id)
     )
@@ -1032,10 +1091,25 @@ def test_legacy_compensation_recovery_is_rejected(session):
         repair_process_instance_runtime_representation,
     )
 
+    before = instance.status
     with pytest.raises(api.InvalidStateError, match="Legacy compensation"):
-        repair_process_instance_runtime_representation(
-            session, tenant_id="comp", process_instance_id=instance_id
+        if operation == "cancel":
+            api.execute_command(
+                session, api.CancelProcessInstanceCommand("comp", instance_id, user_id)
+            )
+        else:
+            repair_process_instance_runtime_representation(
+                session, tenant_id="comp", process_instance_id=instance_id
+            )
+    session.flush()
+    assert instance.status == before
+    assert not [
+        event
+        for event in api.execute_query(
+            session, api.GetProcessInstanceEventsQuery("comp", instance_id)
         )
+        if "cancel" in event.event_type
+    ]
 
 
 def test_completed_scope_data_is_retained_and_handler_outputs_are_isolated(session):

@@ -11,9 +11,11 @@ Instance-local adapters: no Spiff classes are patched globally.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import UTC, datetime
 from types import MethodType
 from typing import Any
 
+from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.parser.event_parsers import (
     CONDITIONAL_EVENT_XPATH,
     ERROR_EVENT_XPATH,
@@ -26,15 +28,25 @@ from SpiffWorkflow.bpmn.specs.event_definitions.item_aware_event import (
     ErrorEventDefinition,
     EscalationEventDefinition,
 )
+from SpiffWorkflow.bpmn.specs.mixins.events.event_types import CatchingEvent
 from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import BoundaryEvent
 from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
+from SpiffWorkflow.spiff.specs.event_definitions import (
+    ErrorEventDefinition as ParsedErrorEventDefinition,
+)
 from SpiffWorkflow.util.deep_merge import DeepMerge
 from SpiffWorkflow.util.task import TaskState
 
 from m8flow_core.services.signal_runtime import SignalStartParser
 
 _INTERRUPTING_EXTENSION = "m8f_interrupting"
+
+# Task ``internal_data`` key for an error's details: on the task that failed and
+# on the boundary event or event subprocess that caught it.
+ERROR_DETAILS_KEY = "m8f_error"
+_PENDING_PAYLOAD_KEY = "m8f_error_payload"
+MAX_RESPONSE_BODY_LENGTH = 4000
 
 
 _XML_BOOLEANS = {"true": True, "1": True, "false": False, "0": False}
@@ -100,6 +112,15 @@ def install_scoped_error_escalation_throw(workflow: BpmnWorkflow) -> None:
             definition = getattr(task_spec, "event_definition", None)
             if isinstance(definition, ErrorEventDefinition | EscalationEventDefinition):
                 definition.throw = MethodType(_throw_to_nearest_catcher, definition)
+            # Until a catcher runs, Spiff keeps the payload in its internal_data
+            # under the error's name, which must not be the details' key. Errors
+            # match by code, so the catcher's name is free to change.
+            if (
+                isinstance(definition, ErrorEventDefinition)
+                and isinstance(task_spec, CatchingEvent)
+                and definition.name == ERROR_DETAILS_KEY
+            ):
+                definition.name = _PENDING_PAYLOAD_KEY
 
 
 def _connect_handlers_to_scope_end(spec: Any, subprocess_specs: Any) -> None:
@@ -113,12 +134,8 @@ def _connect_handlers_to_scope_end(spec: Any, subprocess_specs: Any) -> None:
     """
     for name in getattr(spec.start, "trigger_specs", []):
         handler_spec = subprocess_specs.get(name)
-        if handler_spec is None or not any(
-            isinstance(
-                start.event_definition,
-                ErrorEventDefinition | EscalationEventDefinition,
-            )
-            for start in handler_spec.bpmn_start_events
+        if handler_spec is None or not _starts_on(
+            handler_spec, ErrorEventDefinition | EscalationEventDefinition
         ):
             continue
         task_spec = spec.task_specs[name]
@@ -126,56 +143,177 @@ def _connect_handlers_to_scope_end(spec: Any, subprocess_specs: Any) -> None:
             task_spec.connect(spec.end)
 
 
-def _throw_to_nearest_catcher(definition: Any, thrower: Any) -> None:
-    """Hand an error or escalation to the nearest matching catcher (BPMN 2.0).
-
-    The walk starts in the thrower's scope and moves out one scope at a time. In
-    each scope, its event subprocesses come first, then boundary events on the
-    activity that hosts the scope. The first match handles the event. Nothing
-    matches: the event is dropped. An uncaught escalation lets the flow go on,
-    and an uncaught error end event ends its path.
-    """
-    expression = getattr(definition, "expression", None)
-    payload = (
-        thrower.workflow.script_engine.evaluate(thrower, expression)
-        if expression
-        else None
+def _starts_on(handler_spec: Any, definition_types: Any) -> bool:
+    return any(
+        isinstance(start.event_definition, definition_types)
+        for start in handler_spec.bpmn_start_events
     )
-    event = BpmnEvent(definition, payload=payload)
-    top = thrower.workflow.top_workflow
-    scope = thrower.workflow
+
+
+def _throw_to_nearest_catcher(definition: Any, thrower: Any) -> None:
+    """Hand an error or escalation event to the nearest matching catcher.
+
+    An escalation nothing catches is dropped and the flow goes on. An error end
+    event nothing catches fails its task, which puts the instance into error.
+    """
+    is_error = isinstance(definition, ErrorEventDefinition)
+    expression = getattr(definition, "expression", None)
+    payload: Any = None
+    if expression:
+        payload = thrower.workflow.script_engine.evaluate(thrower, expression)
+    elif is_error:
+        payload = {"code": definition.code, "message": definition.name}
+    catchers = _catch_in_nearest_scope(BpmnEvent(definition, payload=payload), thrower)
+    if not is_error:
+        return
+    if catchers:
+        record_error_details(
+            thrower, *catchers, code=definition.code, message=definition.name
+        )
+        return
+    message = (
+        f"Error {definition.code or definition.name!r} was not caught by a boundary "
+        "event or an event subprocess"
+    )
+    record_error_details(thrower, code=definition.code, message=message)
+    thrower.error()
+    raise WorkflowTaskException(message, task=thrower)
+
+
+def throw_error_from_task_code(
+    failed: Any,
+    *,
+    code: str | None,
+    message: str | None,
+    response_body: str | None = None,
+) -> bool:
+    """Hand an error raised by ``failed``'s code to the nearest matching catcher.
+
+    Returns False, with the task still in ERROR, when nothing catches it.
+    """
+    # Spiff marked the task ERROR. Put it back to running so its catcher cancels
+    # it, as it would any activity it interrupts.
+    failed._set_state(TaskState.STARTED)
+    # Spiff matches definitions of the same class only, so use the parser's.
+    event = BpmnEvent(
+        ParsedErrorEventDefinition(code, code=code),
+        payload={"code": code, "message": message},
+    )
+    catchers = _catch_in_nearest_scope(event, failed)
+    if not catchers:
+        failed._set_state(TaskState.ERROR)
+        return False
+    record_error_details(
+        failed, *catchers, code=code, message=message, response_body=response_body
+    )
+    return True
+
+
+def record_error_details(
+    failed: Any,
+    *catchers: Any,
+    code: str | None,
+    message: str | None,
+    response_body: str | None = None,
+) -> None:
+    """Keep what went wrong in ``failed`` on it and on the tasks that caught it."""
+    spec = failed.task_spec
+    details = {
+        "code": code,
+        "message": message,
+        "time": datetime.now(UTC).isoformat(),
+        "task_guid": str(failed.id),
+        "task_id": getattr(spec, "bpmn_id", None) or spec.name,
+        "task_name": getattr(spec, "bpmn_name", None),
+    }
+    if response_body is not None:
+        details["response_body"] = response_body[:MAX_RESPONSE_BODY_LENGTH]
+    for task in (failed, *catchers):
+        task.internal_data[ERROR_DETAILS_KEY] = dict(details)
+
+
+def clear_own_error_details(task: Any) -> None:
+    """Forget ``task``'s own failure before it runs again; keep one it caught."""
+    details = task.internal_data.get(ERROR_DETAILS_KEY)
+    # Any other event with this name keeps its own payload here until it runs.
+    if isinstance(details, dict) and details.get("task_guid") == str(task.id):
+        del task.internal_data[ERROR_DETAILS_KEY]
+
+
+def _catch_in_nearest_scope(event: BpmnEvent, thrower: Any) -> list[Any]:
+    """Deliver ``event`` to the nearest matching catcher; return its tasks.
+
+    The walk goes up from the thrower. Boundary events on each activity it runs
+    inside come first (a multi-instance activity runs its iterations inside it),
+    then the event subprocesses of its scope, then the same again from the
+    activity that hosts the scope. The first match handles the event. A boundary
+    event on a parallel sibling is never on that path.
+    """
+    entered_from = task = thrower
     while True:
-        if _start_matching_event_subprocess(scope, event, thrower):
-            return
+        if caught := _catch_on_boundary(task, event):
+            return caught
+        if task.parent is not None:
+            task = task.parent
+            continue
+        scope = task.workflow
+        if not _is_running_handler(scope, entered_from, event) and (
+            caught := _start_matching_event_subprocess(scope, event, thrower)
+        ):
+            return caught
         host_id = getattr(scope, "parent_task_id", None)
         if host_id is None:
-            return
-        host = top.get_task_from_id(host_id)
-        if _catch_on_boundary(host, event):
-            return
-        scope = host.workflow
+            return []
+        entered_from = task = scope.top_workflow.get_task_from_id(host_id)
 
 
-def _catch_on_boundary(host: Any, event: BpmnEvent) -> bool:
+def _is_running_handler(scope: Any, task: Any, event: BpmnEvent) -> bool:
+    """True when ``task`` is a handler of ``scope`` that must throw outward.
+
+    An error or escalation handler that throws again would otherwise start
+    itself, or a sibling that starts it, without end. An escalation handler may
+    still raise an error for its scope's error handler.
+    """
+    if task.task_spec.name not in getattr(scope.spec.start, "trigger_specs", []):
+        return False
+    handled = (
+        ErrorEventDefinition
+        if isinstance(event.event_definition, ErrorEventDefinition)
+        else ErrorEventDefinition | EscalationEventDefinition
+    )
+    return _starts_on(scope.top_workflow.subprocess_specs[task.task_spec.name], handled)
+
+
+def _catch_on_boundary(host: Any, event: BpmnEvent) -> list[Any]:
     """Catch ``event`` on a waiting boundary event attached to ``host``."""
-    for task in list(host.workflow.top_workflow.event_manager.tasks.values()):
+    # Spiff puts an activity and its boundary events under one split task. A
+    # boundary event is not the activity: its path runs outside it.
+    if host.parent is None or isinstance(host.task_spec, BoundaryEvent):
+        return []
+    for task in host.parent.children:
         if (
-            task.parent is host.parent
-            and task is not host
+            task is not host
             and isinstance(task.task_spec, BoundaryEvent)
+            and task.state == TaskState.WAITING
             and task.task_spec.catches(task, event)
         ):
             _deliver(task, event)
-            if task.task_spec.cancel_activity:
+            # BPMN 2.0: an error always interrupts the activity.
+            if (
+                isinstance(event.event_definition, ErrorEventDefinition)
+                or task.task_spec.cancel_activity
+            ):
                 _interrupt([host])
-            return True
-    return False
+            return [task]
+    return []
 
 
 def _start_matching_event_subprocess(
     scope: Any, event: BpmnEvent, thrower: Any
-) -> bool:
+) -> list[Any]:
     """Start the first event subprocess of ``scope`` whose start event matches.
+
+    Returns the handler's task and its started event, or nothing.
 
     Mirrors Spiff's ``BpmnStartTask.trigger_wf``, but the spec is not rewired,
     the handler starts from the thrower's data rather than the scope root's data
@@ -204,14 +342,21 @@ def _start_matching_event_subprocess(
         subprocess = top.subprocesses[handler.id]
         for task in subprocess.get_tasks():
             task.data = DeepMerge.merge(task.data, deepcopy(thrower_data))
-        if matching[0].extensions.get(_INTERRUPTING_EXTENSION, True):
+        # BPMN 2.0: an error always interrupts its scope.
+        if isinstance(event.event_definition, ErrorEventDefinition) or matching[
+            0
+        ].extensions.get(_INTERRUPTING_EXTENSION, True):
             siblings = handler.parent.children
             _interrupt([sibling for sibling in siblings if sibling is not handler])
-        for task in list(top.event_manager.tasks.values()):
-            if task.workflow is subprocess and task.task_spec.catches(task, event):
-                _deliver(task, event)
-        return True
-    return False
+        started = [
+            task
+            for task in list(top.event_manager.tasks.values())
+            if task.workflow is subprocess and task.task_spec.catches(task, event)
+        ]
+        for task in started:
+            _deliver(task, event)
+        return [handler, *started]
+    return []
 
 
 def _interrupt(tasks: list[Any]) -> None:

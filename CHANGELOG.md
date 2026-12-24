@@ -18,6 +18,27 @@ and what each version part means.
 
 ### Changed
 
+- **Behavior change:** Users named in `lane_owners` no longer join the tenant's
+  lane group, at import or when a task runs. They own the tasks they are named
+  for and stop receiving every later task in that lane. Existing group
+  memberships are not removed: prune them from your directory sync, or add
+  users to the lane group yourself if you relied on the enrolment. A named
+  owner who is active in another tenant when the task runs is skipped, and
+  `assign_pending_tasks_for_user` no longer adds them later unless they are in
+  the lane group. The same goes for an owner named in the definition when a
+  script's `lane_owners` leaves out their lane. Reassigning to, or takeover by,
+  a named owner still needs no `task.reassign_cross_group`.
+- **Behavior change:** An error end event that nothing catches now puts the
+  process instance into error, like any other uncaught error. Before, it ended
+  its path and the instance could still complete. Models that relied on this
+  need a matching error boundary or error event subprocess, or a plain end
+  event. Uncaught escalations are still ignored.
+- **Behavior change:** Connector proxy errors no longer include the response
+  body in their message. It is on `ServiceTaskExecutionError.response_body`.
+- An error always interrupts the activity or scope that catches it, as BPMN 2.0
+  requires: `cancelActivity="false"` on an error boundary and
+  `isInterrupting="false"` on an error start event are ignored.
+
 - **Behavior change:** Overdue recurring cron timers inside a running process
   (intermediate catches, boundary timers, and event-subprocess timer starts)
   fire once, then calculate the next boundary from the current time. Missed
@@ -40,6 +61,16 @@ and what each version part means.
 
 ### Added
 
+- Error event subprocesses catch errors raised by task code: a script's
+  `BpmnError` and a connector's coded failure.
+- Connector proxy timeouts have the error code `ConnectorTimeout`, so error
+  boundaries and error event subprocesses can catch them.
+- The failed task and the event that caught its error keep the error's code,
+  message, time and source task. The error variable of an error end event
+  receives `code` and `message` when no `payloadExpression` is set.
+- Typed process and task-local variable indexing for open and completed tasks, with
+  tenant/model allowlists and resumable backfill.
+
 - Track when users claim tasks and add unclaim, reassignment, and takeover
   commands with tenant-scoped permissions and assignment history. Reassignment
   requires `task.reassign` and `task.override`, which the basic `admin` role
@@ -53,6 +84,19 @@ and what each version part means.
   transaction. The option rejects SQLAlchemy transaction context-manager
   blocks before committing, so callers do not leave a closed managed
   transaction with a stranded attempt.
+
+- Added `CancelProcessInstanceCommand` and `cancel_process_instance` to cancel
+  an active instance with undo (a suspended one must be resumed first): the main flow stops and the
+  compensation handlers of completed work run newest first. Added the
+  `cancelling` (active) and `cancelled` (terminal) statuses, the
+  `process_instance_cancel_requested` and `process_instance_cancelled` events,
+  and the `process.cancel` permission (`PROCESS_CANCEL_COMMAND`), granted to the
+  V1 `admin` role. A failed undo step recovers with `RetryProcessInstanceCommand`
+  and still ends `cancelled`. Terminate refuses a `cancelled` instance and
+  otherwise works as before. No schema change.
+- Added `RetryProcessInstanceCommand.compensation_only` (default `False`). With
+  `True`, the retry runs only when a compensation handler failed, and raises
+  `InvalidStateError` otherwise.
 
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
@@ -85,8 +129,51 @@ and what each version part means.
 
 ### Fixed
 
+- Timer Start definitions with external Call Activities now import and schedule
+  without resolving child processes. Scheduled timer occurrences accept a
+  tenant-aware Call Activity resolver and roll back partial starts on failure.
+
+- BPMN files with one executable pool next to black-box or non-executable pools
+  import as single-process definitions again. Before, import required a Receive
+  Task or a correlated message in the executable pool. Message events, Receive
+  Tasks and correlation subscriptions in non-executable processes are no longer
+  validated, and their conditional start events are no longer registered.
+- BPMN errors go to the nearest matching catcher whoever raises them. An outer
+  boundary no longer beats a nearer event subprocess, a multi-instance
+  sub-process's boundary catches an error end event inside it, and a boundary no
+  longer catches an error from another boundary's path.
+- An error or escalation handler that throws its own event again passes it
+  outward instead of starting itself without end.
+
+- Task variable search configuration rejects malformed or DTD-bearing BPMN XML
+  with `ValidationError` and preserves existing allowlists and indexed values.
+
 - Invalid timer-start `timeCycle` values now fail during BPMN import with a
   typed `ValidationError` and guidance for supported ISO 8601 and cron formats.
+
+- Signal definition import and registry refresh now discover signals without
+  resolving external Call Activities. The signal delivery runner accepts an
+  optional tenant-aware Call Activity resolver so Signal Starts can execute
+  their called child processes. Legacy Signal End recovery matches the owning
+  process scope as well as the event ID, preserving plain End Events in called
+  children that reuse the same ID.
+- A timer that fires while its instance is completing a task, being terminated,
+  or being cancelled no longer deadlocks with that command on PostgreSQL. Every
+  command, and every message and signal delivery, now locks the instance's
+  scheduler jobs before the instance, as the scheduler does.
+- Suspend, resume and error now wait for a command that is still ending the
+  same instance, then refuse it. Before, on PostgreSQL, they could overwrite
+  `cancelled` or `terminated` when the workflow had no compensation, signals or
+  messages, which left an active instance with no open tasks.
+- When a human undo task's own script fails, the undo run is now recorded as
+  failed and the instance moves to `error` with a recovery point, so a retry
+  reopens the task. Before, `CompleteTaskCommand` raised `WorkflowTaskException`
+  and recorded nothing; it now raises `CompensationExecutionError`.
+- A task keeps its `ended_at` once it has ended. Before, every later save, and
+  terminating or erroring the instance, moved it to the time of that change.
+- Retrying an errored instance no longer clears `completed_by_user_id`,
+  `actual_owner_id`, and `claimed_at` on work items that were completed or
+  cancelled before the failure.
 
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.
@@ -309,6 +396,14 @@ and what each version part means.
 
 ### Security
 
+- `lane_owners` submitted from outside a process is now ignored: in a task
+  payload (also inside a multi-instance iteration), start data, facts, or
+  process metadata, including rows stored before the upgrade. Before, anyone
+  completing a task could name the owners of later tasks, so a requester could
+  approve their own request. Definitions and scripts still set `lane_owners`.
+  If your application passed it as data, submit the user under another name and
+  set `lane_owners` in a script. A running instance keeps owners it already
+  took from such data until a script sets `lane_owners` again.
 - Connector proxy calls and the Keycloak provisioning helper no longer follow
   an HTTP redirect to a non-http(s) URL such as `ftp://`. They also no longer
   carry handlers for `ftp:`, `file:`, or `data:` URLs.

@@ -825,6 +825,7 @@ def _run_reserved_attempt(
             process_instance_id=process_instance_id,
             user_id=user_id,
             errored_at=timestamp,
+            execution_failed=True,
         )
 
     attempt.finished_at = timestamp

@@ -13,6 +13,7 @@ from m8flow_core import api
 # contract change and should be paired with an entry in ``docs/reference/api.md``.
 EXPECTED_PUBLIC_API = frozenset(
     {
+        "task_variable_search",
         "DataStoreContext",
         "DataStoreSnapshot",
         "DataStoreProvider",
@@ -83,6 +84,7 @@ EXPECTED_PUBLIC_API = frozenset(
         "PROCESS_START_COMMAND",
         "PROCESS_SUSPEND_COMMAND",
         "PROCESS_TERMINATE_COMMAND",
+        "PROCESS_CANCEL_COMMAND",
         "RecordProcessInstanceEventCommand",
         "ResumeProcessInstanceCommand",
         "RetryProcessInstanceCommand",
@@ -97,6 +99,7 @@ EXPECTED_PUBLIC_API = frozenset(
         "TASK_UNCLAIM_COMMAND",
         "TASK_RETRY_COMMAND",
         "TerminateProcessInstanceCommand",
+        "CancelProcessInstanceCommand",
         "UpsertProcessInstanceMetadataCommand",
         # Queries
         "GetTaskRetryAvailabilityQuery",
@@ -167,6 +170,7 @@ EXPECTED_PUBLIC_API = frozenset(
         "split_service_task_operation_id",
         "suspend_process_instance",
         "terminate_process_instance",
+        "cancel_process_instance",
         "upsert_process_instance_metadata",
         "CONDITIONAL_START_ONLY_MESSAGE",
         "FactWriteResult",
@@ -248,6 +252,7 @@ def test_public_api_re_exports_task_services() -> None:
     assert callable(api.RetryProcessInstanceCommand)
     assert callable(api.ScheduleProcessInstanceRetryCommand)
     assert callable(api.TerminateProcessInstanceCommand)
+    assert callable(api.CancelProcessInstanceCommand)
     assert callable(api.RecordProcessInstanceEventCommand)
     assert callable(api.GetPendingTasksQuery)
     assert callable(api.GetProcessInstanceQuery)
@@ -262,6 +267,7 @@ def test_public_api_re_exports_task_services() -> None:
     assert api.PROCESS_RESUME_COMMAND == "process.resume"
     assert api.PROCESS_RETRY_COMMAND == "process.retry"
     assert api.PROCESS_TERMINATE_COMMAND == "process.terminate"
+    assert api.PROCESS_CANCEL_COMMAND == "process.cancel"
     assert api.PROCESS_START_COMMAND == "process.start"
     assert api.TASK_CLAIM_COMMAND == "task.claim"
     assert api.TASK_COMPLETE_COMMAND == "task.complete"

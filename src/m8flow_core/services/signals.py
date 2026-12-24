@@ -22,6 +22,10 @@ from m8flow_core.models.signals import (
     SignalStartProgressModel,
     SignalSubscriptionModel,
 )
+from m8flow_core.services.call_activities import (
+    CallActivityContext,
+    CallActivityResolver,
+)
 from m8flow_core.services.signal_registry import (
     PARALLEL_START_KEY_PREFIX,
     _ensure_registry,
@@ -29,6 +33,7 @@ from m8flow_core.services.signal_registry import (
     _lock_registry,
     _timestamp,
     bind_signal_runtime,
+    lock_process_instance,
     sync_instance_signals,
 )
 from m8flow_core.services.signal_registry import (
@@ -57,6 +62,7 @@ def run_signal_deliveries(
     tenant_id: str,
     limit: int = 100,
     now: datetime | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> list[SignalDeliveryModel]:
     if limit <= 0:
         raise ValidationError("Signal delivery limit must be greater than zero")
@@ -123,7 +129,9 @@ def run_signal_deliveries(
             )
         try:
             with session.begin_nested():
-                _execute_delivery_group(session, tenant_id, group, timestamp)
+                _execute_delivery_group(
+                    session, tenant_id, group, timestamp, call_activity_resolver
+                )
                 session.flush()
         except Exception as exc:
             # Savepoint rollback leaves consumption and workflow changes atomic.
@@ -223,6 +231,7 @@ def _execute_delivery_group(
     tenant_id: str,
     group: list[SignalDeliveryModel],
     timestamp: datetime,
+    call_activity_resolver: CallActivityResolver | None,
 ) -> None:
     from m8flow_core.services import workflow_runtime as runtime
 
@@ -244,6 +253,7 @@ def _execute_delivery_group(
             session,
             subscription,
             timestamp,
+            call_activity_resolver,
         )
         first.process_instance_id = instance.id
         starts = workflow.get_tasks(spec_name=subscription.task_spec_name)
@@ -254,16 +264,15 @@ def _execute_delivery_group(
     else:
         from m8flow_core.services.collaborations import lock_collaboration_instance
 
-        scope = select(ProcessInstanceModel).where(
-            ProcessInstanceModel.m8f_tenant_id == tenant_id,
-            ProcessInstanceModel.id == first.process_instance_id,
+        instance = session.scalar(
+            select(ProcessInstanceModel).where(
+                ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                ProcessInstanceModel.id == first.process_instance_id,
+            )
         )
-        instance = session.scalar(scope)
         if instance is not None:
             lock_collaboration_instance(session, instance)
-            instance = session.scalar(
-                scope.with_for_update().execution_options(populate_existing=True)
-            )
+            lock_process_instance(session, instance)
         if instance is None or instance.has_terminal_status():
             for delivery in group:
                 delivery.status = "skipped"
@@ -308,6 +317,7 @@ def _execute_delivery_group(
                 tenant_id=tenant_id,
                 process_instance_id=instance.id,
                 errored_at=timestamp,
+                execution_failed=True,
             )
         for delivery in group:
             delivery.last_error = str(exc)[:2000]
@@ -337,6 +347,7 @@ def _start_signal_instance(
     session: Session,
     subscription: SignalSubscriptionModel,
     timestamp: datetime,
+    call_activity_resolver: CallActivityResolver | None,
 ) -> tuple[ProcessInstanceModel, Any]:
     from m8flow_core.models.user import UserModel
     from m8flow_core.services import workflow_runtime as runtime
@@ -387,6 +398,13 @@ def _start_signal_instance(
         dmn_xml=definition.source_dmn_xml,
         bpmn_process_id=process_id,
         data_store_session=session,
+        call_activity_resolver=call_activity_resolver,
+        call_activity_context=CallActivityContext(
+            tenant_id=subscription.m8f_tenant_id,
+            called_element="",
+            parent_process_instance_id=instance.id,
+            parent_process_definition_id=definition.id,
+        ),
         service_task_context=runtime._service_task_execution_context(
             tenant_id=subscription.m8f_tenant_id,
             process_instance_id=instance.id,

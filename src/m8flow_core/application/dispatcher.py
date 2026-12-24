@@ -12,6 +12,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from m8flow_core.application.commands import (
+    CancelProcessInstanceCommand,
     ClaimTaskCommand,
     CompleteTaskCommand,
     CorrelateMessageCommand,
@@ -53,6 +54,7 @@ from m8flow_core.services.messages import correlate_message
 from m8flow_core.services.process_definitions import (
     import_bpmn_process_definition,
 )
+from m8flow_core.services.process_instance_cancellation import cancel_process_instance
 from m8flow_core.services.process_instance_reactivation import (
     resume_process_instance,
     retry_process_instance,
@@ -139,6 +141,7 @@ def execute_command(
                 tenant_id=command.tenant_id,
                 limit=command.limit,
                 now=command.now,
+                call_activity_resolver=command.call_activity_resolver,
             )
         if isinstance(command, ClaimTaskCommand):
             return claim_task(
@@ -288,6 +291,7 @@ def execute_command(
                 process_instance_id=command.process_instance_id,
                 user_id=command.user_id,
                 retried_at=command.retried_at,
+                compensation_only=command.compensation_only,
             )
         if isinstance(command, RetryFailedTaskCommand):
             return retry_failed_task(
@@ -316,6 +320,14 @@ def execute_command(
                 process_instance_id=command.process_instance_id,
                 user_id=command.user_id,
                 terminated_at=command.terminated_at,
+            )
+        if isinstance(command, CancelProcessInstanceCommand):
+            return cancel_process_instance(
+                session,
+                tenant_id=command.tenant_id,
+                process_instance_id=command.process_instance_id,
+                user_id=command.user_id,
+                cancelled_at=command.cancelled_at,
             )
         raise TypeError(f"Unsupported command type: {type(command)!r}")
 

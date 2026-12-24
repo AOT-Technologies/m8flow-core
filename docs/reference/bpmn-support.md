@@ -26,8 +26,10 @@ A definition must meet the following rules:
   `source_dmn_xml`.
 - Collaborations with one participant and its lane set are supported.
 - A cross-pool collaboration requires at least two executable participants.
-  A single executable process can also use black-box pools to model external
-  senders when its message catches declare BPMN correlation keys.
+  A file with one executable pool next to black-box or non-executable pools
+  imports as a single-process definition. The message events, Receive Tasks and
+  correlation subscriptions of its non-executable pools are ignored. A
+  collaboration with no executable pool is rejected.
 
 ## Supported elements
 
@@ -67,13 +69,13 @@ The following elements are supported:
 | Conditional start event | Placed directly in a process or pool. Starts an instance when its condition over the process model's facts turns from false to true, per key. Options `key`, `singleActive`, and `holdFor` on `m8flow:conditionalStart`. See [Start processes when a condition becomes true](../how-to/start-processes-on-conditions.md). |
 | Timer intermediate catch event | The instance waits until the scheduler fires the timer |
 | Interrupting timer boundary event | `timeDate` or `timeDuration`, such as `PT2M`. Cancels the attached task and continues on the timeout path. |
-| Error boundary event, for errors raised by task code | A script runs `raise BpmnError("CODE")`, or `raise BpmnError("CODE", "message")`, like Camunda's `BpmnError`. A connector raises `ServiceTaskExecutionError(..., error_code="CODE")`; the connector proxy client sets `error_code` from the proxy's reply, such as `HttpError404`. The nearest waiting error boundary with that code, or with no code, catches the error, cancels the task, and continues on the boundary path, passing up from a sub-process or multi-instance activity if needed. Only a boundary attached to the failing activity, or to an activity it runs inside, can catch; a boundary on an activity in another parallel branch never does. The `spiffworkflow:variableName` extension on the `bpmn:error` receives `{"code", "message"}`. With no matching boundary, the task fails as before. Any other Python exception is never caught as a BPMN error. |
+| Errors raised by task code | A script runs `raise BpmnError("CODE")`, or `raise BpmnError("CODE", "message")`, like Camunda's `BpmnError`. A connector raises `ServiceTaskExecutionError(..., error_code="CODE")`; the connector proxy client sets `error_code` from the proxy's reply, such as `HttpError404`, and uses `ConnectorTimeout` when the proxy doesn't answer in time. These errors follow the same rules as an error end event, described under Error and escalation events below. With no matching catcher, the task fails. Any other Python exception, including one from a parameter expression, is never caught as a BPMN error. |
 | Call activity | Resolves `calledElement` through the host-supplied tenant-aware resolver. Standard single-source `dataInputAssociation` and `dataOutputAssociation` mappings are supported through the call activity's `ioSpecification` and matching called-process input/output names. Parent endpoints may be properties, data-object references, process `dataInput` sources, or process `dataOutput` targets that belong to their respective sets. Mapped directions transfer only mapped values; directions without associations retain transitional implicit pass-through. Data-store references, assignments, and transformations are rejected. Set links used by mappings are validated and must agree when both ends declare them; selection among multiple alternative sets is unsupported for mapped directions. The child runs in the parent snapshot and parent execution resumes on child completion. See the [resolver contract](api.md#initializeprocessinstancefromdefinitioncommand). |
 | Multi-instance activity | Sequential or parallel, once per item of the collection in `loopDataInputRef` (bound to `inputDataItem`) or `loopCardinality` times. Each iteration sees `loopCounter` (zero-based), `nrOfInstances`, `nrOfActiveInstances` and `nrOfCompletedInstances`; those names and the input and output items stay in the iteration. `loopDataOutputRef` collects each `outputDataItem` in input order, and a later activation starts a new collection. `completionCondition` is evaluated after each iteration and, in a parallel loop, cancels the iterations still running. |
 | Timer event subprocess | A `subProcess` with `triggeredByEvent="true"` and a timer start event (`timeDate` or `timeDuration`, counted from when its scope starts). The scheduler fires it inside the running instance. An interrupting one (`isInterrupting` is `true` by default) cancels the rest of its scope; one with `isInterrupting="false"` runs beside the main path, once per scope. Needs SpiffWorkflow 3.2.0 or later. |
 | Conditional event subprocess | A start event with a `conditionalEventDefinition`. The condition is a Python expression over the scope's current data, checked after every step; it starts the handler each time it changes from false to true while the scope runs. A variable that isn't set yet counts as false; any other evaluation error is raised as a `WorkflowTaskException` on the start event. Interrupting and non-interrupting. |
 | Multiple and Parallel Multiple event subprocess | A start event with several definitions: signals, at most one timer and at most one condition. A Multiple start fires on the first of them; with `parallelMultiple="true"` it fires once all of them have occurred, and what it has seen so far is kept with the instance. Interrupting and non-interrupting. A non-interrupting one is armed again after each start, but its timer fires once per scope. |
-| Error and escalation events | Error end events and escalation throw and end events, caught by boundary events or by event subprocesses with an error or escalation start event. The nearest matching catcher in the enclosing scopes handles the event; a catcher with no code catches any event of its type. An interrupting event subprocess cancels the rest of its scope; one with `isInterrupting="false"` runs beside the main path. An uncaught escalation is ignored, and an uncaught error end event ends its path. Errors raised by task code are caught only by error boundaries, as described for them above. |
+| Error and escalation events | Error end events and escalation throw and end events, caught by boundary events or by event subprocesses with an error or escalation start event. The nearest matching catcher handles the event, starting at the activity that threw it and moving out: boundary events on an activity it runs inside (a sub-process, multi-instance activity or call activity), then the event subprocesses of each scope. A boundary on a parallel activity never catches. A catcher with no code catches any event of its type. An error always interrupts the caught activity or scope, even with `cancelActivity="false"` or `isInterrupting="false"`. An interrupting escalation handler does too; one with either attribute set to `false` runs beside the main path. A handler that throws again passes the event outward, never to itself. The `spiffworkflow:variableName` extension on the `bpmn:error` receives `{"code", "message"}`, or the `payloadExpression` value when an error end event sets one. An uncaught escalation is ignored. An uncaught error end event puts the instance into error. |
 
 Event subprocesses that listen inside an active scope run with that scope's
 current data, including form values submitted after the scope started. When the
@@ -141,12 +143,21 @@ is empty or only whitespace, counts as no lane.
    `lane_owners` are potential owners, labelled `lane_owner`. The mapping
    comes from `properties_json["lane_owners"]`, unless the task's data has a
    `lane_owners` mapping (for example, set by an earlier script task), which
-   replaces it. Identifiers that match no user in the tenant are skipped with a
-   logged warning.
-4. **Owners join the lane group.** Each tenant has one group per lane. Named
-   lane owners are added to it, at import and when a task runs.
-5. **Lane group members.** Every other tenant member of the lane group is a
-   potential owner, labelled `lane_assignment`.
+   replaces all of it: a lane that mapping leaves out has no named owners.
+   A `lane_owners` value submitted with a form, start data, facts, or process
+   metadata is ignored, so people can't choose who works on later tasks.
+   Identifiers that match no user in the tenant are skipped with a logged
+   warning.
+4. **Named owners don't join the lane group.** Being named makes a user an
+   owner of that task only, not of other tasks in the lane. A script's
+   `lane_owners` stays in the process data, so later tasks of the same
+   instance use it too. To go back to the definition's owners, set
+   `lane_owners = None` in a later script. Setting `lane_owners = {}` instead
+   removes every named owner, including the definition's, so later tasks go to
+   the lane group only.
+5. **Lane group members.** Each tenant has one group per lane. Every other
+   tenant member of the lane group is a potential owner, labelled
+   `lane_assignment`.
 6. **One row per user.** A user appears once per work item. A named owner who
    is also a group member is labelled `lane_owner`.
 7. **No owners.** A work item with no potential owners waits as `READY` until
@@ -172,7 +183,6 @@ The following elements and behaviors aren't covered:
 - Signal starts for collaboration participants
 - Event subprocesses, other than the documented timer, conditional, signal,
   Multiple, Parallel Multiple, error, escalation and embedded compensation forms
-- Error event subprocesses catching errors raised by task code
 - Non-interrupting boundary events other than signals
 - Multiple/Parallel Multiple events outside the supported top-level
   signal starts and event subprocess starts

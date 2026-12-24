@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from m8flow_core.errors import NotFoundError, ValidationError
 from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.signals import (
     SignalDeliveryModel,
     SignalPublicationModel,
@@ -167,12 +168,12 @@ def validate_signal_source(
     process_id: str | None = None,
     *,
     collaboration: Mapping[str, Any] | None = None,
-) -> Any:
+) -> tuple[Any, dict[str, Any]] | None:
     """Validate signal references and names before definition rows are written."""
     from defusedxml import ElementTree
     from SpiffWorkflow.bpmn.parser.BpmnParser import full_tag
 
-    from m8flow_core.services.workflow_engine import _build_workflow
+    from m8flow_core.services.workflow_engine import _parse_signal_specs
 
     try:
         root = ElementTree.fromstring(source)
@@ -181,7 +182,7 @@ def validate_signal_source(
     if next(root.iter(full_tag("signalEventDefinition")), None) is None:
         return None
     try:
-        workflow = _build_workflow(
+        spec, subprocess_specs = _parse_signal_specs(
             bpmn_xml=source,
             dmn_xml=dmn_xml,
             bpmn_process_id=process_id,
@@ -190,18 +191,17 @@ def validate_signal_source(
     except Exception as exc:
         raise ValidationError(f"Signal BPMN definition is invalid: {exc}") from exc
     if collaboration and any(
-        signal_start_members(start.event_definition)
-        for start in workflow.spec.bpmn_start_events
+        signal_start_members(start.event_definition) for start in spec.bpmn_start_events
     ):
         raise ValidationError(
             "Signal start events in collaboration participants are unsupported"
         )
-    for spec in [workflow.spec, *workflow.subprocess_specs.values()]:
-        for task_spec in spec.task_specs.values():
+    for scope_spec in [spec, *subprocess_specs.values()]:
+        for task_spec in scope_spec.task_specs.values():
             event = getattr(task_spec, "event_definition", None)
             for signal in _runtime_signal_definitions(event):
                 _identifier(signal.name, "Signal name")
-    return workflow
+    return spec, subprocess_specs
 
 
 def sync_definition_signals(
@@ -233,15 +233,16 @@ def _register_definition_starts(
     source = definition.source_bpmn_xml
     if source is None or definition.collaboration_metadata is not None:
         return
-    workflow = validate_signal_source(
+    parsed = validate_signal_source(
         source,
         definition.source_dmn_xml,
         definition.bpmn_identifier,
     )
-    if workflow is None:
+    if parsed is None:
         return
+    spec, _ = parsed
     start_ids = top_level_signal_start_ids(source, definition.bpmn_identifier)
-    for start in workflow.spec.bpmn_start_events:
+    for start in spec.bpmn_start_events:
         if start.name not in start_ids:
             continue
         members = signal_start_members(start.event_definition)
@@ -494,7 +495,9 @@ def _ensure_registry(session: Session, tenant_id: str, timestamp: datetime) -> N
     for instance in session.scalars(
         select(ProcessInstanceModel).where(
             ProcessInstanceModel.m8f_tenant_id == tenant_id,
-            ProcessInstanceModel.status.not_in(["complete", "terminated", "error"]),
+            ProcessInstanceModel.status.not_in(
+                ["complete", "terminated", "error", "cancelled"]
+            ),
         )
     ):
         if instance.workflow_state_json:
@@ -718,7 +721,7 @@ def bind_signal_runtime(
             if node.find(full_tag("signalEventDefinition")) is not None
         }
         legacy = [
-            task_spec
+            (spec.name, task_spec)
             for spec in [workflow.spec, *workflow.subprocess_specs.values()]
             for task_spec in spec.task_specs.values()
             if task_spec.name in ends
@@ -728,22 +731,30 @@ def bind_signal_runtime(
             )
         ]
         if legacy:
-            from m8flow_core.services.workflow_engine import _build_workflow
+            from m8flow_core.services.workflow_engine import _parse_signal_specs
 
-            parsed = _build_workflow(
+            parsed_spec, parsed_subprocess_specs = _parse_signal_specs(
                 bpmn_xml=source,
                 dmn_xml=definition.source_dmn_xml,
                 bpmn_process_id=workflow.spec.name,
                 collaboration=definition.collaboration_metadata,
             )
             definitions = {
-                task_spec.name: task_spec.event_definition
-                for spec in [parsed.spec, *parsed.subprocess_specs.values()]
+                (spec.name, task_spec.name): task_spec.event_definition
+                for spec in [parsed_spec, *parsed_subprocess_specs.values()]
                 for task_spec in spec.task_specs.values()
                 if task_spec.name in ends
+                and isinstance(
+                    getattr(task_spec, "event_definition", None),
+                    RuntimeSignalDefinition,
+                )
             }
-            for task_spec in legacy:
-                task_spec.event_definition = definitions[task_spec.name]
+            # External called processes can reuse task IDs from this source.
+            # Repair only events whose owning process spec also matches.
+            for scope_name, task_spec in legacy:
+                recovered = definitions.get((scope_name, task_spec.name))
+                if recovered is not None:
+                    task_spec.event_definition = recovered
 
     timestamp = _timestamp(timestamp)
 
@@ -760,15 +771,53 @@ def bind_signal_runtime(
     workflow._m8f_signal_publisher = publish
 
 
+def lock_process_instance(session: Session, instance: ProcessInstanceModel) -> None:
+    """Lock the instance's row until the transaction ends, and reload it.
+
+    Not for a path that saves service-task failures in an independent session:
+    that session would wait for this lock. ``key_share`` lets other transactions
+    still insert rows that reference the instance, such as a task-claim event.
+
+    The scheduler locks a due job, then its instance. Lock the instance's jobs
+    first here too, or a timer that fires at the same moment deadlocks. Every
+    path that locks an instance and then saves its workflow must use this.
+    """
+    session.flush()
+    session.scalars(
+        select(SchedulerJobModel.id)
+        .where(
+            SchedulerJobModel.m8f_tenant_id == instance.m8f_tenant_id,
+            SchedulerJobModel.process_instance_id == instance.id,
+        )
+        .order_by(SchedulerJobModel.id)
+        .with_for_update()
+    ).all()
+    session.scalar(
+        select(ProcessInstanceModel)
+        .where(
+            ProcessInstanceModel.m8f_tenant_id == instance.m8f_tenant_id,
+            ProcessInstanceModel.id == instance.id,
+        )
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
+    if instance.bpmn_process is not None:
+        session.refresh(instance.bpmn_process)
+
+
 def lock_event_instance(
     session: Session,
     instance: ProcessInstanceModel,
 ) -> ProcessInstanceModel:
-    """Serialize mutations of signal and message recipients.
+    """Serialize mutations of signal, message, and compensation instances.
 
-    Non-signal service workflows retain their independent failure-persistence
+    Other service workflows retain their independent failure-persistence
     path, which cannot run while their caller holds a process-row lock.
     """
+    if '"m8f_compensation"' in (instance.workflow_state_json or ""):
+        # Compensation failures are always saved in the caller's session.
+        lock_process_instance(session, instance)
+        return instance
     definition = instance.bpmn_process_definition
     source = definition.source_bpmn_xml if definition is not None else None
     has_signal = bool(source and "signalEventDefinition" in source)
@@ -792,18 +841,7 @@ def lock_event_instance(
         )
     if not has_signal and not has_message:
         return instance
-    session.flush()
-    session.scalar(
-        select(ProcessInstanceModel)
-        .where(
-            ProcessInstanceModel.m8f_tenant_id == instance.m8f_tenant_id,
-            ProcessInstanceModel.id == instance.id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if instance.bpmn_process is not None:
-        session.refresh(instance.bpmn_process)
+    lock_process_instance(session, instance)
     return instance
 
 

@@ -147,7 +147,7 @@ order is the order shown below; `tenant_id` is always first.
 | Command | Fields, in order | Returns |
 |---|---|---|
 | `PublishSignalCommand` | `tenant_id: str`, `signal_name: str`, `user_id: int`, `occurrence_id: str`, `payload: Any = None`, `published_at: datetime \| None = None` | `SignalPublicationModel` |
-| `RunSignalDeliveriesCommand` | `tenant_id: str`, `limit: int = 100`, `now: datetime \| None = None` | `list[SignalDeliveryModel]` |
+| `RunSignalDeliveriesCommand` | `tenant_id: str`, `limit: int = 100`, `now: datetime \| None = None`, `call_activity_resolver: CallActivityResolver \| None = None` | `list[SignalDeliveryModel]` |
 
 `PublishSignalCommand` validates publisher membership, then requires
 `SIGNAL_PUBLISH_COMMAND` (`"signal.publish"`) with `execute` permission on the
@@ -156,6 +156,14 @@ The runner has no acting-user authorization check. The host must restrict
 invocation and validate the allowed tenant before dispatch. Both commands
 preserve caller-owned transactions, including when dispatched with a
 `Connection`.
+
+Signal metadata discovery during import and registry refresh does not require
+external called processes to be loaded. To execute a Signal Start with an
+external Call Activity, supply the same tenant-aware resolver used for manual
+process initialization to `RunSignalDeliveriesCommand` or
+`run_signal_deliveries`. The resolver receives the new parent instance and
+definition IDs and tenant ID. A failed resolution leaves the delivery pending
+for retry and does not persist a partial instance.
 
 Signal Start subscriptions are supported for single-process definitions.
 Each matching Start Event starts independently. Multiple Starts made entirely
@@ -241,7 +249,8 @@ instance. If both starts are present, a manual start uses the None Start path.
 
 Stores BPMN XML, and optional DMN XML, as a process definition. One definition
 can represent a BPMN collaboration with two or more executable participants.
-Validation runs before anything is stored.
+A file whose collaboration has one executable participant is stored as a
+single-process definition. Validation runs before anything is stored.
 
 It takes the following fields:
 
@@ -299,8 +308,10 @@ tasks:
 - `lane_owners`: a mapping from lane name to a list of user identifiers, for
   example `{"Manager": ["manager1", "reviewer"]}`. An identifier matches a
   tenant user's `username`, `email`, or `service_id`, or, if it contains `@`
-  and matches nobody, the `username` before the `@`. Import adds every
-  resolved owner to the tenant's lane group for that lane. The value isn't
+  and matches nobody, the `username` before the `@`. Owners are resolved when
+  a task runs and never join the tenant's lane group. Only the definition and
+  its scripts can set it: `lane_owners` in `task_payload`,
+  `submission_metadata`, facts, or process metadata is ignored. The value isn't
   validated: malformed entries are ignored, and identifiers that match no
   tenant user are skipped with a logged warning.
 - `initiator_lanes`: a list of lane names whose tasks go to the user who
@@ -539,13 +550,14 @@ and returns the updated `WorkItemModel`.
   of at most 2,000 characters and always requires `task.reassign` on the task
   and tenant-scoped `task.override`. The current owner must release the task
   before reassignment, even when they hold both permissions.
-  Reassigning outside the original lane group also requires tenant-scoped
+  Reassigning to someone who is neither in the original lane group nor a named
+  `lane_owners` user of the task also requires tenant-scoped
   `task.reassign_cross_group`. The basic `admin` role includes both
   `task.reassign` and `task.override`, but not `task.reassign_cross_group`.
   Grant that permission separately for each tenant.
 - `TakeOverTaskCommand` assigns another user's claim to the caller with
-  `task.override`. Taking over from outside the lane group also requires
-  `task.reassign_cross_group`.
+  `task.override`. A caller who is neither in the lane group nor a named
+  `lane_owners` user of the task also needs `task.reassign_cross_group`.
 
 The actor and recipient must resolve to the task's tenant. Embedders with a
 directory can scope authoritative membership using
@@ -639,15 +651,15 @@ Raises:
 ### Lifecycle commands
 
 `SuspendProcessInstanceCommand`, `ResumeProcessInstanceCommand`,
-`RetryProcessInstanceCommand`, and `TerminateProcessInstanceCommand` share
-one shape:
+`RetryProcessInstanceCommand`, `TerminateProcessInstanceCommand`, and
+`CancelProcessInstanceCommand` share one shape:
 
 | Field | Type | Required |
 |---|---|---|
 | `tenant_id` | `str` | Yes |
 | `process_instance_id` | `int` | Yes |
 | `user_id` | `int` | Yes |
-| `suspended_at`, `resumed_at`, `retried_at`, or `terminated_at` | `datetime \| None` | No |
+| `suspended_at`, `resumed_at`, `retried_at`, `terminated_at`, or `cancelled_at` | `datetime \| None` | No |
 
 Each returns `ProcessInstanceModel`. Each checks tenant membership and the
 matching command permission before it checks the state transition:
@@ -657,10 +669,13 @@ matching command permission before it checks the state transition:
 | `SuspendProcessInstanceCommand` | `process.suspend` | Non-terminal → `suspended` | Terminal instances |
 | `ResumeProcessInstanceCommand` | `process.resume` | `suspended` → `running` | Terminal or non-suspended instances |
 | `RetryProcessInstanceCommand` | `process.retry` | `error` → `running` | Instances not in `error` |
-| `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete` and `error` instances |
+| `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete`, `error` and `cancelled` instances |
+| `CancelProcessInstanceCommand` | `process.cancel` | Active → `cancelling` → `cancelled` | `suspended`, `complete`, `error` and `terminated` instances |
 
 `RetryProcessInstanceCommand` reruns failed Service Tasks and resumes failed
-compensation. For an isolated failed Script Task in a workflow without Data
+compensation. Its optional `compensation_only: bool = False` field limits the
+retry to failed compensation: with `True`, an instance with no failed
+compensation handler raises `InvalidStateError` and nothing changes. For an isolated failed Script Task in a workflow without Data
 Stores or managed messages, it raises `InvalidStateError`; use
 `RetryFailedTaskCommand` with the failed task-run ID instead.
 If that Script Task has `m8flow:manualRetries` set to `0`, or its retry
@@ -763,8 +778,25 @@ Typed rejections are `RetryInstanceStateError`, `NonRetryableTaskError`,
 raises `NotFoundError` for a missing instance or user and `AuthorizationError`
 for tenant membership or permission failures.
 
-The four lifecycle commands above are idempotent: suspending a suspended instance, resuming a
-running one, or terminating a terminated one returns the instance unchanged.
+The lifecycle commands above are idempotent: suspending a suspended instance, resuming a
+running one, terminating a terminated one, or cancelling a `cancelling` or
+`cancelled` one returns the instance unchanged.
+
+`CancelProcessInstanceCommand` undoes completed work before it ends the
+instance; `TerminateProcessInstanceCommand` does not. Cancel records
+`process_instance_cancel_requested` with the acting user, stops the main flow,
+closes its open work items, and runs the compensation handlers of every
+completed, uncompensated activity in the root scope and in subprocesses that
+are still running, newest completion first. Without such handlers, the
+instance is `cancelled` at once. Otherwise it is `cancelling` while handlers
+wait for people or timers, and becomes `cancelled`, with a
+`process_instance_cancelled` event that names the user who cancelled, once they
+all finish. A handler failure
+raises `CompensationExecutionError` or `ServiceTaskExecutionError` and puts the
+instance in `error`, as for any compensation failure; `RetryProcessInstanceCommand`
+resumes the undo, which still ends `cancelled`. Terminating a `cancelling`
+instance stops the remaining undo. See
+[Cancel a process instance](../how-to/run-compensation.md#cancel-a-process-instance).
 
 ### `ErrorProcessInstanceCommand`
 
@@ -787,7 +819,8 @@ Raises:
 - `NotFoundError` if the process instance doesn't exist, or `user_id` is set
   and the user doesn't exist.
 - `AuthorizationError` if `user_id` is set and the user isn't in the tenant.
-- `InvalidStateError` for `complete` and `terminated` instances.
+- `InvalidStateError` for `complete`, `terminated` and `cancelled` instances, and
+  for one that is being cancelled. Terminate that one instead.
 
 ### `ScheduleProcessInstanceRetryCommand`
 
@@ -858,6 +891,7 @@ api.run_due_scheduler_jobs(
     limit=100,
     worker_id="inline",
     tenant_id=None,
+    call_activity_resolver=None,
 )
 ```
 
@@ -878,6 +912,7 @@ count includes each scheduling and execution job that was completed.
 | `limit` | The most jobs to run in one call. Must be greater than zero. |
 | `worker_id` | A non-blank ID stored on each job while this call has it claimed |
 | `tenant_id` | Runs only this tenant's jobs |
+| `call_activity_resolver` | Optional tenant-aware resolver used when a scheduled Timer Start creates an instance that references external Call Activities |
 
 Returns the number of due jobs processed. A collaboration message deferred
 while it waits for a unique recipient is counted when delivered. A queued
@@ -967,10 +1002,30 @@ does not provide exactly-once execution for connector calls.
 A connector failure reaches the caller as `ServiceTaskExecutionError`.
 Give it an `error_code`, as in
 `ServiceTaskExecutionError(message, error_code="HttpError404")`, to make the
-failure a BPMN error: a waiting error boundary with that code, or with no
-code, catches it, and the instance carries on instead of failing. The
-connector proxy client sets `error_code` from the `error.error_code` field of
-the proxy's reply. See [BPMN support](bpmn-support.md).
+failure a BPMN error: an error boundary or error event subprocess with that
+code, or with no code, catches it, and the instance carries on instead of
+failing. The connector proxy client sets `error_code` from the
+`error.error_code` field of the proxy's reply, or to `ConnectorTimeout` when
+the proxy doesn't answer in time. See [BPMN support](bpmn-support.md).
+
+`response_body` holds what the remote service answered. It may contain private
+data, so core keeps it out of the message. Show it only to users who may see
+task data, and mask secrets in it before the error leaves your registry.
+
+Core keeps why a task failed in the workflow snapshot, under `m8f_error` in the
+task's `internal_data`. The boundary event or event subprocess that catches the
+error gets the same details:
+
+| Key | Value |
+|---|---|
+| `code` | The BPMN error code, or null for a failure no error event can catch |
+| `message` | The script's or connector's failure message. For any other exception, only its type |
+| `time` | When it failed, in UTC (ISO 8601) |
+| `task_guid`, `task_id`, `task_name` | The task that failed: its GUID, BPMN element ID and name |
+| `response_body` | The first 4,000 characters of the response body, when there is one |
+
+A task's own details are removed when it runs again.
+
 [About service task execution](../explanation/service-task-execution.md)
 explains when a failure is saved even if the caller rolls back.
 
@@ -999,6 +1054,7 @@ are the following:
 | `PROCESS_RESUME_COMMAND` | `"process.resume"` | `process_instance` | The instance ID |
 | `PROCESS_RETRY_COMMAND` | `"process.retry"` | `process_instance` | The instance ID |
 | `PROCESS_TERMINATE_COMMAND` | `"process.terminate"` | `process_instance` | The instance ID |
+| `PROCESS_CANCEL_COMMAND` | `"process.cancel"` | `process_instance` | The instance ID |
 | `TASK_CLAIM_COMMAND` | `"task.claim"` | `task` | The task GUID |
 | `TASK_COMPLETE_COMMAND` | `"task.complete"` | `task` | The task GUID |
 | `TASK_UNCLAIM_COMMAND` | `"task.unclaim"` | `task` | The task GUID |
@@ -1025,22 +1081,22 @@ the workflow runtime:
 
 ## Enums
 
-`ProcessInstanceStatus` has the following values: `complete`, `error`,
-`not_started`, `running`, `suspended`, `terminated`, `user_input_required`,
-and `waiting`.
+`ProcessInstanceStatus` has the following values: `cancelled`, `cancelling`,
+`complete`, `error`, `not_started`, `running`, `suspended`, `terminated`,
+`user_input_required`, and `waiting`.
 
-The values fall into three groups. `complete`, `error`, and `terminated` are
-terminal: the instance doesn't advance on its own, although `error` instances
-can still be retried. `not_started`, `running`, `user_input_required`, and
-`waiting` are active. `suspended` is neither terminal nor active.
+The values fall into three groups. `cancelled`, `complete`, `error`, and
+`terminated` are terminal: the instance doesn't advance on its own, although
+`error` instances can still be retried. `cancelling`, `not_started`,
+`running`, `user_input_required`, and `waiting` are active. `suspended` is neither terminal nor active.
 `ProcessInstanceModel.has_terminal_status()` returns `True` when an instance is
 in a terminal status and `False` otherwise, including when `status` isn't set
 yet. `ProcessInstanceModel.active_statuses()` is a class method that returns
-the four active values as strings, in no guaranteed order, and can be passed
+the five active values as strings, in no guaranteed order, and can be passed
 directly to `ProcessInstanceModel.status.in_(...)`.
 
 `ProcessLifecycleEventType` covers events that concern the whole process
-instance. It has seven values:
+instance. It has nine values:
 
 - `process_instance_created`
 - `process_instance_suspended`
@@ -1049,6 +1105,8 @@ instance. It has seven values:
 - `process_instance_retried`
 - `process_instance_completed`
 - `process_instance_terminated`
+- `process_instance_cancel_requested`
+- `process_instance_cancelled`
 
 `TaskEventType` covers task and compensation-handler outcomes. Its values are
 `task_completed`, `task_failed`, `task_cancelled`, `compensation_started`,
@@ -1228,3 +1286,44 @@ Stale writes raise `DataStoreConflictError` (`InvalidStateError`). No values are
 included in these errors. Callers may commit the failed workflow state, then
 explicitly retry with `RetryProcessInstanceCommand`; retry reloads store inputs
 and revisions. Rollback undoes workflow and store changes together.
+
+## Task variable search
+
+Declare approved scalar values with `m8flow:searchVariable` inside BPMN
+`extensionElements`. The namespace is `https://m8flow.io/schema/bpmn/1.0`.
+Place a declaration on a process to make a process value searchable. Place it
+on a user task to bind a value in that specific runtime task's scope. Use
+`source` on a task declaration to give the local field a different name from
+its task-data key, such as a parallel iteration's input item.
+
+```xml
+<bpmn:extensionElements xmlns:m8flow="https://m8flow.io/schema/bpmn/1.0">
+  <m8flow:searchVariable name="amount" type="number" />
+</bpmn:extensionElements>
+```
+
+Supported types are `string`, `number`, `boolean`, and `date`. Dates accept
+ISO dates or offset timestamps and normalize to UTC. The query uses
+`api.task_variable_search.list_fields`, `validate_search_field`, `conditions`,
+`sort_value`, and `load_columns`. The host supplies tenant and candidate
+predicates. Pass the caller's authorized task identities to `list_fields` for
+discovery and pass authorized work items to `load_columns` for projection.
+Operators are `eq`, `neq`, and `in` for all types, `gt`, `gteq`, `lt`, and
+`lteq` for numbers and dates, and case-insensitive `like` and `not_like` for
+strings. An absent value satisfies no comparison.
+
+`configure_model` replaces the allowlist for a tenant/model across its versions.
+Pass BPMN XML with declarations linked to existing process and user-task IDs.
+Both `configure_model` and `configure_definition` raise `ValidationError` for
+malformed XML or XML containing a document type, including stored BPMN source.
+An empty model configuration disables model declarations. Configuration changes
+withdraw removed variables immediately. The writer indexes only task-local
+mapped values, including iteration items and values submitted to the declared
+task. Completion captures both scopes in the caller's workflow transaction.
+
+Call `backfill_page` inside a tenant-scoped transaction and persist its returned
+cursor after committing. An optional model and upper instance ID bound a run.
+An open item uses its saved workflow state. Historical backfill can use a
+persisted completed task's explicit local mappings. Completed process-scope
+values predating the projection can be missing because they lack a trustworthy
+completion-time snapshot.

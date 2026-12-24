@@ -170,14 +170,21 @@ a mapping from lane name to a list of user identifiers (username, email, or
 properties_json = {"lane_owners": {"Manager": ["manager1"], "Finance": ["finance1"]}}
 ```
 
-Import also adds each owner to the tenant's lane group for that lane, so later
-tasks in the same lane, from any definition in the tenant, reach them too.
-Owners that match no user in the tenant are skipped with a logged warning.
+Named owners receive this definition's tasks only. To give someone every task
+in a lane, add them to the tenant's lane group instead. Owners that match no
+user in the tenant are skipped with a logged warning.
 
 A script task in the BPMN can also set `lane_owners` at run time, as the
 `conditional-approval.bpmn` and `parallel_review_poc.bpmn` fixtures do. A
-`lane_owners` mapping in the task's data replaces the definition's mapping for
-that task.
+`lane_owners` mapping in the task's data replaces the definition's whole mapping
+for that task and later tasks of the same instance. To go back to the
+definition's owners, set `lane_owners = None` in a later script. An empty
+mapping, or one that leaves out a lane, gives that lane no named owners.
+
+Only the definition and its scripts can set `lane_owners`. The library ignores
+that key in task payloads, start data, facts, and process metadata. To let a
+form choose an owner, submit the choice under another name and have a script use
+it, for example `lane_owners = {"Manager": [approver]}`.
 
 A task with no lane goes to the user who started the instance. To send a
 lane's tasks to that user too, list the lane in `initiator_lanes`:
@@ -304,6 +311,17 @@ reach other instances and Signal Starts. Restrict runner access to trusted host
 code and validate the tenant before dispatch. Use one runner per tenant and
 commit the runner transaction. See [Publish signals](publish-signals.md) for
 external publication, idempotency, payloads, retries, and suspension behavior.
+
+If Signal Starts can invoke external Call Activities, supply the host's
+tenant-scoped `call_activity_resolver` to the delivery command. The resolver
+receives the same parent and tenant context as manual process initialization.
+Importing or reconciling signal definitions does not require resolving those
+external calls.
+
+Timer Starts likewise import without resolving external Call Activities. Pass
+that same tenant-aware resolver as `call_activity_resolver` to
+`api.run_due_scheduler_jobs` so the scheduled occurrence can initialize its
+parent workflow and resolve the called process.
 
 ## Correlated collaboration delivery
 

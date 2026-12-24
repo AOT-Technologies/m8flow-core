@@ -38,6 +38,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from m8flow_core.application import (
+    CancelProcessInstanceCommand,
     ClaimTaskCommand,
     CompleteTaskCommand,
     CorrelateMessageCommand,
@@ -110,8 +111,10 @@ from m8flow_core.models.process_instance_event import (
 )
 from m8flow_core.models.signals import SignalDeliveryModel, SignalPublicationModel
 from m8flow_core.services import conditional_starts as _conditional_starts
+from m8flow_core.services import task_search_api as task_variable_search
 from m8flow_core.services.authorization import (
     MESSAGE_CORRELATE_COMMAND,
+    PROCESS_CANCEL_COMMAND,
     PROCESS_DEFINITION_IMPORT_COMMAND,
     PROCESS_RESUME_COMMAND,
     PROCESS_RETRY_COMMAND,
@@ -164,6 +167,7 @@ from m8flow_core.services.manual_task_retries import (
     validate_manual_retry_bpmn,
 )
 from m8flow_core.services.message_model import validate_message_bpmn
+from m8flow_core.services.process_instance_cancellation import cancel_process_instance
 from m8flow_core.services.process_instance_reactivation import (
     resume_process_instance,
     retry_process_instance,
@@ -264,6 +268,7 @@ def run_signal_deliveries(
     tenant_id: str,
     limit: int = 100,
     now: datetime | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> list[SignalDeliveryModel]:
     with _session_scope(session_or_connection) as session:
         return _run_signal_deliveries(
@@ -271,6 +276,7 @@ def run_signal_deliveries(
             tenant_id=tenant_id,
             limit=limit,
             now=now,
+            call_activity_resolver=call_activity_resolver,
         )
 
 
@@ -351,6 +357,7 @@ def run_due_scheduler_jobs(
     limit: int = 100,
     worker_id: str = "inline",
     tenant_id: str | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> int:
     with _session_scope(session_or_connection) as session:
         return _run_due_scheduler_jobs(
@@ -359,6 +366,7 @@ def run_due_scheduler_jobs(
             limit=limit,
             worker_id=worker_id,
             tenant_id=tenant_id,
+            call_activity_resolver=call_activity_resolver,
         )
 
 
@@ -392,6 +400,7 @@ prune_process_model_fact_log = _in_session(
 
 
 __all__ = [
+    "task_variable_search",
     "DataStoreConflictError",
     "DataStoreExecutionError",
     "DEFAULT_MANUAL_RETRIES",
@@ -483,6 +492,7 @@ __all__ = [
     "PROCESS_START_COMMAND",
     "PROCESS_SUSPEND_COMMAND",
     "PROCESS_TERMINATE_COMMAND",
+    "PROCESS_CANCEL_COMMAND",
     "ProcessInstanceEventCategory",
     "ProcessLifecycleEventType",
     "ProcessInstanceStatus",
@@ -511,6 +521,7 @@ __all__ = [
     "TASK_RETRY_COMMAND",
     "TaskEventType",
     "TerminateProcessInstanceCommand",
+    "CancelProcessInstanceCommand",
     "UpsertProcessInstanceMetadataCommand",
     "ValidationError",
     "advance_process_instance_workflow",
@@ -551,5 +562,6 @@ __all__ = [
     "split_service_task_operation_id",
     "suspend_process_instance",
     "terminate_process_instance",
+    "cancel_process_instance",
     "upsert_process_instance_metadata",
 ]

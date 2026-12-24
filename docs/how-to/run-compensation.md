@@ -84,6 +84,40 @@ If a handler fails, commit the recovery point and retry as described below.
 The boundary waits across reload and retry. Keep one writer per process
 instance and deduplicate uncertain connector calls using the idempotency key.
 
+## Cancel a process instance
+
+`CancelProcessInstanceCommand` undoes an instance's completed work from
+outside the model, then ends it as `cancelled`. It needs the `process.cancel`
+permission and works on active instances; resume a `suspended` instance first:
+
+```python
+instance = api.execute_command(
+    session,
+    api.CancelProcessInstanceCommand(tenant_id, instance_id, user_id),
+)
+```
+
+Cancel stops the main flow and closes its open work items. It then runs the
+handlers of every completed, uncompensated activity, in the root scope and in
+subprocesses that are still running, newest completion first. Each
+handler reads the data its activity had when it completed, plus any other
+variables that the scope's open tokens hold at the moment of cancel. If a
+variable changed after the activity completed, the handler gets the activity's
+value. A run that a BPMN throw already started finishes first.
+
+- Without handlers to run, the instance is `cancelled` at once.
+- With only automatic handlers, it is `cancelled` when the command returns.
+- A human or timer handler keeps it `cancelling` until the handler finishes.
+  Complete human handlers as described below.
+- A failing handler puts it in `error`. Commit the recovery point and retry, as
+  described under [Inspect progress and retry a failure](#inspect-progress-and-retry-a-failure);
+  the retried undo still ends `cancelled`.
+
+`cancelled` is terminal: it can't be resumed, retried, suspended, or terminated,
+and cancelling it again changes nothing. Terminate stays a hard stop: terminating
+an active instance, including a `cancelling` one, runs no further handlers.
+`ErrorProcessInstanceCommand` refuses an instance that is being cancelled.
+
 ## Complete human handlers
 
 Human handlers appear in `GetPendingTasksQuery`. Claim and complete them using

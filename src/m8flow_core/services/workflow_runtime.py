@@ -13,16 +13,13 @@ import math
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn, cast
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from defusedxml import ElementTree
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.specs.control import StartEventSplit
 from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
     ConditionalEventDefinition,
-)
-from SpiffWorkflow.bpmn.specs.event_definitions.item_aware_event import (
-    ErrorEventDefinition,
 )
 from SpiffWorkflow.bpmn.specs.event_definitions.multiple import MultipleEventDefinition
 from SpiffWorkflow.bpmn.specs.event_definitions.simple import NoneEventDefinition
@@ -32,7 +29,6 @@ from SpiffWorkflow.bpmn.specs.event_definitions.timer import (
     TimeDateEventDefinition,
     TimerEventDefinition,
 )
-from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import BoundaryEvent
 from SpiffWorkflow.bpmn.specs.mixins.events.start_event import StartEvent
 from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
@@ -41,7 +37,7 @@ from SpiffWorkflow.task import Task
 from SpiffWorkflow.util.task import TaskFilter, TaskState
 from sqlalchemy import delete, exists, select
 from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from m8flow_core.errors import (
     CompensationExecutionError,
@@ -107,11 +103,18 @@ from m8flow_core.services.compensation_runtime import (
     runtime_tasks,
 )
 from m8flow_core.services.data_stores import has_data_stores, refresh_data_store_task
+from m8flow_core.services.error_escalation_runtime import (
+    ERROR_DETAILS_KEY,
+    clear_own_error_details,
+    record_error_details,
+    throw_error_from_task_code,
+)
 from m8flow_core.services.event_subprocess_runtime import (
     advance_event_subprocesses,
     pending_timer,
 )
 from m8flow_core.services.lane_assignment import (
+    LANE_OWNERS_KEY,
     assign_work_item_potential_owners,
 )
 from m8flow_core.services.manual_task_retries import (
@@ -163,6 +166,7 @@ from m8flow_core.services.workflow_engine import (
 from m8flow_core.services.workflow_engine import (
     _coerce_xml_bytes as _coerce_xml_bytes,
 )
+from m8flow_core.services.workflow_engine import _MetadataBpmnParser
 from m8flow_core.services.workflow_engine import (
     _restore_workflow as _restore_workflow,
 )
@@ -179,6 +183,10 @@ from m8flow_core.services.workflow_engine import (
 )
 from m8flow_core.services.workflow_engine import (
     _service_task_execution_context as _service_task_execution_context,
+)
+from m8flow_core.services.workflow_state import (
+    _lock_searchable_instance,
+    _sync_searchable_variables,
 )
 from m8flow_core.services.workflow_state import (
     _persist_workflow_recovery_state as _persist_workflow_recovery_state,
@@ -400,6 +408,7 @@ def _initialize_process_instance_from_timer_start_definition(
     timer_start_task_spec_name: str,
     bpmn_process_id: str | None = None,
     started_at: datetime | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> ProcessInstanceModel:
     ensure_user_belongs_to_tenant(
         session,
@@ -422,6 +431,7 @@ def _initialize_process_instance_from_timer_start_definition(
                 started_at=started_at,
                 start_event_id=timer_start_task_spec_name,
                 timer_start=True,
+                call_activity_resolver=call_activity_resolver,
             )
     process_model_identifier = process_definition.process_model_identifier or str(
         process_definition.id
@@ -451,6 +461,13 @@ def _initialize_process_instance_from_timer_start_definition(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
             process_definition_id=process_definition.id,
+        ),
+        call_activity_resolver=call_activity_resolver,
+        call_activity_context=CallActivityContext(
+            tenant_id=tenant_id,
+            called_element="",
+            parent_process_instance_id=process_instance.id,
+            parent_process_definition_id=process_definition.id,
         ),
     )
     workflow._m8f_timer_start_occurrence_task_spec_name = (  # type: ignore[attr-defined]
@@ -886,7 +903,9 @@ def _select_conditional_start(
     workflow: BpmnWorkflow, start_event_id: str, data: Mapping[str, Any]
 ) -> Task:
     """Seed the condition's facts and cancel every other start event."""
-    workflow.task_tree.set_data(**dict(data))
+    workflow.task_tree.set_data(
+        **{name: value for name, value in data.items() if name != LANE_OWNERS_KEY}
+    )
     chosen = None
     for task in _top_start_tasks(workflow):
         if task.task_spec.name == start_event_id:
@@ -1073,12 +1092,7 @@ def advance_process_instance_workflow(
     if in_iteration(completed_task):
         # A loop iteration's submission stays on that iteration. It leaves only
         # through the loop's output mapping, never as process metadata.
-        completed_task.set_data(
-            **{
-                str(key): _coerce_metadata_value(str(value))
-                for key, value in (task_payload or {}).items()
-            }
-        )
+        completed_task.set_data(**_submitted_values(task_payload or {}))
     else:
         _persist_task_payload(
             session,
@@ -1096,6 +1110,8 @@ def advance_process_instance_workflow(
                 process_instance_id=process_instance_id,
             ),
         )
+    searchable = _lock_searchable_instance(session, process_instance)
+    completed_task_values = dict(completed_task.data) if searchable else {}
     try:
         completed_task.complete()
     except (DataStoreConflictError, DataStoreExecutionError):
@@ -1108,6 +1124,35 @@ def advance_process_instance_workflow(
             failed_task_guid=str(completed_task.id),
         )
         raise
+    except WorkflowTaskException as exc:
+        # An undo task's own script failed: keep a recovery point to retry from,
+        # as for the automatic undo steps.
+        comp = coordinator(workflow)
+        failure = comp.fail_task(completed_task, exc) if comp is not None else None
+        if failure is None:
+            raise
+        _transition_process_instance_to_error_for_failed_workflow_task(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            failed_task_guid=str(completed_task.id),
+        )
+        failure.compensation_recovery_flushed = True
+        raise failure from exc
+    from m8flow_core.services.task_variable_search import snapshot_completion
+
+    if searchable:
+        snapshot_completion(
+            session,
+            process_instance,
+            workflow,
+            completed_task,
+            {**completed_task_values, **completed_task.data},
+            set(task_payload or {}),
+        )
+
     try:
         _run_workflow_with_service_task_failure_handling(
             session,
@@ -1781,10 +1826,16 @@ def _run_workflow_with_service_task_failure_handling(
             workflow, "_m8f_manual_retry_limits_by_scope", {}
         )
         if comp := coordinator(workflow):
-            comp.run(
-                retry_limits=retry_limits,
-                checkpoint_factory=_serialize_task_retry_checkpoint,
-            )
+            try:
+                comp.run(
+                    retry_limits=retry_limits,
+                    checkpoint_factory=_serialize_task_retry_checkpoint,
+                )
+            except Exception as exc:
+                # Import rejects error catchers in these models: this only keeps
+                # the details of the failure.
+                _throw_bpmn_error_from_task_code(workflow, exc)
+                raise
         else:
             _run_all_catching_bpmn_errors(
                 workflow,
@@ -1862,7 +1913,7 @@ def _run_all_catching_bpmn_errors(
     """Run the workflow, handing BPMN errors raised by task code to a catcher.
 
     A script's ``BpmnError`` or a connector's coded ``ServiceTaskExecutionError``
-    goes to the nearest waiting error boundary that matches its code.
+    goes to the nearest error boundary or event subprocess that matches its code.
     Any other failure, or one with no catcher, propagates unchanged.
     """
     original_run_next = workflow.run_next
@@ -1888,6 +1939,7 @@ def _run_all_catching_bpmn_errors(
             # checkpoint from its earlier failure. Drop it before serializing
             # the next pre-run image to prevent recursive snapshot growth.
             task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+            clear_own_error_details(task)
         scoped_limits = (
             retry_limits_by_scope.get(task.workflow.spec.name)
             if task is not None and retry_limits_by_scope is not None
@@ -1937,37 +1989,41 @@ def _run_all_catching_bpmn_errors(
 
 
 def _throw_bpmn_error_from_task_code(workflow: BpmnWorkflow, exc: Exception) -> bool:
-    """Deliver ``exc`` to a matching error catcher; True when one caught it."""
-    # Spiff wraps a script's exception without keeping it, raising the wrapper
-    # while handling it, so the script's own exception is the wrapper's context.
-    cause = exc.__context__ if isinstance(exc, WorkflowTaskException) else exc
-    if isinstance(cause, BpmnError):
-        code, message = cause.code, cause.message
-    elif isinstance(cause, ServiceTaskExecutionError) and cause.error_code:
-        code, message = cause.error_code, str(cause)
-    else:
-        return False
+    """Deliver ``exc`` to a matching error catcher; True when one caught it.
+
+    Uncaught, its details stay on the failed task, whichever run it failed in.
+    """
     failed = _failed_task(workflow, exc)
     if failed is None:
         return False
-    catcher = _nearest_error_catcher(failed, code)
-    if catcher is None:
-        return False
-    failed.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
-    # Spiff marked the task ERROR. Put it back to running so the interrupting
-    # boundary cancels it, as it would any activity it interrupts.
-    failed._set_state(TaskState.STARTED)
-    definition = catcher.task_spec.event_definition
-    catcher.task_spec.catch(
-        catcher, BpmnEvent(definition, payload={"code": code, "message": message})
-    )
-    catcher.task_spec._update(catcher)
-    # The error interrupts now: run the boundary so the activity is cancelled
-    # before any other ready task in it (another loop instance, a parallel
-    # path in a sub-process) gets to run.
-    if catcher.task_spec.cancel_activity and catcher.state == TaskState.READY:
-        catcher.run()
-    return True
+    # Spiff wraps a script's exception without keeping it, raising the wrapper
+    # while handling it, so the script's own exception is the wrapper's context.
+    cause = exc.__context__ if isinstance(exc, WorkflowTaskException) else exc
+    code: str | None = None
+    message: str | None
+    response_body = None
+    is_bpmn_error = False
+    if isinstance(cause, BpmnError):
+        code, message, is_bpmn_error = cause.code, cause.message, True
+    elif isinstance(cause, ServiceTaskExecutionError):
+        code, message = cause.error_code, str(cause)
+        response_body, is_bpmn_error = cause.response_body, bool(code)
+    elif isinstance(exc, WorkflowTaskException):
+        message = str(exc).strip()
+    else:
+        # The text of any other exception may carry internals such as SQL.
+        message = type(exc).__name__
+    if is_bpmn_error and throw_error_from_task_code(
+        failed, code=code, message=message, response_body=response_body
+    ):
+        failed.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+        return True
+    # An uncaught error end event has recorded its own.
+    if ERROR_DETAILS_KEY not in failed.internal_data:
+        record_error_details(
+            failed, code=code, message=message, response_body=response_body
+        )
+    return False
 
 
 def _failed_task(workflow: BpmnWorkflow, exc: Exception) -> Any:
@@ -1984,37 +2040,6 @@ def _failed_task(workflow: BpmnWorkflow, exc: Exception) -> Any:
         for task in scope.get_tasks(state=TaskState.ERROR)
     }
     return next(iter(errored.values())) if len(errored) == 1 else None
-
-
-def _nearest_error_catcher(failed: Any, code: str) -> Any:
-    """The waiting error boundary closest to ``failed``.
-
-    Walks up from the failed task through its ancestors, and on through the
-    activity hosting each sub-process, so only a boundary attached to the
-    failing activity, or to an activity it runs inside (a sub-process or a
-    multi-instance activity), can catch. A boundary on a parallel sibling is
-    never on that path. Matches on the error code; a catcher with no code
-    catches every error. Error event subprocesses are not covered here.
-    """
-    task = failed
-    while task is not None:
-        # Spiff puts an activity and its boundary events under one split task.
-        for sibling in task.parent.children if task.parent else ():
-            definition = getattr(sibling.task_spec, "event_definition", None)
-            if (
-                isinstance(sibling.task_spec, BoundaryEvent)
-                and sibling.state == TaskState.WAITING
-                and isinstance(definition, ErrorEventDefinition)
-                and definition.code in (None, code)
-            ):
-                return sibling
-        if task.parent is None and task.workflow.parent_task_id is not None:
-            task = task.workflow.top_workflow.get_task_from_id(
-                task.workflow.parent_task_id
-            )
-        else:
-            task = task.parent
-    return None
 
 
 def _persist_workflow_task_failure_state_in_independent_session(
@@ -2135,6 +2160,7 @@ def _transition_process_instance_to_error_for_failed_workflow_task(
         process_instance_id=process_instance.id,
         user_id=None,
         errored_at=occurred_at,
+        execution_failed=True,
     )
     session.flush()
 
@@ -2333,10 +2359,7 @@ def _require_start_condition(
         conditions.append((definitions[0].findtext(f"{BPMN}condition") or "").strip())
     if not conditions:
         return
-    data = {
-        key: _coerce_metadata_value(str(value))
-        for key, value in (submission_metadata or {}).items()
-    }
+    data = _submitted_values(submission_metadata or {})
     environment = _script_environment()
     holds = False
     # Every condition is evaluated, so a broken one is reported even when
@@ -2367,6 +2390,7 @@ def _persist_workflow_state(
 ) -> None:
     from m8flow_core.services.signal_registry import sync_instance_signals
 
+    searchable = _lock_searchable_instance(session, process_instance)
     sync_instance_signals(session, process_instance, workflow, occurred_at)
     sync_instance_messages(session, process_instance, workflow)
     if process_instance.collaboration_correlation_key is not None:
@@ -2396,6 +2420,8 @@ def _persist_workflow_state(
         serialized_workflow=serialized_workflow,
         occurred_at=occurred_at,
     )
+    if searchable:
+        _sync_searchable_variables(session, process_instance, workflow)
     _sync_intermediate_timer_scheduler_job(
         session,
         process_instance=process_instance,
@@ -3197,6 +3223,11 @@ def _upsert_task_model_from_payload(
         )
         task_model.process_instance_id = process_instance.id
         task_model.task_definition_id = task_definition.id
+        # Every save visits every task: one that had already ended keeps its time.
+        if not task_is_terminal:
+            task_model.ended_at = None
+        elif task_model.state != task_state_name or task_model.ended_at is None:
+            task_model.ended_at = occurred_at
         task_model.state = task_state_name
         task_model.properties_json = properties_json
         task_model.json_data_hash = json_data_hash
@@ -3205,7 +3236,6 @@ def _upsert_task_model_from_payload(
         task_model.started_at = (
             occurred_at if task_model.started_at is None else task_model.started_at
         )
-        task_model.ended_at = occurred_at if task_is_terminal else None
 
     session.flush()
     return task_model
@@ -3274,12 +3304,173 @@ def refresh_resumed_instance_runtime(
     )
 
 
+def cancel_process_instance_workflow(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance: ProcessInstanceModel,
+    occurred_at: datetime,
+) -> None:
+    """Stop the main flow and run the undo handlers of its completed work.
+
+    The instance stays ``cancelling`` while handlers wait for people or timers,
+    and becomes ``cancelled`` once every handler finishes. A handler failure
+    puts it in ``error`` with the recovery point flushed, like any other
+    compensation failure; a retry resumes the undo and still ends ``cancelled``.
+    """
+    workflow = _restore_workflow(
+        process_instance.workflow_state_json or "",
+        data_store_session=session,
+        service_task_context=_service_task_execution_context(
+            tenant_id=tenant_id,
+            process_instance_id=process_instance.id,
+            process_definition_id=process_instance.bpmn_process_definition_id,
+        ),
+    )
+    comp = coordinator(workflow)
+    if comp is None:
+        raise InvalidStateError("Compensation snapshot is missing its journal")
+    comp.cancel_instance(
+        str(uuid5(NAMESPACE_URL, f"m8flow:cancel:{process_instance.id}"))
+    )
+    process_instance.status = ProcessInstanceStatus.cancelling.value
+    try:
+        _run_workflow_with_service_task_failure_handling(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+        )
+    except WorkflowTaskException as exc:
+        _transition_failed_workflow_task_if_needed(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            workflow=workflow,
+            occurred_at=occurred_at,
+            exc=exc,
+        )
+        raise
+    _persist_workflow_state(
+        session, process_instance, workflow, occurred_at=occurred_at
+    )
+    _sync_inactive_work_items(
+        session,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+    )
+    _materialize_ready_manual_tasks(
+        session,
+        process_instance=process_instance,
+        workflow=workflow,
+        occurred_at=occurred_at,
+    )
+    _update_process_instance_status_from_workflow(
+        process_instance, workflow, occurred_at=occurred_at
+    )
+
+
+def close_open_work_items(
+    session: Session,
+    process_instance: ProcessInstanceModel,
+    *,
+    state: Any,
+    occurred_at: datetime,
+) -> None:
+    """Close the instance's open work items, found by query.
+
+    ``process_instance.work_items`` can be stale: items created after it was
+    loaded in the same session are missing from it.
+    """
+    from m8flow_core.services.work_items import close_work_item
+
+    for work_item in session.scalars(
+        select(WorkItemModel).where(
+            WorkItemModel.m8f_tenant_id == process_instance.m8f_tenant_id,
+            WorkItemModel.process_instance_id == process_instance.id,
+            WorkItemModel.completed.is_(False),
+        )
+    ):
+        close_work_item(work_item, state=state, occurred_at=occurred_at)
+
+
+def finish_cancelled_process_instance(
+    session: Session,
+    process_instance: ProcessInstanceModel,
+    *,
+    occurred_at: datetime,
+) -> None:
+    """Close a cancelled instance's remaining runtime state and record the event.
+
+    Task rows keep the states the runtime gave them (completed or cancelled);
+    only work items that are somehow still open are closed here.
+    """
+    from m8flow_core.services.message_registry import retire_instance_messages
+    from m8flow_core.services.signal_registry import retire_instance_signals
+    from m8flow_core.services.work_items import WorkItemState
+
+    process_instance.status = ProcessInstanceStatus.cancelled.value
+    process_instance.ended_at = occurred_at
+    process_instance.updated_at = occurred_at
+    if process_instance.bpmn_process is not None:
+        process_instance.bpmn_process.ended_at = occurred_at
+    retire_instance_messages(session, process_instance)
+    retire_instance_signals(session, process_instance)
+    _archive_completed_workflow_runtime_state(process_instance, occurred_at=occurred_at)
+    close_open_work_items(
+        session,
+        process_instance,
+        state=WorkItemState.CANCELLED,
+        occurred_at=occurred_at,
+    )
+    record_process_instance_event(
+        session,
+        tenant_id=process_instance.m8f_tenant_id,
+        process_instance_id=process_instance.id,
+        event_type=ProcessLifecycleEventType.process_instance_cancelled,
+        occurred_at=occurred_at,
+        # Who cancelled, not who or what finished the last undo step.
+        user_id=session.scalar(
+            select(ProcessInstanceEventModel.user_id)
+            .where(
+                ProcessInstanceEventModel.m8f_tenant_id
+                == process_instance.m8f_tenant_id,
+                ProcessInstanceEventModel.process_instance_id == process_instance.id,
+                ProcessInstanceEventModel.event_type
+                == ProcessLifecycleEventType.process_instance_cancel_requested.value,
+            )
+            .order_by(ProcessInstanceEventModel.id.desc())
+            .limit(1)
+        ),
+    )
+
+
 def _update_process_instance_status_from_workflow(
     process_instance: ProcessInstanceModel,
     workflow: BpmnWorkflow,
     *,
     occurred_at: datetime,
 ) -> None:
+    comp = coordinator(workflow)
+    if comp is not None and comp.cancel_run is not None:
+        if process_instance.status == ProcessInstanceStatus.cancelled.value:
+            return
+        if not comp.pending:
+            session = object_session(process_instance)
+            if session is None:
+                raise InvalidStateError("Process instance is not attached to a session")
+            finish_cancelled_process_instance(
+                session, process_instance, occurred_at=occurred_at
+            )
+            return
+        process_instance.status = ProcessInstanceStatus.cancelling.value
+        process_instance.ended_at = None
+        process_instance.updated_at = occurred_at
+        process_instance.task_updated_at = occurred_at
+        return
+
     if runtime_completed(workflow):
         process_instance.status = ProcessInstanceStatus.complete.value
         process_instance.ended_at = occurred_at
@@ -3434,7 +3625,7 @@ def _collect_timer_start_payloads_for_definition(
 
     collaboration = process_definition.collaboration_metadata
     if collaboration is not None:
-        parser = _RuntimeSpiffBpmnParser(validator=None)
+        parser = _MetadataBpmnParser(validator=None)
         parser.add_bpmn_str(
             collaboration_parser_source(_coerce_xml_bytes(source_bpmn_xml))
         )
@@ -3450,9 +3641,11 @@ def _collect_timer_start_payloads_for_definition(
                 continue
             workflow = BpmnWorkflow(
                 spec,
-                parser.get_subprocess_specs(
-                    process_id, require_call_activity_specs=False
-                ),
+                {
+                    name: child
+                    for name, child in parser.get_subprocess_specs(process_id).items()
+                    if child is not None
+                },
             )
             _validate_timer_start_events(workflow)
             _prime_collaboration_start_events(workflow)
@@ -3466,6 +3659,7 @@ def _collect_timer_start_payloads_for_definition(
         bpmn_xml=source_bpmn_xml,
         dmn_xml=process_definition.source_dmn_xml,
         bpmn_process_id=None,
+        resolve_call_activities=False,
     )
     # Inspect top-level timer starts without executing any start path. This
     # avoids consuming a plain start or running due-start side effects such as
@@ -3808,6 +4002,7 @@ def _apply_metadata_to_workflow(
         return
     workflow.data.update(metadata)
     workflow.task_tree.data.update(metadata)
+    _forget_search_writes(workflow, metadata)
 
 
 def _apply_metadata_to_task(
@@ -3819,6 +4014,15 @@ def _apply_metadata_to_task(
         return
     workflow.data.update(metadata)
     task.set_data(**metadata)
+    _forget_search_writes(workflow, metadata)
+
+
+def _forget_search_writes(workflow: BpmnWorkflow, metadata: Mapping[str, Any]) -> None:
+    from m8flow_core.services.task_variable_search import PROCESS_WRITES
+
+    written = workflow.data.get(PROCESS_WRITES, {})
+    for name in metadata.keys() & written.keys():
+        del written[name]
 
 
 def _load_process_instance_metadata_payload(
@@ -3827,14 +4031,26 @@ def _load_process_instance_metadata_payload(
     tenant_id: str,
     process_instance_id: int,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {}
-    for row in get_process_instance_metadata(
+    rows = get_process_instance_metadata(
         session,
         tenant_id=tenant_id,
         process_instance_id=process_instance_id,
-    ):
-        payload[row.key] = _coerce_metadata_value(row.value)
-    return payload
+    )
+    return _submitted_values({row.key: row.value for row in rows})
+
+
+def _submitted_values(values: Mapping[str, object]) -> dict[str, Any]:
+    """Decode submitted values, leaving out ``lane_owners``.
+
+    That key decides who may work on later tasks, so only the definition and the
+    process's own scripts may set it. It is dropped rather than refused because
+    a form can send back every value it was shown.
+    """
+    return {
+        str(key): _coerce_metadata_value(str(value))
+        for key, value in values.items()
+        if key != LANE_OWNERS_KEY
+    }
 
 
 def _coerce_metadata_value(value: str) -> Any:
@@ -3878,24 +4094,30 @@ def _load_process_instance(
 
     lock_collaboration_instance(session, process_instance)
     lock_event_instance(session, process_instance)
-    if process_instance.workflow_state_json is not None:
-        payload = json.loads(process_instance.workflow_state_json)
-        if "m8f_compensation" not in payload and process_instance.bpmn_version_id:
-            version = session.scalar(
-                select(ProcessModelBpmnVersionModel).where(
-                    ProcessModelBpmnVersionModel.id == process_instance.bpmn_version_id,
-                    ProcessModelBpmnVersionModel.m8f_tenant_id == tenant_id,
-                )
-            )
-            if (
-                version
-                and "compensateEventDefinition" in version.bpmn_xml_file_contents
-            ):
-                raise InvalidStateError(
-                    "Legacy compensation state has no completion journal; start a "
-                    "new instance"
-                )
+    reject_legacy_compensation_state(session, process_instance)
     return process_instance
+
+
+def reject_legacy_compensation_state(
+    session: Session, process_instance: ProcessInstanceModel
+) -> None:
+    """Refuse state whose model has undo steps but no journal of what to undo."""
+    if process_instance.workflow_state_json is None:
+        return
+    payload = json.loads(process_instance.workflow_state_json)
+    if "m8f_compensation" in payload or not process_instance.bpmn_version_id:
+        return
+    version = session.scalar(
+        select(ProcessModelBpmnVersionModel).where(
+            ProcessModelBpmnVersionModel.id == process_instance.bpmn_version_id,
+            ProcessModelBpmnVersionModel.m8f_tenant_id
+            == process_instance.m8f_tenant_id,
+        )
+    )
+    if version and "compensateEventDefinition" in version.bpmn_xml_file_contents:
+        raise InvalidStateError(
+            "Legacy compensation state has no completion journal; start a new instance"
+        )
 
 
 def _resolve_timestamp(timestamp: datetime | None) -> datetime:

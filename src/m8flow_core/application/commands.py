@@ -44,6 +44,7 @@ class RunSignalDeliveriesCommand:
     tenant_id: str
     limit: int = 100
     now: datetime | None = None
+    call_activity_resolver: CallActivityResolver | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +192,7 @@ class RetryProcessInstanceCommand:
     process_instance_id: int
     user_id: int
     retried_at: datetime | None = None
+    compensation_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,3 +221,11 @@ class TerminateProcessInstanceCommand:
     process_instance_id: int
     user_id: int
     terminated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CancelProcessInstanceCommand:
+    tenant_id: str
+    process_instance_id: int
+    user_id: int
+    cancelled_at: datetime | None = None
