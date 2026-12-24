@@ -224,17 +224,20 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
 
 
 @pytest.mark.parametrize(
-    ("added_by", "allowed"),
+    ("added_by", "directory_managed", "allowed"),
     [
-        (WorkItemUserAddedBy.lane_owner, True),
+        (WorkItemUserAddedBy.lane_owner, False, True),
         # A leftover row of someone who has left the lane group.
-        (WorkItemUserAddedBy.lane_assignment, False),
+        (WorkItemUserAddedBy.lane_assignment, False, False),
+        # Directory-managed lanes ignore named owners, as view and complete do.
+        (WorkItemUserAddedBy.lane_owner, True, False),
     ],
 )
 def test_reassigning_to_a_named_lane_owner_needs_no_cross_group_permission(
-    session, added_by: WorkItemUserAddedBy, allowed: bool
+    session, added_by: WorkItemUserAddedBy, directory_managed: bool, allowed: bool
 ) -> None:
     tenant, _, _, item, ids = _seed_assignment_queue(session)
+    tenant.directory_managed_lanes = directory_managed
     session.add(
         WorkItemUserModel(
             m8f_tenant_id=tenant.id,

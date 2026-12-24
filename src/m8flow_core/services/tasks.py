@@ -257,14 +257,21 @@ def _is_lane_member(session: Session, item: WorkItemModel, user_id: int) -> bool
 
 
 def _is_named_lane_owner(session: Session, item: WorkItemModel, user_id: int) -> bool:
-    """A named lane owner is eligible for this task without being in the group."""
+    """A named lane owner is eligible for this task without being in the group.
+
+    Follows the same rule as ``task_candidate_condition``, so reassignment never
+    treats as inside the lane someone who then cannot see or complete the task.
+    """
     return bool(
         session.scalar(
             select(
                 exists().where(
-                    WorkItemUserModel.work_item_id == item.id,
+                    WorkItemModel.id == item.id,
+                    WorkItemUserModel.work_item_id == WorkItemModel.id,
+                    WorkItemUserModel.m8f_tenant_id == WorkItemModel.m8f_tenant_id,
                     WorkItemUserModel.user_id == user_id,
                     WorkItemUserModel.added_by == WorkItemUserAddedBy.lane_owner,
+                    _direct_candidates_apply(),
                 )
             )
         )
@@ -584,6 +591,21 @@ def _lane_member_condition(user_id: int | None) -> ColumnElement[bool]:
     return exists().where(*conditions)
 
 
+def _direct_candidates_apply() -> ColumnElement[bool]:
+    """Whether direct candidate rows count for a WorkItemModel.
+
+    Directory-managed tenants use authoritative lane membership, except that
+    direct (fallback) candidates count while the lane has no current member.
+    """
+    return or_(
+        ~exists().where(
+            M8flowTenantModel.id == WorkItemModel.m8f_tenant_id,
+            M8flowTenantModel.directory_managed_lanes.is_(True),
+        ),
+        ~_lane_member_condition(None),
+    )
+
+
 def task_candidate_condition(user_id: int) -> ColumnElement[bool]:
     """SQL condition for current assignment eligibility on a WorkItemModel."""
     current_member = _lane_member_condition(user_id)
@@ -594,22 +616,17 @@ def task_candidate_condition(user_id: int) -> ColumnElement[bool]:
     )
     # Standalone embedders may persist direct, legacy assignments on lane tasks,
     # and named lane owners own a task without joining its group.
-    # Directory-managed tenants use authoritative lane membership, except that
-    # direct (fallback) candidates count while the lane has no current member.
-    standalone_direct = exists().where(
-        WorkItemUserModel.work_item_id == WorkItemModel.id,
-        WorkItemUserModel.m8f_tenant_id == WorkItemModel.m8f_tenant_id,
-        WorkItemUserModel.user_id == user_id,
-        or_(
-            WorkItemUserModel.added_by.is_(None),
-            WorkItemUserModel.added_by != WorkItemUserAddedBy.lane_assignment,
-        ),
-    ) & or_(
-        ~exists().where(
-            M8flowTenantModel.id == WorkItemModel.m8f_tenant_id,
-            M8flowTenantModel.directory_managed_lanes.is_(True),
-        ),
-        ~_lane_member_condition(None),
+    standalone_direct = (
+        exists().where(
+            WorkItemUserModel.work_item_id == WorkItemModel.id,
+            WorkItemUserModel.m8f_tenant_id == WorkItemModel.m8f_tenant_id,
+            WorkItemUserModel.user_id == user_id,
+            or_(
+                WorkItemUserModel.added_by.is_(None),
+                WorkItemUserModel.added_by != WorkItemUserAddedBy.lane_assignment,
+            ),
+        )
+        & _direct_candidates_apply()
     )
     owner = WorkItemModel.actual_owner_id == user_id
     return or_(
