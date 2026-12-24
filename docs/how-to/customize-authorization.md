@@ -20,7 +20,7 @@ command keys:
 |---|---|
 | `user` | `process.start`, `task.claim`, `task.complete` |
 | `manager` | `task.claim`, `task.complete` |
-| `admin` | `process_definition.import`, `process.start`, `task.claim`, `task.complete`, `process.suspend`, `process.resume`, `process.retry`, `process.terminate` |
+| `admin` | `process_definition.import`, `process.start`, `task.claim`, `task.complete`, `process.suspend`, `process.resume`, `process.retry`, `process.terminate`, `process.cancel` |
 
 To give users a role, call `ensure_v1_role` in your own transaction:
 

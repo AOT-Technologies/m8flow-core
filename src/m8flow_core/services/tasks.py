@@ -212,7 +212,17 @@ def _authorize_assignee(
             )
         )
     )
-    if not in_group:
+    # A named lane owner is eligible for this task without being in the group.
+    named_owner = session.scalar(
+        select(
+            exists().where(
+                WorkItemUserModel.work_item_id == item.id,
+                WorkItemUserModel.user_id == assignee_id,
+                WorkItemUserModel.added_by == WorkItemUserAddedBy.lane_owner,
+            )
+        )
+    )
+    if not in_group and not named_owner:
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
 
 
@@ -236,6 +246,12 @@ def _authorize_task(
 def _compare_and_update(
     session: Session, item: WorkItemModel, **values: object
 ) -> None:
+    from m8flow_core.services.signal_registry import lock_process_instance
+
+    if item.process_instance is not None:
+        # Every task write also updates the instance. Lock it before the task,
+        # as cancel and terminate do, or the two can deadlock.
+        lock_process_instance(session, item.process_instance)
     result = session.execute(
         update(WorkItemModel)
         .where(

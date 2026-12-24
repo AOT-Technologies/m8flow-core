@@ -38,6 +38,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from m8flow_core.application import (
+    CancelProcessInstanceCommand,
     ClaimTaskCommand,
     CompleteTaskCommand,
     CorrelateMessageCommand,
@@ -114,6 +115,7 @@ from m8flow_core.services import conditional_starts as _conditional_starts
 from m8flow_core.services import task_search_api as task_variable_search
 from m8flow_core.services.authorization import (
     MESSAGE_CORRELATE_COMMAND,
+    PROCESS_CANCEL_COMMAND,
     PROCESS_DEFINITION_IMPORT_COMMAND,
     PROCESS_RESUME_COMMAND,
     PROCESS_RETRY_COMMAND,
@@ -174,6 +176,7 @@ from m8flow_core.services.manual_task_retries import (
     validate_manual_retry_bpmn,
 )
 from m8flow_core.services.message_model import validate_message_bpmn
+from m8flow_core.services.process_instance_cancellation import cancel_process_instance
 from m8flow_core.services.process_instance_reactivation import (
     resume_process_instance,
     retry_process_instance,
@@ -501,6 +504,7 @@ __all__ = [
     "PROCESS_START_COMMAND",
     "PROCESS_SUSPEND_COMMAND",
     "PROCESS_TERMINATE_COMMAND",
+    "PROCESS_CANCEL_COMMAND",
     "ProcessInstanceEventCategory",
     "ProcessLifecycleEventType",
     "ProcessInstanceStatus",
@@ -529,6 +533,7 @@ __all__ = [
     "TASK_RETRY_COMMAND",
     "TaskEventType",
     "TerminateProcessInstanceCommand",
+    "CancelProcessInstanceCommand",
     "UpsertProcessInstanceMetadataCommand",
     "ValidationError",
     "advance_process_instance_workflow",
@@ -569,5 +574,6 @@ __all__ = [
     "split_service_task_operation_id",
     "suspend_process_instance",
     "terminate_process_instance",
+    "cancel_process_instance",
     "upsert_process_instance_metadata",
 ]

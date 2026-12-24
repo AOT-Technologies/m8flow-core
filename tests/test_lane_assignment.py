@@ -21,7 +21,7 @@ from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserAddedBy, WorkItemUserModel
-from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
+from m8flow_core.services.authorization import ROLE_ADMIN, ROLE_USER, ensure_v1_role
 from m8flow_core.services.lane_assignment import lane_group_identifier
 
 TENANT_A = "tenant-lanes-a"
@@ -36,15 +36,18 @@ def _bpmn(
     *,
     process_id: str = "Process_lanes",
     script: str | None = None,
+    later_script: str | None = None,
     extra_lanes: tuple[str, ...] = (),
 ) -> str:
-    """Build start -> [script] -> user task -> end, with the task in ``lane``.
+    """Build start -> [scripts] -> user task -> end, with the task in ``lane``.
 
     ``lane=None`` puts the task outside any lane; ``lane=""`` puts it in a
     lane element without a ``name`` attribute.
     """
     script_xml = ""
     first_target = "Task_work"
+    later_target = "Task_work" if later_script is None else "Task_later"
+    incoming = "Flow_script" if script is not None else "Flow_start"
     if script is not None:
         first_target = "Task_script"
         script_xml = f"""
@@ -54,7 +57,17 @@ def _bpmn(
       <bpmn:script>{script}</bpmn:script>
     </bpmn:scriptTask>
     <bpmn:sequenceFlow id="Flow_script"
-      sourceRef="Task_script" targetRef="Task_work" />"""
+      sourceRef="Task_script" targetRef="{later_target}" />"""
+    if later_script is not None:
+        incoming = "Flow_later"
+        script_xml += f"""
+    <bpmn:scriptTask id="Task_later" name="Later script">
+      <bpmn:incoming>Flow_script</bpmn:incoming>
+      <bpmn:outgoing>Flow_later</bpmn:outgoing>
+      <bpmn:script>{later_script}</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:sequenceFlow id="Flow_later"
+      sourceRef="Task_later" targetRef="Task_work" />"""
     lane_xml = ""
     lane_elements: list[str] = []
     if lane is not None:
@@ -69,7 +82,6 @@ def _bpmn(
         lane_xml = (
             '<bpmn:laneSet id="LaneSet_1">' + "".join(lane_elements) + "</bpmn:laneSet>"
         )
-    incoming = "Flow_script" if script is not None else "Flow_start"
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
   id="Definitions_lanes" targetNamespace="http://bpmn.io/schema/bpmn">
@@ -92,6 +104,65 @@ def _bpmn(
     <bpmn:endEvent id="EndEvent_1">
       <bpmn:incoming>Flow_end</bpmn:incoming>
     </bpmn:endEvent>
+  </bpmn:process>
+</bpmn:definitions>
+"""
+
+
+def _chain(*nodes: tuple[str, str], loop: bool = False) -> str:
+    """Build a process that runs ``(kind, value)`` nodes in order.
+
+    A ``script`` node runs ``value``; a ``user`` node is a user task in the lane
+    ``value``. ``loop`` puts the chain in a multi-instance subprocess.
+    """
+    lanes = body = ""
+    ids = ["ChainStart", *(f"Node_{i}" for i in range(len(nodes))), "ChainEnd"]
+    for index, (kind, value) in enumerate(nodes, start=1):
+        content = f"<bpmn:script>{value}</bpmn:script>" if kind == "script" else ""
+        body += (
+            f'<bpmn:{kind}Task id="{ids[index]}" name="{ids[index]}">'
+            f"<bpmn:incoming>Flow_{index}</bpmn:incoming>"
+            f"<bpmn:outgoing>Flow_{index + 1}</bpmn:outgoing>{content}"
+            f"</bpmn:{kind}Task>"
+        )
+        if kind == "user":
+            lanes += (
+                f'<bpmn:lane id="Lane_{index}" name="{value}">'
+                f"<bpmn:flowNodeRef>{ids[index]}</bpmn:flowNodeRef></bpmn:lane>"
+            )
+    for index in range(1, len(ids)):
+        body += (
+            f'<bpmn:sequenceFlow id="Flow_{index}" '
+            f'sourceRef="{ids[index - 1]}" targetRef="{ids[index]}" />'
+        )
+    body = (
+        '<bpmn:startEvent id="ChainStart"><bpmn:outgoing>Flow_1</bpmn:outgoing>'
+        f"</bpmn:startEvent>{body}"
+        f'<bpmn:endEvent id="ChainEnd"><bpmn:incoming>Flow_{len(ids) - 1}'
+        "</bpmn:incoming></bpmn:endEvent>"
+    )
+    if loop:
+        body = f"""
+    <bpmn:startEvent id="LoopStart"><bpmn:outgoing>In</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="In" sourceRef="LoopStart" targetRef="Loop" />
+    <bpmn:subProcess id="Loop" name="Loop">
+      <bpmn:incoming>In</bpmn:incoming><bpmn:outgoing>Out</bpmn:outgoing>
+      <bpmn:multiInstanceLoopCharacteristics isSequential="true">
+        <bpmn:loopCardinality>2</bpmn:loopCardinality>
+      </bpmn:multiInstanceLoopCharacteristics>
+      {body}
+    </bpmn:subProcess>
+    <bpmn:sequenceFlow id="Out" sourceRef="Loop" targetRef="LoopEnd" />
+    <bpmn:endEvent id="LoopEnd"><bpmn:incoming>Out</bpmn:incoming></bpmn:endEvent>"""
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  id="Definitions_chain" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:collaboration id="Collaboration_1">
+    <bpmn:participant id="Participant_1" processRef="Process_chain" />
+  </bpmn:collaboration>
+  <bpmn:process id="Process_chain" isExecutable="true">
+    <bpmn:laneSet id="LaneSet_1">{lanes}</bpmn:laneSet>
+    {body}
   </bpmn:process>
 </bpmn:definitions>
 """
@@ -332,25 +403,41 @@ def test_lane_named_like_initiator_with_empty_group_has_no_owners(
 # -- Scenarios 6 to 10: lane owners -------------------------------------------
 
 
-def test_lane_owners_join_lane_group_at_import(session: Session) -> None:
+@pytest.mark.parametrize("source", ["definition", "script"])
+def test_lane_owners_get_only_the_task_they_are_named_for(
+    session: Session, source: str
+) -> None:
     alice = _user(session, "alice", admin=True)
-    manager = _user(session, "manager")
-    reviewer = _user(session, "reviewer")
+    _user(session, "james")
+    kim = _user(session, "kim")
+    _join(session, _lane_group(session, "Finance"), kim)
+    named = {"Finance": ["james"]}
+    in_script = source == "script"
 
-    _import(
+    first = _run(
         session,
+        _bpmn("Finance", script=f"lane_owners = {named}" if in_script else None),
+        None if in_script else {"lane_owners": named},
         alice,
-        _bpmn("Manager"),
-        properties_json={
-            "lane_owners": {
-                "Manager": ["manager", "reviewer"],
-                "Not In BPMN": ["manager"],
-            }
-        },
+    )
+    later = _start(
+        session,
+        _import(
+            session,
+            alice,
+            _bpmn("Finance", process_id="Process_later"),
+            properties_json=None,
+            bpmn_identifier="later",
+        ),
+        alice,
     )
 
-    assert _group_member_ids(session, "Manager") == {manager.id, reviewer.id}
-    assert _group_member_ids(session, "not in bpmn") == {manager.id}
+    assert _owners(session, first) == {
+        ("james", "lane_owner"),
+        ("kim", "lane_assignment"),
+    }
+    assert _owners(session, later) == {("kim", "lane_assignment")}
+    assert _group_member_ids(session, "Finance") == {kim.id}
 
 
 def test_owner_key_case_is_normalized(session: Session) -> None:
@@ -492,8 +579,8 @@ def test_same_lane_in_two_tenants_uses_separate_groups(session: Session) -> None
 
 def test_script_lane_owners_replace_definition_lane_owners(session: Session) -> None:
     alice = _user(session, "alice", admin=True)
-    james = _user(session, "james")
-    kim = _user(session, "kim")
+    _user(session, "james")
+    _user(session, "kim")
     finance = _lane_group(session, "Finance")
 
     work_item = _run(
@@ -503,13 +590,149 @@ def test_script_lane_owners_replace_definition_lane_owners(session: Session) -> 
         alice,
     )
 
-    # kim joined the group at import, so she is assigned as a group member.
-    assert _owners(session, work_item) == {
-        ("james", "lane_owner"),
-        ("kim", "lane_assignment"),
-    }
-    assert _group_member_ids(session, "Finance") == {james.id, kim.id}
+    assert _owners(session, work_item) == {("james", "lane_owner")}
+    assert _group_member_ids(session, "Finance") == set()
     assert finance.id == work_item.lane_assignment_id
+
+
+@pytest.mark.parametrize(
+    ("later_script", "expected"),
+    [
+        ("lane_owners = None", {("kim", "lane_owner")}),
+        ("lane_owners = {}", set()),
+        ('lane_owners = {"Other": ["james"]}', set()),
+    ],
+)
+def test_later_script_resets_or_removes_named_owners(
+    session: Session, later_script: str, expected: set[tuple[str, str]]
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    _user(session, "james")
+    _user(session, "kim")
+
+    work_item = _run(
+        session,
+        _bpmn(
+            "Finance",
+            script='lane_owners = {"Finance": ["james"]}',
+            later_script=later_script,
+        ),
+        {"lane_owners": {"Finance": ["kim"]}},
+        alice,
+    )
+
+    assert _owners(session, work_item) == expected
+
+
+# -- Submitted data cannot name task owners -----------------------------------
+
+_REQUEST_THEN_APPROVE = (("user", "Requester"), ("user", "Approver"))
+_REQUEST_OWNERS = {"Requester": ["requester"], "Approver": ["boss"]}
+_SELF_APPROVAL = {"lane_owners": "{'Approver': ['requester']}"}
+
+
+def _requester_and_boss(session: Session) -> tuple[UserModel, UserModel, UserModel]:
+    alice = _user(session, "alice", admin=True)
+    requester, boss = _user(session, "requester"), _user(session, "boss")
+    ensure_v1_role(
+        session,
+        tenant_id=TENANT_A,
+        role_name=ROLE_USER,
+        user_ids=[requester.id, boss.id],
+    )
+    return alice, requester, boss
+
+
+def _complete(
+    session: Session,
+    work_item: WorkItemModel,
+    user: UserModel,
+    payload: dict[str, str] | None = None,
+) -> WorkItemModel:
+    """Complete ``work_item`` and return the instance's next open work item."""
+    for command in (
+        api.ClaimTaskCommand(TENANT_A, work_item.id, user.id),
+        api.CompleteTaskCommand(TENANT_A, work_item.id, user.id, task_payload=payload),
+    ):
+        api.execute_command(session, command)
+    return session.scalars(
+        select(WorkItemModel).where(
+            WorkItemModel.process_instance_id == work_item.process_instance_id,
+            WorkItemModel.completed.is_(False),
+        )
+    ).one()
+
+
+@pytest.mark.parametrize("source", ["form", "loop form", "start data", "metadata"])
+def test_submitted_lane_owners_never_name_task_owners(
+    session: Session, source: str
+) -> None:
+    alice, requester, _ = _requester_and_boss(session)
+    definition = _import(
+        session,
+        alice,
+        _chain(*_REQUEST_THEN_APPROVE, loop=source == "loop form"),
+        properties_json={"lane_owners": _REQUEST_OWNERS},
+    )
+    instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=TENANT_A,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=alice.id,
+            submission_metadata=_SELF_APPROVAL if source == "start data" else None,
+        ),
+    )
+    request = next(item for item in instance.work_items if not item.completed)
+    assert _owners(session, request) == {("requester", "lane_owner")}
+    if source == "metadata":
+        api.execute_command(
+            session,
+            api.UpsertProcessInstanceMetadataCommand(
+                TENANT_A,
+                instance.id,
+                "lane_owners",
+                _SELF_APPROVAL["lane_owners"],
+                updated_at=_TIMESTAMP,
+            ),
+        )
+
+    payload = _SELF_APPROVAL if source.endswith("form") else None
+    approval = _complete(session, request, requester, payload)
+
+    assert _owners(session, approval) == {("boss", "lane_owner")}
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.ClaimTaskCommand(TENANT_A, approval.id, requester.id)
+        )
+
+
+def test_form_sending_back_script_lane_owners_keeps_the_scripts_in_charge(
+    session: Session,
+) -> None:
+    alice, requester, boss = _requester_and_boss(session)
+    _user(session, "kim")
+    first = "{'Requester': ['requester'], 'Approver': ['kim']}"
+    request = _run(
+        session,
+        _chain(
+            ("script", f"lane_owners = {first}"),
+            ("user", "Requester"),
+            ("script", 'lane_owners = {"Approver": ["boss"], "Audit": [auditor]}'),
+            ("user", "Approver"),
+            ("user", "Audit"),
+        ),
+        None,
+        alice,
+    )
+
+    approval = _complete(
+        session, request, requester, {"lane_owners": first, "auditor": "kim"}
+    )
+    assert _owners(session, approval) == {("boss", "lane_owner")}
+
+    audit = _complete(session, approval, boss, {"note": "ok"})
+    assert _owners(session, audit) == {("kim", "lane_owner")}
 
 
 # -- Scenarios 14 and 15: import validation -----------------------------------

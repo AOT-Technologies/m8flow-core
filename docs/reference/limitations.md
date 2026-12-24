@@ -19,7 +19,8 @@ The library covers the following:
 - Building human task worklists, and claiming and completing tasks
 - Storing task payloads as process metadata, and reading metadata and event
   history
-- Suspending, resuming, erroring, retrying, and terminating process instances
+- Suspending, resuming, erroring, retrying, terminating, and cancelling process
+  instances
 - Timers and scheduled retries, through a scheduler loop you run
 - Synchronous service tasks through pluggable connectors
 - Tenant membership checks and command permissions for the main workflow
@@ -30,8 +31,8 @@ The library covers the following:
 
 The library checks tenant membership and command permissions for
 `process_definition.import`, `process.start`, task assignment and completion,
-`process.suspend`, `process.resume`, `process.retry`, and `process.terminate`.
-Grants target exact resources, such as one process model,
+`process.suspend`, `process.resume`, `process.retry`, `process.terminate`, and
+`process.cancel`. Grants target exact resources, such as one process model,
 or a whole resource type or tenant.
 
 Missing:

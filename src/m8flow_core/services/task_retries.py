@@ -650,6 +650,7 @@ def retry_failed_task(
             process_instance_id=process_instance_id,
             user_id=user_id,
             errored_at=timestamp,
+            execution_failed=True,
         )
 
     attempt.finished_at = timestamp

@@ -263,6 +263,8 @@ PROCESS_EVENT_TYPES = {
     "process_instance_retried",
     "process_instance_completed",
     "process_instance_terminated",
+    "process_instance_cancel_requested",
+    "process_instance_cancelled",
 }
 TASK_EVENT_TYPES = {
     "task_claimed",
@@ -393,13 +395,16 @@ ALL_PROCESS_INSTANCE_STATUSES = {
     "complete",
     "error",
     "terminated",
+    "cancelling",
+    "cancelled",
 }
-TERMINAL_PROCESS_INSTANCE_STATUSES = {"complete", "error", "terminated"}
+TERMINAL_PROCESS_INSTANCE_STATUSES = {"complete", "error", "terminated", "cancelled"}
 ACTIVE_PROCESS_INSTANCE_STATUSES = {
     "not_started",
     "running",
     "user_input_required",
     "waiting",
+    "cancelling",
 }
 
 

@@ -27,7 +27,7 @@ from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
-from m8flow_core.models.work_item_user import WorkItemUserModel
+from m8flow_core.models.work_item_user import WorkItemUserAddedBy, WorkItemUserModel
 from m8flow_core.services import tasks
 from m8flow_core.services.authorization import (
     ROLE_USER,
@@ -221,6 +221,39 @@ def test_task_handoff_keeps_original_queue_and_audits_actual_actor(session) -> N
     }
     assert events[-1].assignment is None
     assert events[-1].user_id == ids["tenant_admin"]
+
+
+@pytest.mark.parametrize(
+    ("added_by", "allowed"),
+    [
+        (WorkItemUserAddedBy.lane_owner, True),
+        # A leftover row of someone who has left the lane group.
+        (WorkItemUserAddedBy.lane_assignment, False),
+    ],
+)
+def test_reassigning_to_a_named_lane_owner_needs_no_cross_group_permission(
+    session, added_by: WorkItemUserAddedBy, allowed: bool
+) -> None:
+    tenant, _, _, item, ids = _seed_assignment_queue(session)
+    session.add(
+        WorkItemUserModel(
+            m8f_tenant_id=tenant.id,
+            work_item_id=item.id,
+            user_id=ids["auditor"],
+            added_by=added_by,
+        )
+    )
+    api.execute_command(session, api.ClaimTaskCommand(tenant.id, item.id, ids["asha"]))
+    reassign = api.ReassignTaskCommand(
+        tenant.id, item.id, ids["tenant_admin"], ids["auditor"]
+    )
+
+    if allowed:
+        api.execute_command(session, reassign)
+        assert item.actual_owner_id == ids["auditor"]
+    else:
+        with pytest.raises(api.AuthorizationError):
+            api.execute_command(session, reassign)
 
 
 def test_reassign_without_claim_requires_override(session) -> None:

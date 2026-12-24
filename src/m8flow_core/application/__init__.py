@@ -9,6 +9,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from m8flow_core.application.commands import (
+    CancelProcessInstanceCommand,
     ClaimTaskCommand,
     CompleteTaskCommand,
     CorrelateMessageCommand,
@@ -96,6 +97,7 @@ __all__ = [
     "ScheduleProcessInstanceRetryCommand",
     "SuspendProcessInstanceCommand",
     "TerminateProcessInstanceCommand",
+    "CancelProcessInstanceCommand",
     "UpsertProcessInstanceMetadataCommand",
     "execute_command",
     "execute_query",

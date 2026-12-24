@@ -232,28 +232,6 @@ def find_or_create_lane_group(
     return group
 
 
-def _add_group_members(
-    session: Session,
-    *,
-    group: GroupModel,
-    users: Iterable[UserModel],
-) -> None:
-    user_ids = {user.id for user in users}
-    if not user_ids:
-        return
-    existing = set(
-        session.scalars(
-            select(UserGroupAssignmentModel.user_id).where(
-                UserGroupAssignmentModel.group_id == group.id,
-                UserGroupAssignmentModel.user_id.in_(user_ids),
-            )
-        ).all()
-    )
-    for user_id in sorted(user_ids - existing):
-        session.add(UserGroupAssignmentModel(user_id=user_id, group_id=group.id))
-    session.flush()
-
-
 def _tenant_group_members(
     session: Session,
     *,
@@ -337,48 +315,6 @@ class _OwnerResolver:
         ]
 
 
-def _enroll_lane_owners(
-    session: Session,
-    *,
-    tenant_id: str,
-    owners_by_lane: Mapping[str, list[UserModel]],
-) -> dict[str, GroupModel | None]:
-    groups: dict[str, GroupModel | None] = {}
-    for lane, owners in owners_by_lane.items():
-        group = find_or_create_lane_group(session, tenant_id=tenant_id, lane=lane)
-        groups[lane] = group
-        if group is not None:
-            _add_group_members(session, group=group, users=owners)
-    return groups
-
-
-def enroll_definition_lane_owners(
-    session: Session,
-    *,
-    tenant_id: str,
-    properties_json: Mapping[str, Any] | None,
-) -> None:
-    """Add every resolvable ``lane_owners`` user to their lane group."""
-    if not properties_json:
-        return
-    identifiers_by_lane = lane_owner_identifiers(properties_json.get(LANE_OWNERS_KEY))
-    if not identifiers_by_lane:
-        return
-    resolver = _OwnerResolver(
-        session=session,
-        tenant_id=tenant_id,
-        tenant_identifiers=tenant_identifiers_for(session, tenant_id),
-    )
-    _enroll_lane_owners(
-        session,
-        tenant_id=tenant_id,
-        owners_by_lane={
-            lane: resolver.lane_owners(lane, identifiers)
-            for lane, identifiers in identifiers_by_lane.items()
-        },
-    )
-
-
 # ---------------------------------------------------------------------------
 # Work item potential owners
 # ---------------------------------------------------------------------------
@@ -415,26 +351,13 @@ def assign_work_item_potential_owners(
             tenant_id=tenant_id,
             tenant_identifiers=tenant_identifiers,
         )
-        owners_by_lane = {
-            owner_lane: resolver.lane_owners(owner_lane, identifiers)
-            for owner_lane, identifiers in _effective_lane_owners(
-                task_data, definition_properties
-            ).items()
-            if owner_lane not in initiator_lanes
-        }
-        groups = _enroll_lane_owners(
-            session,
-            tenant_id=tenant_id,
-            owners_by_lane=owners_by_lane,
-        )
-        for user in owners_by_lane.get(lane, []):
+        # Named owners own this task only. They never join the lane group, which
+        # would make them owners of every later task in the lane.
+        identifiers = _effective_lane_owners(task_data, definition_properties)
+        for user in resolver.lane_owners(lane, identifiers.get(lane, [])):
             owners[user.id] = WorkItemUserAddedBy.lane_owner
 
-        group = (
-            groups[lane]
-            if lane in groups
-            else find_or_create_lane_group(session, tenant_id=tenant_id, lane=lane)
-        )
+        group = find_or_create_lane_group(session, tenant_id=tenant_id, lane=lane)
         if group is not None:
             work_item.lane_assignment_id = group.id
             for member in _tenant_group_members(

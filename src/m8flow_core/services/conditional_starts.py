@@ -97,12 +97,14 @@ def parse_conditional_starts(bpmn_xml: str | bytes) -> list[ParsedConditionalSta
     """Read every conditional start event placed directly in a process.
 
     Conditional starts of event subprocesses run inside a live instance and
-    are left to the workflow engine.
+    are left to the workflow engine. A non-executable process never starts.
     """
     source = bpmn_xml.encode() if isinstance(bpmn_xml, str) else bpmn_xml
     root = ElementTree.fromstring(source)
     parsed: list[ParsedConditionalStart] = []
     for process in root.iter(f"{BPMN}process"):
+        if process.get("isExecutable") in {"false", "0"}:
+            continue
         for start in process.findall(f"{BPMN}startEvent"):
             condition = start.find(f"{BPMN}conditionalEventDefinition")
             if condition is None:
