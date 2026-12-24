@@ -32,8 +32,13 @@ and what each version part means.
 - Task eligibility now follows current lane group membership. Add delegated
   and tenant-wide reassignment grants, explicit outside-lane owner provenance,
   and idempotent automatic release for ineligible owners with audit history.
-  Backfill legacy open claim timestamps. Tenants with directory-managed lanes
-  ignore `lane_owners`; elsewhere a named owner stays eligible for their task.
+  Backfill legacy open claim timestamps, and mark existing open claims held
+  outside the lane as `owner_assigned_outside_lane`. Tenants with
+  directory-managed lanes ignore `lane_owners`; elsewhere a named owner stays
+  eligible for their task. Lane membership counts only within the task's
+  tenant: legacy unqualified groups also need the tenant's `lane_assignment`
+  row. In directory-managed tenants, direct candidates stay eligible while the
+  lane group has no current member.
 
 - `UnclaimTaskCommand` lets a non-owner with tenant-scoped `task.override`
   return another user's claim to the group queue in one step. It records a

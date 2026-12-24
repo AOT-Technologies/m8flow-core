@@ -1508,17 +1508,20 @@ def test_distinct_historical_names_cannot_map_to_the_same_revision(
 
 
 @pytest.mark.parametrize("migration_database", _DATABASES, indirect=True)
-def test_assignment_upgrade_backfills_only_open_owned_missing_claim_times(
+def test_assignment_upgrade_backfills_claim_times_and_outside_lane_owners(
     migration_database,
 ):
     from datetime import UTC, datetime, timedelta
 
     from sqlalchemy.orm import Session
 
+    from m8flow_core.models.group import GroupModel
     from m8flow_core.models.process_instance import ProcessInstanceModel
     from m8flow_core.models.tenant import M8flowTenantModel
     from m8flow_core.models.user import UserModel
+    from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
     from m8flow_core.models.work_item import WorkItemModel
+    from m8flow_core.models.work_item_user import WorkItemUserModel
 
     config = _alembic_config()
     command.upgrade(config, HEAD_REVISION)
@@ -1557,8 +1560,37 @@ def test_assignment_upgrade_backfills_only_open_owned_missing_claim_times(
                 )
             ]
             session.add_all(rows)
+            group = GroupModel(name="claims:lane", identifier="claims:lane")
+            member = UserModel(username="member", service="issuer", service_id="member")
+            candidate = UserModel(
+                username="candidate", service="issuer", service_id="candidate"
+            )
+            session.add_all([group, member, candidate])
             session.flush()
+            session.add(UserGroupAssignmentModel(group_id=group.id, user_id=member.id))
+            lane_rows = [
+                WorkItemModel(
+                    m8f_tenant_id=tenant.id,
+                    process_instance_id=instance.id,
+                    lane_assignment_id=group.id,
+                    actual_owner_id=owner.id,
+                    claimed_at=now,
+                    task_status="CLAIMED",
+                    completed=False,
+                )
+                for owner in (user, member, candidate)
+            ]
+            session.add_all(lane_rows)
+            session.flush()
+            session.add(
+                WorkItemUserModel(
+                    m8f_tenant_id=tenant.id,
+                    work_item_id=lane_rows[2].id,
+                    user_id=candidate.id,
+                )
+            )
             ids = [item.id for item in rows]
+            lane_ids = [item.id for item in lane_rows]
 
         command.downgrade(config, TASK_SEARCH_REVISION)
         command.upgrade(config, HEAD_REVISION)
@@ -1572,6 +1604,11 @@ def test_assignment_upgrade_backfills_only_open_owned_missing_claim_times(
                 None,
             ]
             assert not session.get(WorkItemModel, ids[0]).owner_assigned_outside_lane
+            # Only the owner with no candidate row and no membership is outside.
+            assert [
+                session.get(WorkItemModel, item_id).owner_assigned_outside_lane
+                for item_id in lane_ids
+            ] == [True, False, False]
     finally:
         engine.dispose()
         command.downgrade(config, "base")

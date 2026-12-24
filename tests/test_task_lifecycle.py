@@ -698,6 +698,54 @@ def test_directory_lane_revocation_and_reconciliation(session) -> None:
     ) == [item]
 
 
+def test_legacy_lane_group_membership_needs_tenant_row(session) -> None:
+    tenant, _, _, item, ids = _seed_assignment_queue(session)
+    tenant.directory_managed_lanes = True
+    # An unqualified legacy group can be shared by tenants; membership gained
+    # through another tenant must not reach this tenant's task.
+    legacy = find_or_create_group(session, identifier="finance", name="finance")
+    item.lane_assignment_id = legacy.id
+    for name in ("asha", "auditor"):
+        session.add(UserGroupAssignmentModel(group_id=legacy.id, user_id=ids[name]))
+    session.get(
+        WorkItemUserModel, (item.id, ids["asha"])
+    ).added_by = WorkItemUserAddedBy.lane_assignment
+    session.flush()
+    assert (
+        api.get_pending_tasks(session, tenant_id=tenant.id, user_id=ids["auditor"])
+        == []
+    )
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.ClaimTaskCommand(tenant.id, item.id, ids["auditor"])
+        )
+    assert api.get_pending_tasks(session, tenant_id=tenant.id, user_id=ids["asha"]) == [
+        item
+    ]
+
+
+def test_directory_lane_without_members_keeps_direct_candidates(session) -> None:
+    tenant, _, _, item, ids = _seed_assignment_queue(session)
+    tenant.directory_managed_lanes = True
+    empty = find_or_create_group(session, identifier="tenant-a:empty", name="Empty")
+    item.lane_assignment_id = empty.id
+    session.flush()
+    assert api.get_pending_tasks(session, tenant_id=tenant.id, user_id=ids["asha"]) == [
+        item
+    ]
+    api.execute_command(session, api.ClaimTaskCommand(tenant.id, item.id, ids["asha"]))
+    assert item.actual_owner_id == ids["asha"]
+    # Once the lane has a current member, direct candidates no longer count.
+    session.add(UserGroupAssignmentModel(group_id=empty.id, user_id=ids["auditor"]))
+    session.flush()
+    assert (
+        api.get_pending_tasks(session, tenant_id=tenant.id, user_id=ids["ravi"]) == []
+    )
+    assert api.get_pending_tasks(
+        session, tenant_id=tenant.id, user_id=ids["auditor"]
+    ) == [item]
+
+
 def test_new_reassign_permissions_and_explicit_owner(session) -> None:
     tenant, _, _, item, ids = _seed_assignment_queue(session)
     tenant.directory_managed_lanes = True

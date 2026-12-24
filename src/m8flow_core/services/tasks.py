@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import Select, and_, exists, or_, select, update
+from sqlalchemy import Select, and_, exists, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
@@ -21,6 +21,7 @@ from m8flow_core.errors import (
     ValidationError,
 )
 from m8flow_core.models.future_task import FutureTaskModel
+from m8flow_core.models.group import GroupModel
 from m8flow_core.models.process_instance import (
     ProcessInstanceStatus,
 )
@@ -247,8 +248,8 @@ def _is_lane_member(session: Session, item: WorkItemModel, user_id: int) -> bool
         session.scalar(
             select(
                 exists().where(
-                    UserGroupAssignmentModel.group_id == item.lane_assignment_id,
-                    UserGroupAssignmentModel.user_id == user_id,
+                    WorkItemModel.id == item.id,
+                    _lane_member_condition(user_id),
                 )
             )
         )
@@ -552,12 +553,40 @@ def _load_work_item(
     return item
 
 
+def _lane_member_condition(user_id: int | None) -> ColumnElement[bool]:
+    """Current member of the work item's lane group, within the item's tenant.
+
+    Group membership carries no tenant, and a legacy unqualified group can be
+    shared by tenants. Membership counts directly only for a group qualified
+    with the item's tenant (``{tenant}:{lane}``). For any other group it also
+    needs the tenant's ``lane_assignment`` row, written after a tenant check.
+    ``user_id=None`` asks whether the lane has any such member.
+    """
+    tenant_prefix = func.lower(WorkItemModel.m8f_tenant_id) + ":"
+    tenant_qualified = exists().where(
+        GroupModel.id == WorkItemModel.lane_assignment_id,
+        # Not LIKE: "_" in a tenant id would match any character.
+        func.substr(func.lower(GroupModel.identifier), 1, func.length(tenant_prefix))
+        == tenant_prefix,
+    )
+    tenant_lane_row = exists().where(
+        WorkItemUserModel.work_item_id == WorkItemModel.id,
+        WorkItemUserModel.m8f_tenant_id == WorkItemModel.m8f_tenant_id,
+        WorkItemUserModel.user_id == UserGroupAssignmentModel.user_id,
+        WorkItemUserModel.added_by == WorkItemUserAddedBy.lane_assignment,
+    )
+    conditions = [
+        UserGroupAssignmentModel.group_id == WorkItemModel.lane_assignment_id,
+        or_(tenant_qualified, tenant_lane_row),
+    ]
+    if user_id is not None:
+        conditions.append(UserGroupAssignmentModel.user_id == user_id)
+    return exists().where(*conditions)
+
+
 def task_candidate_condition(user_id: int) -> ColumnElement[bool]:
     """SQL condition for current assignment eligibility on a WorkItemModel."""
-    current_member = exists().where(
-        UserGroupAssignmentModel.group_id == WorkItemModel.lane_assignment_id,
-        UserGroupAssignmentModel.user_id == user_id,
-    )
+    current_member = _lane_member_condition(user_id)
     direct_candidate = exists().where(
         WorkItemUserModel.work_item_id == WorkItemModel.id,
         WorkItemUserModel.m8f_tenant_id == WorkItemModel.m8f_tenant_id,
@@ -565,7 +594,8 @@ def task_candidate_condition(user_id: int) -> ColumnElement[bool]:
     )
     # Standalone embedders may persist direct, legacy assignments on lane tasks,
     # and named lane owners own a task without joining its group.
-    # Directory-managed tenants use authoritative lane membership.
+    # Directory-managed tenants use authoritative lane membership, except that
+    # direct (fallback) candidates count while the lane has no current member.
     standalone_direct = exists().where(
         WorkItemUserModel.work_item_id == WorkItemModel.id,
         WorkItemUserModel.m8f_tenant_id == WorkItemModel.m8f_tenant_id,
@@ -574,9 +604,12 @@ def task_candidate_condition(user_id: int) -> ColumnElement[bool]:
             WorkItemUserModel.added_by.is_(None),
             WorkItemUserModel.added_by != WorkItemUserAddedBy.lane_assignment,
         ),
-    ) & ~exists().where(
-        M8flowTenantModel.id == WorkItemModel.m8f_tenant_id,
-        M8flowTenantModel.directory_managed_lanes.is_(True),
+    ) & or_(
+        ~exists().where(
+            M8flowTenantModel.id == WorkItemModel.m8f_tenant_id,
+            M8flowTenantModel.directory_managed_lanes.is_(True),
+        ),
+        ~_lane_member_condition(None),
     )
     owner = WorkItemModel.actual_owner_id == user_id
     return or_(

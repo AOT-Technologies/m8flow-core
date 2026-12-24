@@ -593,10 +593,14 @@ A changed, completed, already released or still eligible claim returns False.
 For SQL worklists, `task_candidate_condition(user_id)` is a correlated
 condition on WorkItemModel. Always scope the outer query to the tenant and
 verify its membership. Lane tasks use current group membership or an explicit
-cross-lane owner. No-lane tasks retain direct assignment eligibility.
-Standalone embedders may retain legacy direct candidates. Directory-managed
-tenants set `directory_managed_lanes` so imported lane owner configuration
-cannot restore group memberships removed by the identity provider.
+cross-lane owner. Membership counts only within the task's tenant: directly
+for a tenant-qualified group (`{tenant}:{lane}`), and for an unqualified
+legacy group only with the user's `lane_assignment` row on that task.
+No-lane tasks retain direct assignment eligibility. Standalone embedders may
+retain legacy direct candidates. Directory-managed tenants set
+`directory_managed_lanes` so imported lane owner configuration cannot restore
+group memberships removed by the identity provider; there, direct candidates
+count only while the lane group has no current member in the tenant.
 
 ### `CompleteTaskCommand`
 

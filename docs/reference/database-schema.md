@@ -61,7 +61,7 @@ The library defines the following tables:
 | `bpmn_process` | `BpmnProcessModel` | Yes | The serialized workflow of a process instance |
 | `task_definition` | `TaskDefinitionModel` | Yes | BPMN task specifications |
 | `task` | `TaskModel` | Yes | Runtime task state, using SpiffWorkflow state names such as `READY` and `COMPLETED` |
-| `work_item` | `WorkItemModel` | Yes | Claim state of a human task: lane, owner, nullable UTC `claimed_at`, `owner_assigned_outside_lane`, completing user, status, and `completed` |
+| `work_item` | `WorkItemModel` | Yes | Claim state of a human task: lane, owner, nullable UTC `claimed_at`, `owner_assigned_outside_lane` (backfilled true for open claims held outside the lane on upgrade), completing user, status, and `completed` |
 | `work_item_user` | `WorkItemUserModel` | Yes | The potential owners of a work item. The library writes `added_by` as `process_initiator`, `lane_owner`, or `lane_assignment`; hosts may also write `NULL`. Other values already stored, such as `guest` or `manual`, are read back as-is |
 | `json_data` | `JsonDataModel` | Yes | Process and task data payloads, keyed by `(m8f_tenant_id, hash)` |
 | `process_instance_event` | `ProcessInstanceEventModel` | Yes | Event history: `event_type`, `category`, `occurred_at`, the acting user, and optional `assignment` JSON describing a work item, previous and new owners, and the reassignment comment |
