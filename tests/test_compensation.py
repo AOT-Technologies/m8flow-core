@@ -94,6 +94,9 @@ def start(
     *,
     properties: dict | None = None,
     dmn: str | None = None,
+    start_input: dict[str, object] | None = None,
+    start_key: str | None = None,
+    start_caller_id: str | None = None,
 ) -> tuple[int, int]:
     tenant = M8flowTenantModel(id="comp", name="Compensation", slug="comp")
     user = UserModel(
@@ -125,6 +128,15 @@ def start(
             tenant_id="comp",
             bpmn_process_definition_id=definition.id,
             process_initiator_id=user.id,
+            start_input=start_input,
+            start_key=start_key,
+            start_caller_id=(
+                start_caller_id
+                if start_caller_id is not None
+                else "compensation-tests"
+                if start_key is not None
+                else None
+            ),
         ),
     )
     return instance.id, user.id
@@ -144,6 +156,36 @@ def records(session: Session, instance_id: int) -> list:
     return api.execute_query(
         session, api.GetProcessInstanceCompensationsQuery("comp", instance_id)
     )
+
+
+def test_keyed_start_input_reaches_compensation_workflow_script(
+    session: Session,
+) -> None:
+    xml = saga(handler_type="scriptTask").replace(
+        '<script>undone = "inventory"</script>',
+        '<script>observed_input = launch_value["typed"]</script>',
+        1,
+    )
+    instance_id, _ = start(
+        session,
+        xml,
+        start_input={"launch_value": {"typed": True}},
+        start_key="compensation-start-key",
+        start_caller_id="compensation-tests",
+    )
+    instance = api.execute_query(
+        session,
+        api.GetProcessInstanceQuery(tenant_id="comp", process_instance_id=instance_id),
+    )
+    compensation = coordinator(_restore_workflow(instance.workflow_state_json))
+    handler = next(
+        task
+        for handler_workflow in compensation.handlers.values()
+        for task in handler_workflow.get_tasks()
+        if task.task_spec.bpmn_id == "undo_inventory"
+    )
+
+    assert handler.data["observed_input"] is True
 
 
 def transaction_xml(*, normal_end: bool = False, nested: bool = False) -> str:

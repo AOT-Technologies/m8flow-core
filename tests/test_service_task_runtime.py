@@ -816,6 +816,65 @@ def test_service_task_failure_persists_error_state_across_session_scope_rollback
         ]
 
 
+@pytest.mark.parametrize("with_start_key", [False, True])
+def test_connection_start_failure_rollback_keeps_only_unkeyed_error_record(
+    engine, with_start_key: bool
+) -> None:
+    if engine.dialect.name != "postgresql":
+        pytest.skip("connection failure-state rollback behavior requires PostgreSQL")
+
+    bpmn_xml = SERVICE_TASK_RUNTIME_BPMN_PATH.read_text(encoding="utf-8")
+    with session_scope(engine) as seed_session:
+        tenant, user = _seed_tenant_and_admin(seed_session)
+        definition = api.execute_command(
+            seed_session,
+            api.ImportBpmnProcessDefinitionCommand(
+                tenant_id=tenant.id,
+                bpmn_identifier=f"connection-start-failure-{with_start_key}",
+                user_id=user.id,
+                source_bpmn_xml=bpmn_xml,
+                properties_json={"lane_owners": {"Operations": [user.username]}},
+            ),
+        )
+        tenant_id = tenant.id
+        user_id = user.id
+        definition_id = definition.id
+
+    command_values: dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "bpmn_process_definition_id": definition_id,
+        "process_initiator_id": user_id,
+        "submission_metadata": {"submission_message": "hello-service-task"},
+        "started_at": datetime.fromtimestamp(20, UTC),
+    }
+    if with_start_key:
+        command_values["start_key"] = "connection-start-failure-key"
+        command_values["start_caller_id"] = "service-task-test-host"
+
+    with api.service_task_registry_scope(api.ServiceTaskRegistry()):
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            with pytest.raises(api.ServiceTaskExecutionError):
+                api.execute_command(
+                    connection,
+                    api.InitializeProcessInstanceFromDefinitionCommand(
+                        **command_values
+                    ),
+                )
+            transaction.rollback()
+
+    with session_scope(engine) as verification_session:
+        process_instances = api.execute_query(
+            verification_session,
+            api.ListProcessInstancesQuery(tenant_id=tenant_id),
+        )
+        if with_start_key:
+            assert process_instances == []
+        else:
+            assert len(process_instances) == 1
+            assert process_instances[0].status == api.ProcessInstanceStatus.error
+
+
 def test_initialize_workflow_service_task_failure_persists_error_state_across_rollback(
     engine,
 ) -> None:

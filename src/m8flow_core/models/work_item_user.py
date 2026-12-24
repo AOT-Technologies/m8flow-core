@@ -27,6 +27,7 @@ class WorkItemUserAddedBy(StrEnum):
     process_initiator = "process_initiator"
     lane_owner = "lane_owner"
     lane_assignment = "lane_assignment"
+    fallback_group = "fallback_group"
 
 
 class WorkItemUserModel(M8fTenantScopedMixin, TenantScoped, Base):
@@ -50,7 +51,7 @@ class WorkItemUserModel(M8fTenantScopedMixin, TenantScoped, Base):
 
     @validates("added_by")
     def validate_added_by(self, key: str, value: Any) -> str | None:
-        """Accept one of the three labels or ``None`` on write.
+        """Accept one of the four labels or ``None`` on write.
 
         Values already stored in the column are loaded as-is and never pass
         through this check, so rows carrying older labels stay readable.

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from datetime import UTC, datetime
@@ -683,5 +684,6 @@ def test_realign_existing_example_process_model_identifiers_updates_rows(
     assert [snapshot.process_model_identifier for snapshot in snapshots] == [
         example_poc.CONDITIONAL_APPROVAL_PROCESS_MODEL_IDENTIFIER
     ]
+    assert snapshots[0].dmn_xml_hash == hashlib.sha256(b"").hexdigest()
     assert warnings
     assert example_poc.CONDITIONAL_APPROVAL_PROCESS_MODEL_IDENTIFIER in warnings[0]

@@ -262,7 +262,7 @@ It takes the following fields:
 | `source_bpmn_xml` | `str \| bytes` | Yes | |
 | `source_dmn_xml` | `str \| bytes \| None` | No | |
 | `bpmn_name` | `str \| None` | No | |
-| `properties_json` | `dict[str, Any] \| None` | No | Arbitrary metadata. The keys `lane_owners` and `initiator_lanes` control task assignment (see below) |
+| `properties_json` | `dict[str, Any] \| None` | No | Arbitrary metadata. `lane_owners`, `initiator_lanes`, and `fallback_group_id` control task assignment (see below) |
 | `bpmn_version_control_type` | `str \| None` | No | For example, `"git"` |
 | `bpmn_version_control_identifier` | `str \| None` | No | For example, a branch or commit |
 | `process_xml_digest` | `str \| None` | No | Caller-owned deployment identity; defaults to SHA-256 of the BPMN source |
@@ -318,6 +318,12 @@ tasks:
   started the instance. Absent, `null`, or empty means no lane is an
   initiator lane. Lane names are compared after trimming outer whitespace,
   ignoring case.
+- `fallback_group_id`: an optional positive integer ID for a tenant-qualified
+  group with at least one eligible human member at import. When normal
+  assignment finds no eligible person, eligible group members become potential
+  owners. If the group later becomes empty or unavailable, the task stays open;
+  later group members can be assigned by
+  `assign_pending_tasks_for_user`.
 
 When `properties_json` is `None` and the BPMN matches a stored definition, the
 stored properties are kept and validated against the imported BPMN.
@@ -331,6 +337,9 @@ Raises:
   that isn't a non-empty string, names a lane that doesn't exist in the BPMN,
   or names a lane that also has a key in `lane_owners`. The message lists the
   offending lanes. Nothing is stored.
+- `ValidationError` if `fallback_group_id` isn't a positive ID for a
+  tenant-qualified group with at least one human tenant member. Nothing is
+  stored.
 - `NotFoundError` if the user doesn't exist.
 - `AuthorizationError` if the user is outside the tenant or lacks the
   permission.
@@ -353,9 +362,56 @@ It takes the following fields:
 | `bpmn_process_id` | `str \| None` | No | Required for a collaboration. Use the participant's process ID from `executable_process_ids` |
 | `call_activity_resolver` | `CallActivityResolver \| None` | No | Resolves external `calledElement` references in the starting tenant |
 | `collaboration_correlation_key` | `str \| None` | No | For a collaboration only. An exact, case-sensitive key of 1 to 255 characters containing at least one non-whitespace character. The library generates a unique key when omitted |
+| `start_input` | `dict[str, Any] \| None` | No | Typed JSON object copied into workflow data. Maximum serialized UTF-8 size is 1 MiB by default; configure `start_input_max_bytes` to use a different positive byte limit. Nested JSON values are limited to 100 levels. Rejects non-JSON values, non-string keys, non-finite numbers, `lane_owners`, `data_objects`, and keys starting with `__m8f_`. A key cannot also appear in `submission_metadata` |
+| `start_key` | `str \| None` | No | Optional opaque key, 1 to 255 characters, with at least one non-whitespace character and no NUL. Requires `start_caller_id`; scoped by tenant, caller, and process model |
+| `start_caller_id` | `str \| None` | No | Stable host-supplied identifier, 1 to 255 characters, required when `start_key` is set. Keep it stable across client replacement so retries resolve to the same instance |
+| `start_input_max_bytes` | `int \| None` | No | Positive serialized UTF-8 byte limit for `start_input`; defaults to 1,048,576 bytes. Booleans and non-integers are rejected. Validated even when `start_input` is `None` |
 
-Returns `ProcessInstanceModel`, already advanced to its first wait state or to
-completion.
+Without `start_key`, this command returns `ProcessInstanceModel`, preserving the
+existing return type. With `start_key`, it returns `ProcessInstanceStartResult`,
+containing `instance` (`ProcessInstanceModel`) and `created` (`bool`). A
+repeated matching start key returns the original instance with `created=False`;
+a new keyed start returns `created=True`. Keyed callers should use
+`result.instance` explicitly.
+
+The idempotency scope is `(tenant_id, start_caller_id,
+process_model_identifier, start_key)`. The host supplies `start_caller_id` as a
+stable integration or caller identity; it is independent of the user who
+initiates the process. The start request digest covers the process model
+identifier, an explicitly selected participant (when supplied), `start_input`,
+and `submission_metadata`. If a caller supplies
+`collaboration_correlation_key`, a repeated start must supply the same value.
+For a single-process definition where
+`bpmn_process_id` is omitted, the BPMN process ID is resolved from that
+definition but is not part of the digest. Renaming that process ID in a newer
+version therefore does not change an otherwise identical retry. The digest
+excludes the definition ID and
+`started_at`, so retrying after a new definition version is published still
+returns the original instance. Reusing a key with different inputs raises
+`StartKeyConflictError`. Core guarantees one instance per idempotency scope,
+not that external calls run only once.
+
+For an interrupted keyed start, inspect the returned instance's
+`execution_started_at` and `workflow_state_json`. A non-null
+`execution_started_at` with no workflow state means execution was claimed but
+its state was not saved. During a concurrent start, this can also mean that the
+winning request is still initializing. The instance may still have status
+`not_started`; callers should treat this marker-and-no-state combination as
+pending or indeterminate, not as proof that the start failed. Reusing the key
+returns that instance without running the workflow again. Core resumes a
+missing workflow state only when the instance status is `not_started` and the
+execution marker is unset; suspended and other statuses remain unchanged. Core
+has no automatic recovery command for a claimed start without saved state. The
+host must first determine whether execution is still active and investigate
+possible external effects before deciding how to proceed. If the host rolls
+back the transaction that contains the workflow state, core clears the
+independent execution marker when no workflow state was committed, allowing a
+retry with the same key to run the start again.
+
+`start_input` is stored as JSON on the process instance and reaches workflow
+data with its JSON types preserved. Conditional start expressions can read
+these values. `submission_metadata` retains its existing string coercion and
+metadata-table behavior.
 
 Explicit collaboration starts use the participant's none start event. Timer
 and message starts use the specific modeled start event through the scheduler.
@@ -371,13 +427,20 @@ Raises:
 - `AuthorizationError` if the initiator is outside the tenant or lacks the
   permission.
 - `ValidationError` if the stored definition is unusable or the process ID is
-  ambiguous, or the collaboration correlation key is invalid.
+  ambiguous, the collaboration correlation key is invalid, or the keyed-start
+  caller scope is missing or invalid.
 - `NotFoundError` if a selected process ID is outside the executable participants.
 - `InvalidStateError` if a collaboration participant has no matching explicit start.
 - `StartConditionNotMetError` if every start event of the process is conditional
-  and the `submission_metadata` meets none of the conditions. An unset variable
-  counts as false. No instance is created. A condition that fails to evaluate
-  for another reason raises `ValidationError`.
+  and neither `submission_metadata` nor `start_input` meets any condition. An
+  unset variable counts as false. No instance is created. A condition that
+  fails to evaluate for another reason raises `ValidationError`.
+- `StartKeyConflictError` if `start_key` was already used in the same caller and
+  process-model scope for different request inputs. The error does not disclose
+  the existing process instance ID.
+- `ValidationError` if `start_input_max_bytes` is not a positive integer, or
+  `start_input` is not a valid JSON object or exceeds the effective byte limit,
+  contains reserved keys, or overlaps `submission_metadata`.
 - `ServiceTaskExecutionError` if the workflow reaches a service task and the
   connector fails.
 - `CallActivityResolutionError` if a called process is missing, ambiguous, or
@@ -860,7 +923,7 @@ All queries are read-only. The following table lists each one:
 |---|---|---|---|
 | `GetTaskRetryAvailabilityQuery` | `tenant_id`, `process_instance_id`, `task_run_id`, `user_id` | `TaskRetryAvailability`; includes retry allowance and safe attempt history when the task policy is known | `NotFoundError` if the instance or user doesn't exist; `AuthorizationError` if the user isn't in the tenant or lacks `task.retry` |
 | `GetProcessInstanceQuery` | `tenant_id`, `process_instance_id` | `ProcessInstanceModel` | `NotFoundError` if the instance doesn't exist |
-| `GetPendingTasksQuery` | `tenant_id`, `user_id: int \| None` | `list[WorkItemModel]`, ordered by ID; only the user's work items when `user_id` is set | `NotFoundError` or `AuthorizationError` if `user_id` is set and the user doesn't exist or isn't in the tenant |
+| `GetPendingTasksQuery` | `tenant_id`, `user_id: int \| None`, `unassigned_only: bool = False` | `list[WorkItemModel]`, ordered by ID; only the user's work items when `user_id` is set, or work items with no eligible human owner when `unassigned_only` is true | `NotFoundError` or `AuthorizationError` if `user_id` is set and the user doesn't exist or isn't in the tenant |
 | `GetProcessInstanceCompensationsQuery` | `tenant_id`, `process_instance_id` | `list[CompensationRecordModel]`, ordered by completion sequence | `NotFoundError` if the instance does not exist in the tenant |
 | `GetProcessInstanceEventsQuery` | `tenant_id`, `process_instance_id` | `list[ProcessInstanceEventModel]`, ordered by `occurred_at` and ID | `NotFoundError` if the instance doesn't exist |
 | `GetProcessInstanceMetadataQuery` | `tenant_id`, `process_instance_id` | `list[ProcessInstanceMetadataModel]`, ordered by key and ID | `NotFoundError` if the instance doesn't exist |
@@ -870,6 +933,10 @@ All queries are read-only. The following table lists each one:
 | `ListTerminatedProcessInstancesQuery` | `tenant_id` | `list[ProcessInstanceModel]` in `terminated` | None |
 
 There's no cross-tenant read path.
+
+`ListProcessInstancesQuery` defers `start_input` when called with a `Session`;
+accessing that attribute loads it on demand. Calls made with a `Connection`
+return detached model instances, so their `start_input` values remain loaded.
 
 A `WorkItemModel` holds the claim state of one human task: `id`,
 `process_instance_id`, `task_guid`, `lane_assignment_id`, `actual_owner_id`,
@@ -1077,7 +1144,7 @@ the workflow runtime:
 | `advance_process_instance_workflow(session, *, tenant_id, process_instance_id, completed_task_guid, completed_at=None, task_payload=None)` | Restores an initialized workflow, records `task_payload` (inside a multi-instance iteration, applies it to that iteration only), completes the given runtime task GUID, advances the process, and saves the new state |
 | `validate_compensation_bpmn(source_bpmn_xml)` | Checks compensation bindings, embedded compensation event subprocesses, and Transaction Cancel Event placement in BPMN XML (`str` or `bytes`). Raises `ValidationError` for unsupported forms. Imports also check executable specs and optional DMN. |
 | `resolve_lane_assignment_id(lane_name, tenant_id=None)` | Converts a lane name into the stable positive integer that m8flow uses as a lane group ID. With `tenant_id`, the group is qualified as `<tenant_id>:<lane_name>`, so equal lane names in different tenants never share a group. |
-| `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant whose lane group they currently belong to and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |
+| `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user as a potential owner of incomplete work items whose lane group or configured fallback group they belong to, when they aren't already an owner. Lane-group members are labelled `lane_assignment`; fallback-group members are labelled `fallback_group` and are added only when the task has no normal human potential owner. The fallback group is checked separately from the lane group, including for laned tasks and tasks without a lane group. Returns newly assigned work items in ID order, or `[]` when there is nothing to add. It doesn't claim tasks, change task status, or consult `lane_owners`. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |
 
 ## Enums
 
@@ -1131,13 +1198,14 @@ returned exactly as stored, with their stored `category`:
 stored event has one, derived from its type.
 
 `WorkItemUserAddedBy` records why a user is a potential owner of a work item.
-It has three values:
+It has four values:
 
 - `process_initiator`: the user started the instance, and the task has no
   lane or is in one of the definition's `initiator_lanes`.
 - `lane_owner`: the user is named for the task's lane in `lane_owners`.
 - `lane_assignment`: the user is a member of the task's lane group and isn't
   a named lane owner.
+- `fallback_group`: the user is a member of the configured fallback group.
 
 Assigning `WorkItemUserModel.added_by` accepts one of these values, a
 `WorkItemUserAddedBy` member, or `None` ("origin not recorded"); anything else
@@ -1158,6 +1226,7 @@ a built-in exception, so you can catch either:
 BpmnCoreError
 |- ValidationError            (also ValueError)
 |  |- InvalidStateError       (also ValueError)
+|  |  `- StartKeyConflictError
 |  |- StartConditionNotMetError (also ValueError)
 |  `- CallActivityResolutionError (also ValueError)
 |- AuthorizationError         (also PermissionError)
@@ -1174,9 +1243,10 @@ The following table shows when each error is raised:
 
 | Error | Raised when | Raised by |
 |---|---|---|
-| `ValidationError` | Input is malformed or contradictory, such as an ambiguous `bpmn_process_id`, an invalid `initiator_lanes` value, an invalid event type, an invalid `WorkItemUserModel.added_by` label, or invalid scheduler arguments | Import, initialize, event, and scheduler calls |
+| `ValidationError` | Input is malformed or contradictory, such as an ambiguous `bpmn_process_id`, invalid `initiator_lanes` or `fallback_group_id`, invalid start input, an invalid event type, an invalid `WorkItemUserModel.added_by` label, or invalid scheduler arguments | Import, initialize, event, and scheduler calls |
+| `StartKeyConflictError` | `start_key` was reused with different process start inputs | `InitializeProcessInstanceFromDefinitionCommand` |
 | `InvalidStateError` | The entity's state doesn't allow the operation, such as claiming a completed work item or suspending a terminated instance | Task and lifecycle commands |
-| `AuthorizationError` | The user isn't in the tenant, lacks the command permission, isn't a potential owner, or doesn't own the claim | Any call that takes a `user_id` |
+| `AuthorizationError` | The user isn't in the tenant, lacks the command permission, isn't a potential owner, doesn't own the claim, or is a service account attempting a task action | Any call that takes a `user_id` |
 | `NotFoundError` | The entity doesn't exist in the tenant | Any call that loads a user, work item, instance, or definition |
 | `UnknownTaskRunError` | The supplied task-run ID is unknown or stale, or its checkpoint is missing, malformed, unsupported, or belongs to another task | `RetryFailedTaskCommand` |
 | `RetryInstanceStateError` | The instance isn't in `error` | `RetryFailedTaskCommand` |

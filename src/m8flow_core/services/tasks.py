@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import Select, exists, select, update
+from sqlalchemy import Integer, Select, case, exists, func, literal, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -19,14 +19,18 @@ from m8flow_core.errors import (
     NotFoundError,
     ValidationError,
 )
+from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.future_task import FutureTaskModel
 from m8flow_core.models.process_instance import (
+    ProcessInstanceModel,
     ProcessInstanceStatus,
 )
 from m8flow_core.models.process_instance_event import (
     ProcessLifecycleEventType,
     TaskEventType,
 )
+from m8flow_core.models.task import TaskModel
+from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import (
@@ -55,10 +59,18 @@ from m8flow_core.services.workflow_runtime import (
 
 
 def get_pending_tasks(
-    session: Session, *, tenant_id: str, user_id: int | None = None
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: int | None = None,
+    unassigned_only: bool = False,
 ) -> list[WorkItemModel]:
     if user_id is not None:
-        ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+        user = ensure_user_belongs_to_tenant(
+            session, tenant_id=tenant_id, user_id=user_id
+        )
+        if user.is_service_account is True:
+            return []
     stmt: Select[tuple[WorkItemModel]] = select(WorkItemModel).where(
         WorkItemModel.m8f_tenant_id == tenant_id,
         WorkItemModel.completed.is_(False),
@@ -74,25 +86,161 @@ def get_pending_tasks(
                 )
             )
         )
+    if unassigned_only:
+        human_potential_owner = exists(
+            select(1)
+            .select_from(WorkItemUserModel)
+            .join(UserModel, UserModel.id == WorkItemUserModel.user_id)
+            .where(
+                WorkItemUserModel.work_item_id == WorkItemModel.id,
+                WorkItemUserModel.m8f_tenant_id == tenant_id,
+                UserModel.is_service_account.is_not(True),
+            )
+        )
+        human_actual_owner = exists(
+            select(1).where(
+                UserModel.id == WorkItemModel.actual_owner_id,
+                UserModel.is_service_account.is_not(True),
+            )
+        )
+        stmt = stmt.where(~human_potential_owner, ~human_actual_owner)
     return list(session.scalars(stmt.order_by(WorkItemModel.id)).all())
+
+
+def _open_task_definition_fallback_group_ids(
+    session: Session, *, tenant_id: str
+) -> list[tuple[int, object]]:
+    open_definition_ids = (
+        select(ProcessInstanceModel.bpmn_process_definition_id)
+        .join(
+            WorkItemModel,
+            WorkItemModel.process_instance_id == ProcessInstanceModel.id,
+        )
+        .where(
+            ProcessInstanceModel.m8f_tenant_id == tenant_id,
+            WorkItemModel.m8f_tenant_id == tenant_id,
+            WorkItemModel.completed.is_(False),
+            ProcessInstanceModel.bpmn_process_definition_id.is_not(None),
+        )
+        .distinct()
+    )
+    return [
+        (definition_id, fallback_group_id)
+        for definition_id, fallback_group_id in session.execute(
+            select(
+                BpmnProcessDefinitionModel.id,
+                BpmnProcessDefinitionModel.properties_json["fallback_group_id"],
+            ).where(
+                BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
+                BpmnProcessDefinitionModel.id.in_(open_definition_ids),
+            )
+        ).all()
+    ]
 
 
 def assign_pending_tasks_for_user(
     session: Session, *, tenant_id: str, user_id: int
 ) -> list[WorkItemModel]:
-    """Add ``user_id`` to open lane work items of the groups they belong to.
+    """Add a group member as a potential owner of eligible open work items.
 
-    Covers every open work item in the tenant whose lane group currently
-    includes the user and that the user is not yet a potential owner of. Each
-    gets a ``lane_assignment`` row. Returns the newly assigned work items in
-    ID order; work items without a lane group are never touched.
+    Lane-group members get the ``lane_assignment`` label. Configured fallback-
+    group members get ``fallback_group`` only when the task has no normal human
+    potential owner. The fallback group is checked separately from the lane
+    group, including for laned tasks. Work items the user already owns are
+    skipped. Returns newly assigned work items in ID order.
     """
-    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    user = ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    if user.is_service_account is True:
+        raise AuthorizationError("Service accounts cannot be assigned workflow tasks")
+    fallback_group_ids: dict[int, int] = {}
+    definitions_with_open_tasks = _open_task_definition_fallback_group_ids(
+        session, tenant_id=tenant_id
+    )
+    for definition_id, fallback_group_id in definitions_with_open_tasks:
+        if isinstance(fallback_group_id, int) and not isinstance(
+            fallback_group_id, bool
+        ):
+            fallback_group_ids[definition_id] = fallback_group_id
+    fallback_group_id_for_definition = (
+        case(
+            fallback_group_ids,
+            value=BpmnProcessDefinitionModel.id,
+            else_=None,
+        )
+        if fallback_group_ids
+        else literal(None, type_=Integer)
+    )
+    lane_assignment_is_fallback_group = exists(
+        select(1)
+        .select_from(ProcessInstanceModel)
+        .join(
+            BpmnProcessDefinitionModel,
+            BpmnProcessDefinitionModel.id
+            == ProcessInstanceModel.bpmn_process_definition_id,
+        )
+        .where(
+            ProcessInstanceModel.id == WorkItemModel.process_instance_id,
+            ProcessInstanceModel.m8f_tenant_id == tenant_id,
+            BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
+            WorkItemModel.lane_assignment_id == fallback_group_id_for_definition,
+        )
+    )
     member_of_lane_group = exists(
         select(1).where(
             UserGroupAssignmentModel.group_id == WorkItemModel.lane_assignment_id,
             UserGroupAssignmentModel.user_id == user_id,
         )
+    )
+    task_lane_name = func.coalesce(
+        TaskModel.properties_json["lane"].as_string(),
+        TaskModel.runtime_info["lane"].as_string(),
+    )
+    task_has_lane_name = exists(
+        select(1)
+        .select_from(TaskModel)
+        .where(
+            TaskModel.guid == WorkItemModel.task_guid,
+            TaskModel.m8f_tenant_id == tenant_id,
+            func.nullif(func.trim(task_lane_name), "").is_not(None),
+        )
+    )
+    has_normal_human_potential_owner = exists(
+        select(1)
+        .select_from(WorkItemUserModel)
+        .join(UserModel, UserModel.id == WorkItemUserModel.user_id)
+        .where(
+            WorkItemUserModel.m8f_tenant_id == tenant_id,
+            WorkItemUserModel.work_item_id == WorkItemModel.id,
+            WorkItemUserModel.added_by.is_distinct_from(
+                WorkItemUserAddedBy.fallback_group.value
+            ),
+            UserModel.is_service_account.is_not(True),
+        )
+    )
+    lane_member = member_of_lane_group & (
+        ~lane_assignment_is_fallback_group | task_has_lane_name
+    )
+    member_of_fallback_group = (
+        exists(
+            select(1)
+            .select_from(UserGroupAssignmentModel)
+            .join(
+                ProcessInstanceModel,
+                ProcessInstanceModel.id == WorkItemModel.process_instance_id,
+            )
+            .join(
+                BpmnProcessDefinitionModel,
+                BpmnProcessDefinitionModel.id
+                == ProcessInstanceModel.bpmn_process_definition_id,
+            )
+            .where(
+                ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id,
+                UserGroupAssignmentModel.user_id == user_id,
+                UserGroupAssignmentModel.group_id == fallback_group_id_for_definition,
+            )
+        )
+        & ~has_normal_human_potential_owner
     )
     already_potential_owner = exists(
         select(1).where(
@@ -100,14 +248,13 @@ def assign_pending_tasks_for_user(
             WorkItemUserModel.user_id == user_id,
         )
     )
-    newly_assigned = list(
-        session.scalars(
-            select(WorkItemModel)
+    newly_assigned_rows = list(
+        session.execute(
+            select(WorkItemModel, lane_member.label("lane_member"))
             .where(
                 WorkItemModel.m8f_tenant_id == tenant_id,
                 WorkItemModel.completed.is_(False),
-                WorkItemModel.lane_assignment_id.is_not(None),
-                member_of_lane_group,
+                or_(lane_member, member_of_fallback_group),
                 ~already_potential_owner,
             )
             .order_by(WorkItemModel.id)
@@ -118,12 +265,16 @@ def assign_pending_tasks_for_user(
             m8f_tenant_id=tenant_id,
             work_item_id=work_item.id,
             user_id=user_id,
-            added_by=WorkItemUserAddedBy.lane_assignment,
+            added_by=(
+                WorkItemUserAddedBy.lane_assignment
+                if lane_member
+                else WorkItemUserAddedBy.fallback_group
+            ),
         )
-        for work_item in newly_assigned
+        for work_item, lane_member in newly_assigned_rows
     )
     session.flush()
-    return newly_assigned
+    return [work_item for work_item, _ in newly_assigned_rows]
 
 
 def claim_task(
@@ -201,14 +352,26 @@ def _authorize_assignee(
     actor_id: int,
     assignee_id: int,
 ) -> None:
-    ensure_user_belongs_to_tenant(
+    assignee = ensure_user_belongs_to_tenant(
         session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
     )
+    if assignee.is_service_account is True:
+        raise AuthorizationError("Service accounts cannot own workflow tasks")
     in_group = item.lane_assignment_id is not None and session.scalar(
         select(
             exists().where(
                 UserGroupAssignmentModel.group_id == item.lane_assignment_id,
                 UserGroupAssignmentModel.user_id == assignee_id,
+            )
+        )
+    )
+    is_fallback_potential_owner = session.scalar(
+        select(
+            exists().where(
+                WorkItemUserModel.m8f_tenant_id == item.m8f_tenant_id,
+                WorkItemUserModel.work_item_id == item.id,
+                WorkItemUserModel.user_id == assignee_id,
+                WorkItemUserModel.added_by == WorkItemUserAddedBy.fallback_group.value,
             )
         )
     )
@@ -222,7 +385,7 @@ def _authorize_assignee(
             )
         )
     )
-    if not in_group and not named_owner:
+    if not in_group and not is_fallback_potential_owner and not named_owner:
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
 
 
@@ -327,7 +490,9 @@ def _load_task_for_write(
 ) -> WorkItemModel:
     from m8flow_core.services.signal_registry import lock_event_instance
 
-    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    user = ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    if user.is_service_account is True:
+        raise AuthorizationError("Service accounts cannot act on workflow tasks")
     item = _load_work_item(session, tenant_id=tenant_id, work_item_id=work_item_id)
     instance = item.process_instance
     lock_collaboration_instance(session, instance)

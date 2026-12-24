@@ -125,6 +125,12 @@ again, the instance goes back to `error` with a new `task_failed` and
 `RetryProcessInstanceCommand` or schedule one with
 `ScheduleProcessInstanceRetryCommand`.
 
+For a keyed start invoked with a caller-owned SQLAlchemy `Connection`, the
+process instance and its failure state remain in the caller's transaction. If
+the host rolls back after a service-task or script-task failure, the instance
+and error record are lost. Commit the transaction after catching the error if
+the failed state should be retained.
+
 ### The exception: after a task is completed
 
 Automatic tasks that run after `CompleteTaskCommand` don't get the separate
@@ -144,7 +150,11 @@ run again.
 
 PostgreSQL is the reference database for this behavior. SQLite's locking
 can't reliably run an independent writer while the outer, failing transaction
-is open, so the tests for this behavior are marked as expected failures on
+is open, so rollback-safe autonomous failure persistence is not supported on
+SQLite. At process start, core keeps the failed workflow state in the caller's
+transaction. Catch the task execution error and commit when you want to retain
+the failed state for retry; rolling back removes it. Tests that require the
+failed state to survive an outer rollback are marked as expected failures on
 SQLite.
 
 ## Related pages

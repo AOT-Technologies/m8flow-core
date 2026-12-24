@@ -21,8 +21,14 @@ tenant ownership of an instance's definition and BPMN process. The
 stores accepted manual task retry attempts. `m8f_merge_retry_heads` joins
 these branches. The `task_assignment` revision adds claim timestamps and
 assignment audit details. `merge_task_assignment_retry` joins the assignment
-and retry migration histories. The current head, `task_search_variables`, adds
-the task search configuration and variable index tables. See
+and retry migration histories. `task_search_variables` adds the task search
+configuration and variable index tables. `start_input_idempotency`,
+`interrupted_start_marker`, and `service_account_task_assignment` add process
+start input and idempotency, interrupted-start tracking, and service-account
+assignment metadata. `merge_start_task_search` joins these two migration
+histories, `dmn_version_snapshot` stores the DMN paired with each BPMN version,
+and `start_key_scope` scopes idempotency keys by host caller and process model.
+See
 [Upgrade to 1.0](../how-to/upgrade-to-1.0.md) for existing databases.
 
 Table and column names are part of the compatibility contract, because host
@@ -49,20 +55,20 @@ The library defines the following tables:
 | Table | Model | Tenant-owned | Holds |
 |---|---|---|---|
 | `m8flow_tenant` | `M8flowTenantModel` | No | Tenants: ID, name, slug, and status |
-| `user` | `UserModel` | No | Users, with `service`, `service_id`, and the identity fields `realm_identifier`, `external_org_id`, and `external_user_id` |
+| `user` | `UserModel` | No | Users, with `service`, `service_id`, identity fields, and nullable host-managed `is_service_account` |
 | `m8f_group` | `GroupModel` | No | Groups, scoped to a tenant by a `<tenant>:<name>` identifier |
 | `user_group_assignment` | `UserGroupAssignmentModel` | No | Group membership |
 | `principal` | `PrincipalModel` | No | The user or group that a permission is granted to |
 | `permission_target` | `PermissionTargetModel` | No | A command and a resource: `command`, `resource_type`, and an optional `resource_id` |
 | `permission_assignment` | `PermissionAssignmentModel` | No | A grant of a target to a principal, with a permission and `permit` or `deny` |
-| `bpmn_process_definition` | `BpmnProcessDefinitionModel` | Yes | Imported BPMN and DMN source and properties, such as `lane_owners` and `initiator_lanes` |
-| `process_model_bpmn_version` | `ProcessModelBpmnVersionModel` | Yes | Versions of a process model's BPMN |
-| `process_instance` | `ProcessInstanceModel` | Yes | Process instances: status, initiator, timestamps, `workflow_engine_version`, and nullable `collaboration_correlation_key` |
+| `bpmn_process_definition` | `BpmnProcessDefinitionModel` | Yes | Imported BPMN and DMN source and properties, such as `lane_owners`, `initiator_lanes`, and `fallback_group_id` |
+| `process_model_bpmn_version` | `ProcessModelBpmnVersionModel` | Yes | Paired BPMN and optional DMN snapshots for a process model version |
+| `process_instance` | `ProcessInstanceModel` | Yes | Process instances: status, initiator, timestamps, `workflow_engine_version`, nullable `collaboration_correlation_key`, typed `start_input`, idempotency `start_caller_id` / `start_key` / `start_request_digest`, and nullable UTC `execution_started_at` |
 | `bpmn_process` | `BpmnProcessModel` | Yes | The serialized workflow of a process instance |
 | `task_definition` | `TaskDefinitionModel` | Yes | BPMN task specifications |
 | `task` | `TaskModel` | Yes | Runtime task state, using SpiffWorkflow state names such as `READY` and `COMPLETED` |
 | `work_item` | `WorkItemModel` | Yes | Claim state of a human task: lane, owner, nullable UTC `claimed_at`, completing user, status, and `completed` |
-| `work_item_user` | `WorkItemUserModel` | Yes | The potential owners of a work item. The library writes `added_by` as `process_initiator`, `lane_owner`, or `lane_assignment`; hosts may also write `NULL`. Other values already stored, such as `guest` or `manual`, are read back as-is |
+| `work_item_user` | `WorkItemUserModel` | Yes | The potential owners of a work item. The library writes `added_by` as `process_initiator`, `lane_owner`, `lane_assignment`, or `fallback_group`; hosts may also write `NULL`. Other values already stored, such as `guest` or `manual`, are read back as-is |
 | `json_data` | `JsonDataModel` | Yes | Process and task data payloads, keyed by `(m8f_tenant_id, hash)` |
 | `process_instance_event` | `ProcessInstanceEventModel` | Yes | Event history: `event_type`, `category`, `occurred_at`, the acting user, and optional `assignment` JSON describing a work item, previous and new owners, and the reassignment comment |
 | `process_instance_metadata` | `ProcessInstanceMetadataModel` | Yes | Key and value pairs, including task payload values |

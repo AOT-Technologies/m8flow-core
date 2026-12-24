@@ -16,6 +16,19 @@ and what each version part means.
 
 ## [Unreleased]
 
+### Fixed
+
+- Interrupted process starts now resume with the DMN snapshot paired with the
+  BPMN version that originally started, so business rule tasks retain their
+  decision behavior after a later definition import.
+- Keyed process starts now scope idempotency by tenant, stable host caller, and
+  process model. A caller must provide `start_caller_id` with `start_key`.
+- Repeating a key resumes an interrupted start only when the instance is still
+  `not_started`; suspended instances remain suspended.
+- BPMN imports now reject fallback groups without an eligible human tenant
+  member. Membership may change after import; tasks retain their lane assignment
+  while fallback membership is empty.
+
 ### Changed
 
 - **Behavior change:** Users named in `lane_owners` no longer join the tenant's
@@ -60,6 +73,23 @@ and what each version part means.
   that allowance is disabled or exhausted, terminate the instance.
 
 ### Added
+
+- Added typed JSON `start_input` with a configurable serialized UTF-8 byte
+  limit (1 MiB by default), a 100-level nesting limit, and tenant-scoped idempotency
+  `start_key` support to process starts. Repeated matching keys return the
+  original instance; conflicting request data or collaboration correlation
+  keys raise `StartKeyConflictError`.
+  The `data_objects` key is reserved for SpiffWorkflow-managed BPMN data objects.
+- Added `execution_started_at` to keyed starts so concurrent retries can claim
+  an interrupted start once. A marker with no saved workflow state is surfaced
+  for host recovery and is not executed again automatically. A host transaction
+  rollback clears the marker when no workflow state was committed, allowing a
+  retry to run the start again. For keyed starts on a caller-owned `Connection`,
+  rolling back a failed start also removes its instance and error record.
+- Added a tenant-qualified task `fallback_group_id`, a host-managed
+  `UserModel.is_service_account` flag, and `GetPendingTasksQuery.unassigned_only`
+  for tasks with no eligible human owner. Service accounts are filtered from
+  task ownership and assignment.
 
 - Error event subprocesses catch errors raised by task code: a script's
   `BpmnError` and a connector's coded failure.
@@ -129,6 +159,12 @@ and what each version part means.
 
 ### Fixed
 
+- SQLite process starts no longer commit through an independent session while
+  the caller's transaction is open. Shared-transaction start failures preserve
+  retryable state in the caller's transaction, unexpected errors roll back
+  their savepoint, and concurrent starts safely reuse content-addressed JSON.
+- Keyed starts whose definitions are still uncommitted now claim execution in
+  the caller's transaction instead of returning an uninitialized instance.
 - Timer Start definitions with external Call Activities now import and schedule
   without resolving child processes. Scheduled timer occurrences accept a
   tenant-aware Call Activity resolver and roll back partial starts on failure.

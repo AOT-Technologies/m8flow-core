@@ -9,7 +9,15 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, ForeignKeyConstraint, Index, String, and_
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    and_,
+)
 from sqlalchemy.orm import (
     Mapped,
     mapped_column,
@@ -79,6 +87,14 @@ class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
             "bpmn_version_id",
             "collaboration_correlation_key",
         ),
+        Index(
+            "uq_process_instance_start_scope_key",
+            "m8f_tenant_id",
+            "start_caller_id",
+            "process_model_identifier",
+            "start_key",
+            unique=True,
+        ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     process_model_identifier: Mapped[str] = mapped_column(
@@ -128,6 +144,13 @@ class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
         index=True,
     )
     collaboration_correlation_key: Mapped[str | None] = mapped_column(String(255))
+    start_input: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    start_caller_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    start_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    start_request_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     process_initiator = relationship("UserModel")
     # Keep the original ID-only synchronization; the composite FK validates

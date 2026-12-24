@@ -49,6 +49,7 @@ A work item's potential owners are the users who may claim it. Each one is a
   the definition or from a script task that sets it in task data.
 - `lane_assignment`: the user belongs to the tenant's lane group for the
   task's lane.
+- `fallback_group`: the user is a member of the configured fallback group.
 
 Lane groups are qualified by tenant, so two tenants with a lane named
 `Finance` never share an owner list, and only users who belong to the tenant
@@ -58,13 +59,12 @@ stays the tenant-wide record of who works a lane.
 The label is informational. Claiming and completing depend only on whether a
 row exists, so rows with older labels keep working.
 
-`lane_owners` is optional. With no owners, the process still starts and the
-work item waits as `READY`. A host application that syncs group membership
-from a directory can then call `assign_pending_tasks_for_user` to make a user
-a potential owner of the waiting work in their lanes. That doesn't claim
-anything; the user still claims the work item themselves. When a task is
-materialized again, for example after a resume or retry, users who now
-qualify are added and existing potential owners are kept.
+Service accounts are filtered out from all potential-owner sources. When no
+eligible person remains, an optional tenant-qualified `fallback_group_id` can
+provide owners. If its group is empty or unavailable, the task stays open. A
+host can find those tasks with `GetPendingTasksQuery(unassigned_only=True)`.
+When a task is materialized again, for example after a resume or retry, users
+who now qualify are added and existing potential owners are kept.
 
 ## Events have a category
 

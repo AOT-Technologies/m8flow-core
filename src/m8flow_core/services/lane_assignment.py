@@ -38,6 +38,7 @@ from m8flow_core.models.work_item_user import (
     WorkItemUserAddedBy,
     WorkItemUserModel,
 )
+from m8flow_core.services.authorization import group_identifier_applies_to_tenant
 from m8flow_core.services.tenant_users import (
     tenant_identifiers_for,
     user_belongs_to_tenant,
@@ -47,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 LANE_OWNERS_KEY = "lane_owners"
 INITIATOR_LANES_KEY = "initiator_lanes"
+FALLBACK_GROUP_ID_KEY = "fallback_group_id"
 
 
 def resolve_lane_assignment_id(
@@ -173,6 +175,59 @@ def validate_initiator_lanes(
         )
 
 
+def validate_fallback_group(
+    session: Session,
+    *,
+    tenant_id: str,
+    properties_json: Mapping[str, Any],
+) -> None:
+    """Validate an optional fallback group ID against its tenant identity."""
+    raw_group_id = properties_json.get(FALLBACK_GROUP_ID_KEY)
+    if raw_group_id is None:
+        return
+    if (
+        isinstance(raw_group_id, bool)
+        or not isinstance(raw_group_id, int)
+        or raw_group_id < 1
+    ):
+        raise ValidationError(
+            f"properties_json['{FALLBACK_GROUP_ID_KEY}'] must be a positive group ID"
+        )
+    group = session.get(GroupModel, raw_group_id)
+    tenant_identifiers = tenant_identifiers_for(session, tenant_id)
+    identifier = group.identifier if group is not None else None
+    if (
+        group is None
+        or ":" not in (identifier or "")
+        or not group_identifier_applies_to_tenant(
+            identifier, tenant_identifiers=tenant_identifiers
+        )
+    ):
+        raise ValidationError(
+            f"properties_json['{FALLBACK_GROUP_ID_KEY}'] must identify a group "
+            "belonging to the definition tenant"
+        )
+    user_ids = session.scalars(
+        select(UserGroupAssignmentModel.user_id).where(
+            UserGroupAssignmentModel.group_id == group.id
+        )
+    ).all()
+    has_eligible_person = False
+    for user_id in user_ids:
+        user = session.get(UserModel, user_id)
+        if user is None or not user_belongs_to_tenant(user, tenant_identifiers):
+            raise ValidationError(
+                f"Group {raw_group_id} contains a user outside the definition tenant"
+            )
+        if user.is_service_account is not True:
+            has_eligible_person = True
+    if not has_eligible_person:
+        raise ValidationError(
+            f"Group {raw_group_id} must contain at least one human member "
+            "from the definition tenant"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Lane groups
 # ---------------------------------------------------------------------------
@@ -248,7 +303,10 @@ def _tenant_group_members(
         .order_by(UserModel.id)
     ).all()
     return [
-        user for user in members if user_belongs_to_tenant(user, tenant_identifiers)
+        user
+        for user in members
+        if user.is_service_account is not True
+        and user_belongs_to_tenant(user, tenant_identifiers)
     ]
 
 
@@ -311,7 +369,8 @@ class _OwnerResolver:
         return [
             user
             for user in candidates
-            if user_belongs_to_tenant(user, self.tenant_identifiers)
+            if user.is_service_account is not True
+            and user_belongs_to_tenant(user, self.tenant_identifiers)
         ]
 
 
@@ -337,15 +396,15 @@ def assign_work_item_potential_owners(
     tenant_id = process_instance.m8f_tenant_id
     lane = normalize_lane_name(lane_name)
     initiator_lanes = configured_initiator_lanes(definition_properties)
+    tenant_identifiers = tenant_identifiers_for(session, tenant_id)
 
     owners: dict[int, WorkItemUserAddedBy] = {}
     work_item.lane_assignment_id = None
     if lane is None or lane in initiator_lanes:
-        owners[_initiator(session, process_instance).id] = (
-            WorkItemUserAddedBy.process_initiator
-        )
+        initiator = _initiator(session, process_instance)
+        if initiator.is_service_account is not True:
+            owners[initiator.id] = WorkItemUserAddedBy.process_initiator
     else:
-        tenant_identifiers = tenant_identifiers_for(session, tenant_id)
         resolver = _OwnerResolver(
             session=session,
             tenant_id=tenant_id,
@@ -367,12 +426,73 @@ def assign_work_item_potential_owners(
             ):
                 owners.setdefault(member.id, WorkItemUserAddedBy.lane_assignment)
 
+    if not owners:
+        fallback_group = _fallback_group(
+            session,
+            tenant_id=tenant_id,
+            tenant_identifiers=tenant_identifiers,
+            definition_properties=definition_properties,
+        )
+        fallback_members = (
+            _tenant_group_members(
+                session,
+                group=fallback_group,
+                tenant_identifiers=tenant_identifiers,
+            )
+            if fallback_group is not None
+            else []
+        )
+        if fallback_group is not None and fallback_members:
+            if work_item.lane_assignment_id is None:
+                work_item.lane_assignment_id = fallback_group.id
+            owners.update(
+                {
+                    member.id: WorkItemUserAddedBy.fallback_group
+                    for member in fallback_members
+                }
+            )
+        elif fallback_group is not None and work_item.lane_assignment_id is None:
+            work_item.lane_assignment_id = fallback_group.id
+        if not owners:
+            logger.warning(
+                "No eligible task owner for tenant %s; task remains unassigned",
+                tenant_id,
+            )
+
     _add_missing_potential_owners(
         session,
         tenant_id=tenant_id,
         work_item=work_item,
         owners=owners,
     )
+
+
+def _fallback_group(
+    session: Session,
+    *,
+    tenant_id: str,
+    tenant_identifiers: set[str],
+    definition_properties: object,
+) -> GroupModel | None:
+    if not isinstance(definition_properties, Mapping):
+        return None
+    group_id = definition_properties.get(FALLBACK_GROUP_ID_KEY)
+    if isinstance(group_id, bool) or not isinstance(group_id, int):
+        return None
+    group = session.get(GroupModel, group_id)
+    if (
+        group is None
+        or ":" not in (group.identifier or "")
+        or not group_identifier_applies_to_tenant(
+            group.identifier, tenant_identifiers=tenant_identifiers
+        )
+    ):
+        logger.warning(
+            "Fallback task group is unavailable for tenant %s; task remains unassigned",
+            tenant_id,
+        )
+        return None
+    return group
 
 
 def _effective_lane_owners(

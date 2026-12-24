@@ -238,6 +238,10 @@ def execute_command(
                 call_activity_resolver=command.call_activity_resolver,
                 collaboration_correlation_key=command.collaboration_correlation_key,
                 bpmn_process_id=command.bpmn_process_id,
+                start_input=command.start_input,
+                start_key=command.start_key,
+                start_caller_id=command.start_caller_id,
+                start_input_max_bytes=command.start_input_max_bytes,
             )
         if isinstance(command, InitializeProcessInstanceWorkflowCommand):
             return initialize_process_instance_workflow(
@@ -368,6 +372,7 @@ def execute_query(
                 session,
                 tenant_id=query.tenant_id,
                 user_id=query.user_id,
+                unassigned_only=query.unassigned_only,
             )
         if isinstance(query, GetProcessInstanceEventsQuery):
             return get_process_instance_events(

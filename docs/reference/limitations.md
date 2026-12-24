@@ -17,6 +17,7 @@ The library covers the following:
 - Importing BPMN and DMN definitions
 - Starting process instances from stored definitions
 - Building human task worklists, and claiming and completing tasks
+- Lane and fallback-group task assignment with host-marked service accounts
 - Storing task payloads as process metadata, and reading metadata and event
   history
 - Suspending, resuming, erroring, retrying, terminating, and cancelling process
@@ -26,6 +27,32 @@ The library covers the following:
 - Tenant membership checks and command permissions for the main workflow
   commands
 - Caller-owned transactions through a `Session` or `Connection`
+
+## Idempotent process starts
+
+`start_key` guarantees one process instance per tenant, host-supplied caller,
+process model, and key. A caller is required when a key is supplied and should
+remain stable across client replacement. A repeated request in that scope with
+the same digest returns the stored instance. `execution_started_at`
+marks when workflow execution may have begun. If it is set while workflow state
+is missing, the start can still be initializing or may have been interrupted.
+The instance may still have status `not_started`. Core returns it without
+running the workflow again; hosts should surface the start as pending or
+indeterminate, then investigate before recovery. Core does not determine
+whether an external step completed before a crash and has no automatic recovery
+command for this state.
+
+Signal, message, compensation, and multi-participant collaboration starts keep
+their instance and workflow work in the caller's transaction. If that
+transaction rolls back, the instance is removed and an external call made by a
+workflow step can be repeated by a later start.
+
+On SQLite, process starts use the caller's transaction because SQLite cannot
+commit an independent writer while that transaction is open. If a start raises
+a task execution error, catch it and commit to keep the failed workflow state
+available for retry; rolling back removes the instance and its failure state.
+Use one process-start worker with SQLite; concurrent keyed starts are covered
+on PostgreSQL.
 
 ## Authorization
 
@@ -124,9 +151,11 @@ Missing:
 ## Messaging and correlation
 
 The library supports direct modeled Message Flows between top-level Message
-Events in executable pools of the same collaboration version. Delivery uses
-the scheduler. Intermediate catches use the shared collaboration group key
-and can refine recipient selection with modeled BPMN correlation properties.
+Events in executable pools of the same collaboration definition. Delivery uses
+the scheduler and each participant's stored workflow state. A DMN-only snapshot
+difference does not prevent participants from exchanging messages. Intermediate
+catches use the shared collaboration group key and can refine recipient
+selection with modeled BPMN correlation properties.
 
 The library supports tenant-scoped BPMN signal publication. Hosts run one
 signal delivery loop per tenant; multi-worker signal delivery and external

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ COMPENSATION_TABLES = {"compensation_scope", "compensation_run", "compensation_r
 COLLABORATION_REVISION = "20261112_0005"
 COLLABORATION_INDEX = "ix_process_instance_collaboration_lookup"
 COLLABORATION_FK = "fk_process_instance_definition_tenant"
-HEAD_REVISION = "20261221_0012"
+HEAD_REVISION = "20261222_0017"
 PROCESS_TENANT_INDEX = "m8f_bpmn_process_tenant_id_key"
 PROCESS_TENANT_FK = "fk_process_instance_process_tenant"
 PARENT_INDEXES = {
@@ -104,6 +105,52 @@ def test_fresh_migration_creates_signal_schema_and_is_repeatable(migration_datab
     assert_signal_schema(engine)
     command.upgrade(config, "head")
     assert_signal_schema(engine)
+
+
+def test_dmn_snapshot_upgrade_backfills_existing_sample_app_rows(migration_database):
+    engine, config = migration_database
+    command.upgrade(config, "head")
+    with engine.begin() as connection:
+        connection.execute(
+            M8flowTenantModel.__table__.insert().values(
+                id="dmn-existing",
+                name="DMN Existing",
+                slug="dmn-existing",
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO process_model_bpmn_version "
+                "(m8f_tenant_id, process_model_identifier, bpmn_xml_hash, "
+                "bpmn_xml_file_contents, dmn_xml_hash, dmn_xml_file_contents, "
+                "created_at) "
+                "VALUES ('dmn-existing', 'existing-model', 'bpmn-hash', "
+                "'<definitions />', 'existing-dmn-hash', '<definitions />', "
+                "CURRENT_TIMESTAMP)"
+            )
+        )
+
+    # Downgrade the sample migration over a populated table to reproduce an
+    # existing installation at the parent revision, then apply the upgrade.
+    command.downgrade(config, "20261222_0015")
+    command.upgrade(config, "20261222_0016")
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT dmn_xml_hash, dmn_xml_file_contents "
+                "FROM process_model_bpmn_version "
+                "WHERE process_model_identifier = 'existing-model'"
+            )
+        ).one()
+    assert row.dmn_xml_hash == hashlib.sha256(b"").hexdigest()
+    assert row.dmn_xml_file_contents is None
+    dmn_hash_column = next(
+        column
+        for column in inspect(engine).get_columns("process_model_bpmn_version")
+        if column["name"] == "dmn_xml_hash"
+    )
+    assert dmn_hash_column["default"] is None
 
 
 def test_upgrade_and_downgrade_task_search_schema(migration_database):
@@ -272,6 +319,23 @@ def test_upgrade_from_previous_head_adds_indexes_and_preserves_data(migration_da
     assert_signal_schema(engine)
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT value FROM secret")) == "keep me"
+        assert (
+            connection.scalar(
+                text('SELECT is_service_account FROM "user" WHERE service_id = :key'),
+                {"key": "preserved"},
+            )
+            is None
+        )
+        process_instance_columns = {
+            column["name"] for column in inspect(engine).get_columns("process_instance")
+        }
+        assert {
+            "start_input",
+            "start_caller_id",
+            "start_key",
+            "start_request_digest",
+            "execution_started_at",
+        } <= process_instance_columns
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version"))
             == "host-owned"

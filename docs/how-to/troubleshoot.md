@@ -44,6 +44,11 @@ with `ensure_v1_role`, as described in
 `GetPendingTasksQuery` with the user's `user_id` to see which work items they
 can claim. The error message names the check that failed.
 
+To find open work items without an eligible human owner, query with
+`GetPendingTasksQuery(tenant_id=..., unassigned_only=True)`. Check that a
+configured `fallback_group_id` names a tenant-qualified group with members who
+are not service accounts.
+
 ## A user doesn't see a task they expect
 
 **Cause:** one of the following:
@@ -54,6 +59,8 @@ can claim. The error message names the check that failed.
   it and logs a warning from the `m8flow_core.services.lane_assignment`
   logger.
 - The task has no lane, so it went to the user who started the instance.
+- Every normal owner is a service account, and no eligible fallback group
+  member is available.
 
 **Fix:** check your application's logs for the lane owner warning. Correct the
 owners in `lane_owners` when you import the definition, or list the lane in
@@ -149,6 +156,24 @@ for succeeds and does nothing. To see what happened, read the deliveries with
 
 **Fix:** re-run `ensure_v1_role` for the tenant's existing `manager` and
 `admin` roles.
+
+## A keyed start returns an instance without workflow state
+
+**Cause:** the process start was claimed, but the workflow state was not saved.
+This can happen if the host or process stops during start initialization.
+
+**Fix:** inspect the instance returned by `GetProcessInstanceQuery`. If
+`execution_started_at` is set and `workflow_state_json` is `None`, investigate
+whether the workflow ran any external effects before choosing a recovery
+action. First confirm that no other request is still processing this start:
+the marker is saved before workflow state, so a concurrent request can observe
+this state while the original request is still running. A caller timeout alone
+does not prove that the original request stopped. Repeating the same `start_key`
+with the same `start_caller_id` and process model returns the existing instance
+and does not run it again. Core does not provide an automatic recovery command
+for this state. If the host rolls back the transaction containing the workflow
+state, core clears the independent execution marker when no state was
+committed, so a retry with the same key can run the start again.
 
 ## A table is missing, or `alembic current` isn't at the head
 

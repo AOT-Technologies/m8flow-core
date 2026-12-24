@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import logging
 import math
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime, timedelta
+from threading import Thread
 from typing import Any, NoReturn, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -35,10 +37,15 @@ from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 from SpiffWorkflow.task import Task
 from SpiffWorkflow.util.task import TaskFilter, TaskState
-from sqlalchemy import delete, exists, select
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy import delete, exists, select, update
+from sqlalchemy import event as sqlalchemy_event
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import Connection, CursorResult, Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
 
+from m8flow_core.application.results import ProcessInstanceStartResult
 from m8flow_core.errors import (
     CompensationExecutionError,
     DataStoreConflictError,
@@ -47,9 +54,13 @@ from m8flow_core.errors import (
     NotFoundError,
     ServiceTaskExecutionError,
     StartConditionNotMetError,
+    StartKeyConflictError,
     ValidationError,
 )
-from m8flow_core.models.bpmn_process import BpmnProcessModel
+from m8flow_core.models.bpmn_process import (
+    BPMN_PROCESS_IDENTIFIER_KEY,
+    BpmnProcessModel,
+)
 from m8flow_core.models.bpmn_process_definition import (
     BpmnProcessDefinitionModel,
 )
@@ -217,6 +228,7 @@ def initialize_process_instance_workflow(
     bpmn_process_id: str | None = None,
     started_at: datetime | None = None,
     call_activity_resolver: CallActivityResolver | None = None,
+    use_independent_start_claim: bool = True,
 ) -> ProcessInstanceModel:
     process_instance = _load_process_instance(
         session,
@@ -252,6 +264,19 @@ def initialize_process_instance_workflow(
             parent_process_definition_id=process_instance.bpmn_process_definition_id,
         ),
     )
+    if process_instance.start_key is not None:
+        if use_independent_start_claim:
+            if not _claim_start_execution_before_first_step(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+                occurred_at=occurred_at,
+            ):
+                session.refresh(process_instance)
+                return process_instance
+        else:
+            process_instance.execution_started_at = occurred_at
+            session.flush()
     _seed_runtime_definitions(
         session,
         tenant_id=tenant_id,
@@ -267,6 +292,7 @@ def initialize_process_instance_workflow(
             process_instance_id=process_instance_id,
         ),
     )
+    _apply_start_input_to_workflow(workflow, process_instance.start_input)
     # A conditional-only process starts by hand only from data that meets a
     # condition; otherwise the conditional starts are left to the watcher.
     if not _settle_conditional_starts(workflow):
@@ -287,7 +313,10 @@ def initialize_process_instance_workflow(
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
-            autonomous_failure_state_persistence=True,
+            autonomous_failure_state_persistence=not (
+                isinstance(session.get_bind(), Connection)
+                and process_instance.start_key is not None
+            ),
         )
     except WorkflowTaskException as exc:
         _transition_failed_workflow_task_if_needed(
@@ -322,6 +351,207 @@ def initialize_process_instance_from_definition(
     bpmn_process_id: str | None = None,
     call_activity_resolver: CallActivityResolver | None = None,
     collaboration_correlation_key: str | None = None,
+    start_input: dict[str, Any] | None = None,
+    start_key: str | None = None,
+    start_caller_id: str | None = None,
+    start_input_max_bytes: int | None = None,
+) -> ProcessInstanceModel | ProcessInstanceStartResult:
+    _validate_start_input(
+        start_input, submission_metadata, start_input_max_bytes=start_input_max_bytes
+    )
+    _validate_start_key(start_key, start_caller_id)
+    ensure_user_belongs_to_tenant(
+        session, tenant_id=tenant_id, user_id=process_initiator_id
+    )
+    definition = _load_process_definition(
+        session,
+        tenant_id=tenant_id,
+        bpmn_process_definition_id=bpmn_process_definition_id,
+    )
+    model_identifier = definition.process_model_identifier or str(definition.id)
+    require_command_authorization(
+        session,
+        tenant_id=tenant_id,
+        actor_user_id=process_initiator_id,
+        command_key=PROCESS_START_COMMAND,
+        resource_type="process_model",
+        resource_id=model_identifier,
+        metadata=_process_start_authorization_metadata(
+            process_definition=definition,
+            requested_bpmn_process_id=bpmn_process_id,
+        ),
+    )
+    digest = _start_request_digest(
+        process_model_identifier=model_identifier,
+        # Only include an explicitly requested participant in the request
+        # digest. A single-process definition's implicit BPMN process ID can
+        # change between versions without changing the caller's start request.
+        participant=bpmn_process_id,
+        start_input=start_input,
+        submission_metadata=submission_metadata,
+    )
+    if start_key is not None:
+        if start_caller_id is None:
+            raise ValidationError("A start_caller_id is required when start_key is set")
+        existing = _find_start_key(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=model_identifier,
+            start_caller_id=start_caller_id,
+            start_key=start_key,
+        )
+        if existing is not None:
+            _require_matching_start_digest(
+                existing,
+                digest,
+                collaboration_correlation_key=collaboration_correlation_key,
+            )
+            if (
+                existing.workflow_state_json is None
+                and existing.execution_started_at is None
+                and existing.status == ProcessInstanceStatus.not_started.value
+            ):
+                resumed = _resume_interrupted_start(
+                    session,
+                    process_instance=existing,
+                    call_activity_resolver=call_activity_resolver,
+                )
+                if resumed is not None:
+                    return _process_instance_start_result(
+                        resumed, created=False, start_key=start_key
+                    )
+            return _process_instance_start_result(
+                existing, created=False, start_key=start_key
+            )
+
+    try:
+        if _process_start_uses_shared_transaction(session, definition):
+            if session.get_bind().dialect.name == "sqlite":
+                connection = session.connection()
+                driver_connection = connection.connection.driver_connection
+                if driver_connection is None or not driver_connection.in_transaction:
+                    # SQLite otherwise treats the savepoint as the outermost
+                    # transaction, and releasing it commits caller work.
+                    connection.exec_driver_sql("BEGIN")
+            with session.begin_nested() as start_transaction:
+                try:
+                    instance = _initialize_process_instance_from_definition(
+                        session,
+                        tenant_id=tenant_id,
+                        bpmn_process_definition_id=bpmn_process_definition_id,
+                        process_initiator_id=process_initiator_id,
+                        submission_metadata=submission_metadata,
+                        summary=summary,
+                        process_version=process_version,
+                        started_at=started_at,
+                        bpmn_process_id=bpmn_process_id,
+                        call_activity_resolver=call_activity_resolver,
+                        collaboration_correlation_key=collaboration_correlation_key,
+                        start_input=start_input,
+                        start_key=start_key,
+                        start_caller_id=start_caller_id,
+                        start_request_digest=(
+                            digest if start_key is not None else None
+                        ),
+                    )
+                except (
+                    CompensationExecutionError,
+                    DataStoreConflictError,
+                    DataStoreExecutionError,
+                    ServiceTaskExecutionError,
+                    WorkflowTaskException,
+                ):
+                    # Shared-transaction paths cannot persist recovery state
+                    # in an independent session. Keep the error transition in
+                    # the caller's transaction so they can commit or roll it
+                    # back, on any supported database.
+                    start_transaction.commit()
+                    raise
+        else:
+            instance = _initialize_process_instance_from_definition(
+                session,
+                tenant_id=tenant_id,
+                bpmn_process_definition_id=bpmn_process_definition_id,
+                process_initiator_id=process_initiator_id,
+                submission_metadata=submission_metadata,
+                summary=summary,
+                process_version=process_version,
+                started_at=started_at,
+                bpmn_process_id=bpmn_process_id,
+                call_activity_resolver=call_activity_resolver,
+                collaboration_correlation_key=collaboration_correlation_key,
+                start_input=start_input,
+                start_key=start_key,
+                start_caller_id=start_caller_id,
+                start_request_digest=(digest if start_key is not None else None),
+            )
+    except IntegrityError as exc:
+        if start_key is None or not _is_start_key_unique_violation(exc):
+            raise
+        existing = _find_start_key(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=model_identifier,
+            start_caller_id=cast(str, start_caller_id),
+            start_key=start_key,
+        )
+        if existing is None:
+            raise
+        _require_matching_start_digest(
+            existing,
+            digest,
+            collaboration_correlation_key=collaboration_correlation_key,
+        )
+        if (
+            existing.workflow_state_json is None
+            and existing.execution_started_at is None
+            and existing.status == ProcessInstanceStatus.not_started.value
+        ):
+            resumed = _resume_interrupted_start(
+                session,
+                process_instance=existing,
+                call_activity_resolver=call_activity_resolver,
+            )
+            if resumed is not None:
+                return _process_instance_start_result(
+                    resumed, created=False, start_key=start_key
+                )
+        return _process_instance_start_result(
+            existing, created=False, start_key=start_key
+        )
+    return _process_instance_start_result(instance, created=True, start_key=start_key)
+
+
+def _process_instance_start_result(
+    instance: ProcessInstanceModel,
+    *,
+    created: bool,
+    start_key: str | None,
+) -> ProcessInstanceModel | ProcessInstanceStartResult:
+    # Keep the established return type for starts that don't opt into
+    # idempotency. The result wrapper is needed only to report key reuse.
+    if start_key is None:
+        return instance
+    return ProcessInstanceStartResult(instance, created)
+
+
+def _initialize_process_instance_from_definition(
+    session: Session,
+    *,
+    tenant_id: str,
+    bpmn_process_definition_id: int,
+    process_initiator_id: int,
+    submission_metadata: Mapping[str, Any] | None = None,
+    summary: str | None = None,
+    process_version: int = 1,
+    started_at: datetime | None = None,
+    bpmn_process_id: str | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
+    collaboration_correlation_key: str | None = None,
+    start_input: dict[str, Any] | None = None,
+    start_key: str | None = None,
+    start_caller_id: str | None = None,
+    start_request_digest: str | None = None,
 ) -> ProcessInstanceModel:
     ensure_user_belongs_to_tenant(
         session,
@@ -358,10 +588,14 @@ def initialize_process_instance_from_definition(
                 bpmn_process_id=bpmn_process_id,
                 collaboration_correlation_key=collaboration_correlation_key,
                 submission_metadata=submission_metadata,
+                start_input=start_input,
                 summary=summary,
                 process_version=process_version,
                 started_at=started_at,
                 call_activity_resolver=call_activity_resolver,
+                start_key=start_key,
+                start_caller_id=start_caller_id,
+                start_request_digest=start_request_digest,
             )
     if collaboration_correlation_key is not None:
         raise ValidationError("A correlation key requires a collaboration definition")
@@ -373,6 +607,7 @@ def initialize_process_instance_from_definition(
         _require_source_bpmn_xml(process_definition),
         bpmn_process_id=bpmn_process_id,
         submission_metadata=submission_metadata,
+        start_input=start_input,
     )
     process_instance, selected_process_id = _prepare_process_instance_from_definition(
         session,
@@ -385,6 +620,10 @@ def initialize_process_instance_from_definition(
         process_version=process_version,
         started_at=started_at,
         bpmn_process_id=bpmn_process_id,
+        start_input=start_input,
+        start_key=start_key,
+        start_caller_id=start_caller_id,
+        start_request_digest=start_request_digest,
     )
 
     return initialize_process_instance_workflow(
@@ -396,6 +635,7 @@ def initialize_process_instance_from_definition(
         bpmn_process_id=selected_process_id,
         started_at=started_at,
         call_activity_resolver=call_activity_resolver,
+        use_independent_start_claim=not isinstance(session.get_bind(), Connection),
     )
 
 
@@ -585,6 +825,10 @@ def _start_collaboration_participant(
     bpmn_process_id: str | None,
     collaboration_correlation_key: str | None = None,
     submission_metadata: Mapping[str, Any] | None = None,
+    start_input: dict[str, Any] | None = None,
+    start_key: str | None = None,
+    start_caller_id: str | None = None,
+    start_request_digest: str | None = None,
     summary: str | None = None,
     process_version: int = 1,
     started_at: datetime | None = None,
@@ -616,6 +860,10 @@ def _start_collaboration_participant(
         process_model_identifier=process_definition.process_model_identifier,
         process_initiator_id=process_initiator_id,
         submission_metadata=submission_metadata,
+        start_input=start_input,
+        start_key=start_key,
+        start_caller_id=start_caller_id,
+        start_request_digest=start_request_digest,
         summary=summary,
         process_version=process_version,
         started_at=occurred_at,
@@ -645,6 +893,16 @@ def _start_collaboration_participant(
         workflow._m8f_timer_start_occurrence_task_spec_name = (  # type: ignore[attr-defined]
             start_event_id
         )
+    if start_key is not None and not (
+        _claim_start_execution_before_first_step(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            occurred_at=occurred_at,
+        )
+    ):
+        session.refresh(process_instance)
+        return process_instance
     _seed_runtime_definitions(
         session,
         tenant_id=tenant_id,
@@ -658,6 +916,7 @@ def _start_collaboration_participant(
             session, tenant_id=tenant_id, process_instance_id=process_instance.id
         ),
     )
+    _apply_start_input_to_workflow(workflow, process_instance.start_input)
     _activate_collaboration_start(
         workflow,
         start_event_id=start_event_id,
@@ -1215,6 +1474,10 @@ def _prepare_process_instance_from_definition(
     process_version: int,
     started_at: datetime | None,
     bpmn_process_id: str | None,
+    start_input: dict[str, Any] | None = None,
+    start_key: str | None = None,
+    start_caller_id: str | None = None,
+    start_request_digest: str | None = None,
 ) -> tuple[ProcessInstanceModel, str]:
     # Publications, receipts and signal instances share the caller's transaction.
     source = process_definition.source_bpmn_xml or ""
@@ -1235,6 +1498,10 @@ def _prepare_process_instance_from_definition(
             process_model_identifier=process_model_identifier,
             process_initiator_id=process_initiator_id,
             submission_metadata=submission_metadata,
+            start_input=start_input,
+            start_key=start_key,
+            start_caller_id=start_caller_id,
+            start_request_digest=start_request_digest,
             summary=summary,
             process_version=process_version,
             started_at=started_at,
@@ -1247,6 +1514,10 @@ def _prepare_process_instance_from_definition(
         process_model_identifier=process_model_identifier,
         process_initiator_id=process_initiator_id,
         submission_metadata=submission_metadata,
+        start_input=start_input,
+        start_key=start_key,
+        start_caller_id=start_caller_id,
+        start_request_digest=start_request_digest,
         summary=summary,
         process_version=process_version,
         started_at=started_at,
@@ -1268,6 +1539,10 @@ def _prepare_process_instance_from_definition(
         process_model_identifier=process_model_identifier,
         process_initiator_id=process_initiator_id,
         submission_metadata=submission_metadata,
+        start_input=start_input,
+        start_key=start_key,
+        start_caller_id=start_caller_id,
+        start_request_digest=start_request_digest,
         summary=summary,
         process_version=process_version,
         started_at=started_at,
@@ -1287,11 +1562,25 @@ def _prepare_process_instance_baseline_in_independent_session(
     process_version: int,
     started_at: datetime | None,
     bpmn_process_id: str | None,
+    start_input: dict[str, Any] | None = None,
+    start_key: str | None = None,
+    start_caller_id: str | None = None,
+    start_request_digest: str | None = None,
 ) -> tuple[int, str] | None:
     if "compensateEventDefinition" in (process_definition.source_bpmn_xml or ""):
         return None
     engine = _session_engine(session)
-    if engine is None or process_definition.id is None:
+    if (
+        engine is None
+        or process_definition.id is None
+        or (isinstance(session.get_bind(), Connection) and start_key is not None)
+    ):
+        return None
+    # SQLite in-memory engines may hand multiple Sessions the same DBAPI
+    # connection. Committing this "independent" Session can then commit the
+    # caller's transaction and invalidate its active savepoint. SQLite starts
+    # must stay in the caller's transaction, as decided above.
+    if engine.dialect.name == "sqlite":
         return None
 
     autonomous_session = Session(
@@ -1323,6 +1612,10 @@ def _prepare_process_instance_baseline_in_independent_session(
                 process_model_identifier=process_model_identifier,
                 process_initiator_id=process_initiator_id,
                 submission_metadata=submission_metadata,
+                start_input=start_input,
+                start_key=start_key,
+                start_caller_id=start_caller_id,
+                start_request_digest=start_request_digest,
                 summary=summary,
                 process_version=process_version,
                 started_at=started_at,
@@ -1347,6 +1640,10 @@ def _prepare_process_instance_from_definition_in_session(
     process_version: int,
     started_at: datetime | None,
     bpmn_process_id: str | None,
+    start_input: dict[str, Any] | None = None,
+    start_key: str | None = None,
+    start_caller_id: str | None = None,
+    start_request_digest: str | None = None,
 ) -> tuple[ProcessInstanceModel, str]:
     source_bpmn_xml = _require_source_bpmn_xml(process_definition)
 
@@ -1384,6 +1681,10 @@ def _prepare_process_instance_from_definition_in_session(
         created_at=started_at,
         updated_at=started_at,
     )
+    process_instance.start_input = start_input
+    process_instance.start_caller_id = start_caller_id
+    process_instance.start_key = start_key
+    process_instance.start_request_digest = start_request_digest
     # Keep the inserted ORM row attached through a caller rollback. A lazy
     # reload after the flush can leave a second identity for a rolled-back row.
     process_instance.bpmn_process = bpmn_process
@@ -1403,6 +1704,7 @@ def _prepare_process_instance_from_definition_in_session(
         tenant_id=tenant_id,
         process_model_identifier=process_model_identifier,
         bpmn_xml_text=process_definition.source_bpmn_xml,
+        dmn_xml_text=process_definition.source_dmn_xml,
         occurred_at=metadata_timestamp,
     ).id
     for key, value in (submission_metadata or {}).items():
@@ -1850,6 +2152,7 @@ def _run_workflow_with_service_task_failure_handling(
     ) as exc:
         if (
             autonomous_failure_state_persistence
+            and session.get_bind().dialect.name != "sqlite"
             and _failure_state_may_use_independent_session(process_instance, workflow)
             and _persist_workflow_task_failure_state_in_independent_session(
                 session,
@@ -1882,6 +2185,7 @@ def _run_workflow_with_service_task_failure_handling(
         )
         if (
             autonomous_failure_state_persistence
+            and session.get_bind().dialect.name != "sqlite"
             and _failure_state_may_use_independent_session(process_instance, workflow)
             and _persist_workflow_task_failure_state_in_independent_session(
                 session,
@@ -2242,7 +2546,10 @@ def _resolve_or_create_bpmn_process(
         bpmn_process_definition_id=process_definition.id,
         top_level_process_id=None,
         direct_parent_process_id=None,
-        properties_json={"root": process_identifier},
+        properties_json={
+            "root": process_identifier,
+            BPMN_PROCESS_IDENTIFIER_KEY: process_identifier,
+        },
         json_data_hash=JsonDataModel.create_or_update_from_payload(
             session,
             tenant_id,
@@ -2265,6 +2572,7 @@ def _ensure_bpmn_version_snapshot(
     tenant_id: str,
     process_model_identifier: str,
     bpmn_xml_text: str | bytes | None,
+    dmn_xml_text: str | bytes | None,
     occurred_at: datetime,
 ) -> ProcessModelBpmnVersionModel:
     if bpmn_xml_text is None:
@@ -2276,12 +2584,21 @@ def _ensure_bpmn_version_snapshot(
         else bpmn_xml_text
     )
     bpmn_xml_hash = hashlib.sha256(normalized_bpmn_xml.encode("utf-8")).hexdigest()
+    normalized_dmn_xml = (
+        dmn_xml_text.decode("utf-8")
+        if isinstance(dmn_xml_text, bytes)
+        else dmn_xml_text
+    )
+    dmn_xml_hash = hashlib.sha256(
+        (normalized_dmn_xml or "").encode("utf-8")
+    ).hexdigest()
     snapshot = session.scalar(
         select(ProcessModelBpmnVersionModel).where(
             ProcessModelBpmnVersionModel.m8f_tenant_id == tenant_id,
             ProcessModelBpmnVersionModel.process_model_identifier
             == process_model_identifier,
             ProcessModelBpmnVersionModel.bpmn_xml_hash == bpmn_xml_hash,
+            ProcessModelBpmnVersionModel.dmn_xml_hash == dmn_xml_hash,
         )
     )
     if snapshot is None:
@@ -2290,6 +2607,8 @@ def _ensure_bpmn_version_snapshot(
             process_model_identifier=process_model_identifier,
             bpmn_xml_hash=bpmn_xml_hash,
             bpmn_xml_file_contents=normalized_bpmn_xml,
+            dmn_xml_hash=dmn_xml_hash,
+            dmn_xml_file_contents=normalized_dmn_xml,
             created_at=occurred_at,
         )
         session.add(snapshot)
@@ -2322,11 +2641,696 @@ def _select_process_identifier(
     return bpmn_process_id
 
 
+_START_INPUT_MAX_BYTES = 1_048_576
+_START_INPUT_MAX_NESTING = 100
+
+
+def _validate_start_input(
+    start_input: dict[str, Any] | None,
+    submission_metadata: Mapping[str, Any] | None,
+    *,
+    start_input_max_bytes: int | None = None,
+) -> None:
+    if start_input_max_bytes is not None and (
+        isinstance(start_input_max_bytes, bool)
+        or not isinstance(start_input_max_bytes, int)
+        or start_input_max_bytes <= 0
+    ):
+        raise ValidationError("start_input_max_bytes must be a positive integer")
+    max_bytes = (
+        _START_INPUT_MAX_BYTES
+        if start_input_max_bytes is None
+        else start_input_max_bytes
+    )
+    if start_input is None:
+        return
+    if not isinstance(start_input, dict):
+        raise ValidationError("start_input must be a JSON object")
+
+    def validate_json_value(
+        value: object,
+        path: str,
+        depth: int = 1,
+        ancestors: frozenset[int] = frozenset(),
+    ) -> None:
+        if isinstance(value, (list, dict)) and id(value) in ancestors:
+            raise ValidationError(
+                "start_input must be finite-depth JSON without circular references"
+            )
+        if depth > _START_INPUT_MAX_NESTING:
+            raise ValidationError("start_input must not exceed 100 nested JSON levels")
+        if value is None or isinstance(value, (str, bool, int)):
+            return
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValidationError(f"start_input {path} must be a finite number")
+            return
+        if isinstance(value, list):
+            nested_ancestors = ancestors | {id(value)}
+            for index, item in enumerate(value):
+                validate_json_value(
+                    item, f"{path}[{index}]", depth + 1, nested_ancestors
+                )
+            return
+        if isinstance(value, dict):
+            nested_ancestors = ancestors | {id(value)}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise ValidationError(f"start_input {path} keys must be strings")
+                validate_json_value(item, f"{path}.{key}", depth + 1, nested_ancestors)
+            return
+        raise ValidationError(
+            f"start_input {path} contains unsupported JSON value {type(value).__name__}"
+        )
+
+    try:
+        for key, value in start_input.items():
+            if not isinstance(key, str):
+                raise ValidationError("start_input top-level keys must be strings")
+            if key in {"lane_owners", "data_objects"} or key.startswith("__m8f_"):
+                raise ValidationError(f"start_input key {key!r} is reserved")
+            if submission_metadata is not None and key in submission_metadata:
+                raise ValidationError(
+                    f"start_input key {key!r} also appears in submission_metadata"
+                )
+            validate_json_value(value, key)
+    except RecursionError as exc:
+        raise ValidationError(
+            "start_input must be finite-depth JSON without circular references"
+        ) from exc
+    try:
+        serialized = json.dumps(
+            start_input,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+    except (RecursionError, TypeError, ValueError) as exc:
+        raise ValidationError(
+            "start_input must be finite-depth JSON without circular references"
+        ) from exc
+    try:
+        serialized_size = len(serialized.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValidationError("start_input must contain valid UTF-8 text") from exc
+    if serialized_size > max_bytes:
+        raise ValidationError(
+            f"start_input exceeds the serialized UTF-8 size limit of {max_bytes} bytes"
+        )
+
+
+def _validate_start_key(start_key: str | None, start_caller_id: str | None) -> None:
+    if start_key is None:
+        if start_caller_id is not None:
+            raise ValidationError("A start caller requires a start key")
+        return
+    if (
+        not isinstance(start_key, str)
+        or not start_key.strip()
+        or len(start_key) > 255
+        or "\x00" in start_key
+    ):
+        raise ValidationError("A start key must contain 1 to 255 characters")
+    try:
+        start_key.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError("A start key must contain valid UTF-8 text") from exc
+    if (
+        not isinstance(start_caller_id, str)
+        or not start_caller_id.strip()
+        or len(start_caller_id) > 255
+        or "\x00" in start_caller_id
+    ):
+        raise ValidationError(
+            "A start_caller_id must contain 1 to 255 characters when start_key is set"
+        )
+    try:
+        start_caller_id.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError(
+            "A start_caller_id must contain valid UTF-8 text"
+        ) from exc
+
+
+def _start_request_digest(
+    *,
+    process_model_identifier: str,
+    participant: str | None,
+    start_input: Mapping[str, Any] | None,
+    submission_metadata: Mapping[str, Any] | None,
+) -> str:
+    request = {
+        "process_model_identifier": process_model_identifier,
+        "participant": participant,
+        "start_input": start_input,
+        "submission_metadata": {
+            key: str(value)
+            for key, value in sorted((submission_metadata or {}).items())
+        },
+    }
+    try:
+        canonical = json.dumps(
+            request,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except RecursionError as exc:
+        raise ValidationError(
+            "start_input must not exceed 100 nested JSON levels"
+        ) from exc
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _find_start_key(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_model_identifier: str,
+    start_caller_id: str,
+    start_key: str,
+) -> ProcessInstanceModel | None:
+    return session.scalar(
+        select(ProcessInstanceModel)
+        .where(
+            ProcessInstanceModel.m8f_tenant_id == tenant_id,
+            ProcessInstanceModel.process_model_identifier == process_model_identifier,
+            ProcessInstanceModel.start_caller_id == start_caller_id,
+            ProcessInstanceModel.start_key == start_key,
+        )
+        .execution_options(populate_existing=True)
+    )
+
+
+def _require_matching_start_digest(
+    instance: ProcessInstanceModel,
+    request_digest: str,
+    *,
+    collaboration_correlation_key: str | None = None,
+) -> None:
+    if instance.start_request_digest != request_digest or (
+        collaboration_correlation_key is not None
+        and instance.collaboration_correlation_key != collaboration_correlation_key
+    ):
+        raise StartKeyConflictError(
+            "The start key was already used with different request inputs"
+        )
+
+
+def _is_start_key_unique_violation(exc: IntegrityError) -> bool:
+    diagnostic = getattr(getattr(exc, "orig", None), "diag", None)
+    if getattr(diagnostic, "constraint_name", None) == (
+        "uq_process_instance_start_scope_key"
+    ):
+        return True
+    message = str(getattr(exc, "orig", exc)).lower()
+    if any(
+        index_name in message
+        for index_name in (
+            "uq_process_instance_start_scope_key",
+            "uq_process_instance_tenant_start_key",
+        )
+    ):
+        return True
+    return (
+        "unique constraint failed: process_instance.m8f_tenant_id, "
+        "process_instance.start_caller_id, "
+        "process_instance.process_model_identifier, process_instance.start_key"
+    ) in message
+
+
+def _process_start_uses_shared_transaction(
+    session: Session, process_definition: BpmnProcessDefinitionModel
+) -> bool:
+    source = process_definition.source_bpmn_xml or ""
+    if (
+        "compensateEventDefinition" in source
+        or _session_engine(session) is None
+        or isinstance(session.get_bind(), Connection)
+        or session.get_bind().dialect.name == "sqlite"
+    ):
+        return True
+    return any(
+        tag in source
+        for tag in (
+            "signalEventDefinition",
+            "messageEventDefinition",
+            "receiveTask",
+            "dataStore",
+            "callActivity",
+        )
+    )
+
+
+_PENDING_START_CLAIMS_KEY = "_m8f_pending_independent_start_claims"
+_COMMITTING_START_CLAIMS_KEY = "_m8f_committing_independent_start_claims"
+_START_CLAIM_HOOKS_KEY = "_m8f_start_claim_rollback_hooks_registered"
+_START_CLAIM_COMMIT_ERROR_ROLLBACK_KEY = "_m8f_start_claim_commit_error_rollback"
+
+
+def _finish_pending_start_claims(
+    engine: Engine, claims: Sequence[tuple[str, int, datetime]]
+) -> None:
+    try:
+        with Session(bind=engine, autoflush=False) as cleanup_session:
+            for tenant_id, process_instance_id, claimed_at in claims:
+                process_instance = cleanup_session.scalar(
+                    select(ProcessInstanceModel).where(
+                        ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                        ProcessInstanceModel.id == process_instance_id,
+                        ProcessInstanceModel.execution_started_at == claimed_at,
+                    )
+                )
+                if (
+                    process_instance is not None
+                    and process_instance.workflow_state_json is None
+                ):
+                    process_instance.execution_started_at = None
+            cleanup_session.commit()
+    except Exception:
+        logger.exception(
+            "Could not clear keyed-start execution claims after caller rollback"
+        )
+
+
+def _schedule_pending_start_claim_cleanup(
+    engine: Engine, claims: Sequence[tuple[str, int, datetime]]
+) -> None:
+    # ConnectionEvents.rollback and rollback_savepoint fire before the DBAPI
+    # transaction is rolled back. Run the cleanup separately so it cannot wait
+    # on locks still held by the caller's transaction and prevent that rollback.
+    Thread(
+        target=_finish_pending_start_claims,
+        args=(engine, tuple(claims)),
+        name="m8f-start-claim-cleanup",
+        daemon=False,
+    ).start()
+
+
+def _claim_transaction_is_rolled_back(owner: Any, rolled_back: Any) -> bool:
+    transaction = owner
+    while transaction is not None:
+        if transaction is rolled_back:
+            return True
+        transaction = transaction.parent
+    return False
+
+
+def _discard_pending_start_claims(session: Session) -> None:
+    # A savepoint commit is not the caller's transaction boundary. Reparent
+    # its claims so an outer rollback can still clear them.
+    nested_transaction = session.get_nested_transaction()
+    if nested_transaction is not None:
+        parent = nested_transaction.parent
+        pending = session.info.get(_PENDING_START_CLAIMS_KEY, ())
+        if pending:
+            session.info[_PENDING_START_CLAIMS_KEY] = [
+                (
+                    tenant_id,
+                    process_instance_id,
+                    claimed_at,
+                    parent if owner is nested_transaction else owner,
+                )
+                for tenant_id, process_instance_id, claimed_at, owner in pending
+            ]
+        return
+    session.info.pop(_PENDING_START_CLAIMS_KEY, None)
+
+
+def _clear_pending_start_claims_after_rollback(
+    session: Session, previous_transaction: Any
+) -> None:
+    pending = session.info.get(_PENDING_START_CLAIMS_KEY, ())
+    if not pending:
+        return
+    rolled_back = []
+    remaining = []
+    for tenant_id, process_instance_id, claimed_at, owner in pending:
+        claim = (tenant_id, process_instance_id, claimed_at)
+        if _claim_transaction_is_rolled_back(owner, previous_transaction):
+            rolled_back.append(claim)
+        else:
+            remaining.append((tenant_id, process_instance_id, claimed_at, owner))
+    if remaining:
+        session.info[_PENDING_START_CLAIMS_KEY] = remaining
+    else:
+        session.info.pop(_PENDING_START_CLAIMS_KEY, None)
+    if rolled_back:
+        engine = _session_engine(session)
+        if engine is not None:
+            _finish_pending_start_claims(engine, rolled_back)
+
+
+def _finish_session_transaction_claims(session: Session, transaction: Any) -> None:
+    pending = session.info.get(_PENDING_START_CLAIMS_KEY, ())
+    if not pending:
+        return
+    if transaction.parent is None:
+        claims = [
+            (tenant_id, process_instance_id, claimed_at)
+            for tenant_id, process_instance_id, claimed_at, _owner in pending
+        ]
+        session.info.pop(_PENDING_START_CLAIMS_KEY, None)
+        engine = _session_engine(session)
+        if engine is not None:
+            _finish_pending_start_claims(engine, claims)
+
+
+def _clear_connection_start_claims_after_rollback(connection: Connection) -> None:
+    if connection.info.get(_START_CLAIM_COMMIT_ERROR_ROLLBACK_KEY):
+        return
+    claims = connection.info.pop(_PENDING_START_CLAIMS_KEY, ())
+    connection.info.pop(_COMMITTING_START_CLAIMS_KEY, None)
+    if claims:
+        _schedule_pending_start_claim_cleanup(
+            connection.engine,
+            [
+                (tenant_id, process_instance_id, claimed_at)
+                for tenant_id, process_instance_id, claimed_at, _path in claims
+            ],
+        )
+
+
+def _mark_connection_start_claims_committing(connection: Connection) -> None:
+    claims = connection.info.pop(_PENDING_START_CLAIMS_KEY, ())
+    if claims:
+        connection.info[_COMMITTING_START_CLAIMS_KEY] = claims
+
+
+def _clear_connection_savepoint_claims(
+    connection: Connection, savepoint: str, _context: Any
+) -> None:
+    pending = connection.info.get(_PENDING_START_CLAIMS_KEY, ())
+    rolled_back = []
+    remaining = []
+    for tenant_id, process_instance_id, claimed_at, path in pending:
+        claim = (tenant_id, process_instance_id, claimed_at)
+        if savepoint in path:
+            rolled_back.append(claim)
+        else:
+            remaining.append((tenant_id, process_instance_id, claimed_at, path))
+    if remaining:
+        connection.info[_PENDING_START_CLAIMS_KEY] = remaining
+    else:
+        connection.info.pop(_PENDING_START_CLAIMS_KEY, None)
+    if rolled_back:
+        _schedule_pending_start_claim_cleanup(connection.engine, rolled_back)
+
+
+def _reparent_connection_savepoint_claims(
+    connection: Connection, savepoint: str, _context: Any
+) -> None:
+    pending = connection.info.get(_PENDING_START_CLAIMS_KEY, ())
+    if pending:
+        connection.info[_PENDING_START_CLAIMS_KEY] = [
+            (
+                tenant_id,
+                process_instance_id,
+                claimed_at,
+                tuple(name for name in path if name != savepoint),
+            )
+            for tenant_id, process_instance_id, claimed_at, path in pending
+        ]
+
+
+def _clear_connection_start_claims_after_commit_error(
+    exception_context: Any,
+) -> None:
+    connection = exception_context.connection
+    if (
+        connection is not None
+        and exception_context.statement is None
+        and (
+            connection.info.get(_PENDING_START_CLAIMS_KEY)
+            or connection.info.get(_COMMITTING_START_CLAIMS_KEY)
+        )
+    ):
+        connection.info[_START_CLAIM_COMMIT_ERROR_ROLLBACK_KEY] = True
+        try:
+            # A failed DBAPI commit can leave the database transaction open.
+            # Roll it back before a separate session clears the claim.
+            connection.rollback()
+        except Exception:
+            logger.exception("Could not roll back a failed keyed-start commit")
+        finally:
+            connection.info.pop(_START_CLAIM_COMMIT_ERROR_ROLLBACK_KEY, None)
+        claims = connection.info.pop(_COMMITTING_START_CLAIMS_KEY, ())
+        claims += connection.info.pop(_PENDING_START_CLAIMS_KEY, ())
+        if claims:
+            _finish_pending_start_claims(
+                connection.engine,
+                [
+                    (tenant_id, process_instance_id, claimed_at)
+                    for tenant_id, process_instance_id, claimed_at, _path in claims
+                ],
+            )
+
+
+def _track_independent_start_claim(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance: ProcessInstanceModel,
+    claimed_at: datetime,
+) -> None:
+    bind = session.get_bind()
+    if isinstance(bind, Connection):
+        if not sqlalchemy_event.contains(
+            bind, "rollback", _clear_connection_start_claims_after_rollback
+        ):
+            sqlalchemy_event.listen(
+                bind, "commit", _mark_connection_start_claims_committing
+            )
+            sqlalchemy_event.listen(
+                bind,
+                "rollback",
+                _clear_connection_start_claims_after_rollback,
+            )
+            sqlalchemy_event.listen(
+                bind,
+                "rollback_savepoint",
+                _clear_connection_savepoint_claims,
+            )
+            sqlalchemy_event.listen(
+                bind,
+                "release_savepoint",
+                _reparent_connection_savepoint_claims,
+            )
+        engine = bind.engine
+        if not sqlalchemy_event.contains(
+            engine, "handle_error", _clear_connection_start_claims_after_commit_error
+        ):
+            sqlalchemy_event.listen(
+                engine,
+                "handle_error",
+                _clear_connection_start_claims_after_commit_error,
+            )
+        current_savepoint = bind.get_nested_transaction()
+        path: list[str] = []
+        while current_savepoint is not None:
+            path.append(current_savepoint._savepoint)
+            current_savepoint = current_savepoint._previous_nested
+        # A prior successful transaction leaves its claims in the committing
+        # slot until this connection is used again. They are no longer eligible
+        # for rollback cleanup.
+        bind.info.pop(_COMMITTING_START_CLAIMS_KEY, None)
+        claims = bind.info.setdefault(_PENDING_START_CLAIMS_KEY, [])
+        claims.append((tenant_id, process_instance.id, claimed_at, tuple(path)))
+        return
+    if not session.info.get(_START_CLAIM_HOOKS_KEY):
+        sqlalchemy_event.listen(session, "after_commit", _discard_pending_start_claims)
+        sqlalchemy_event.listen(
+            session,
+            "after_soft_rollback",
+            _clear_pending_start_claims_after_rollback,
+        )
+        sqlalchemy_event.listen(
+            session,
+            "after_transaction_end",
+            _finish_session_transaction_claims,
+        )
+        session.info[_START_CLAIM_HOOKS_KEY] = True
+    owner = session.get_nested_transaction() or session.get_transaction()
+    claims = session.info.setdefault(_PENDING_START_CLAIMS_KEY, [])
+    claims.append((tenant_id, process_instance.id, claimed_at, owner))
+
+
+def _claim_start_execution_independently(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance: ProcessInstanceModel,
+) -> bool:
+    engine = _session_engine(session)
+    if engine is None:
+        return False
+    started_at = datetime.now(UTC)
+    if engine.dialect.name == "sqlite":
+        result = session.execute(
+            update(ProcessInstanceModel)
+            .where(
+                ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                ProcessInstanceModel.id == process_instance.id,
+                ProcessInstanceModel.execution_started_at.is_(None),
+            )
+            .values(execution_started_at=started_at)
+        )
+        session.flush()
+        claimed = isinstance(result, CursorResult) and result.rowcount == 1
+        session.refresh(process_instance, attribute_names=["execution_started_at"])
+        return claimed
+    claim_session = Session(bind=engine, autoflush=False, expire_on_commit=False)
+    instance_visible_to_claim_session = False
+    try:
+        result = claim_session.execute(
+            update(ProcessInstanceModel)
+            .where(
+                ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                ProcessInstanceModel.id == process_instance.id,
+                ProcessInstanceModel.execution_started_at.is_(None),
+            )
+            .values(execution_started_at=started_at)
+        )
+        claimed = isinstance(result, CursorResult) and result.rowcount == 1
+        if not claimed:
+            instance_visible_to_claim_session = (
+                claim_session.scalar(
+                    select(ProcessInstanceModel.id).where(
+                        ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                        ProcessInstanceModel.id == process_instance.id,
+                    )
+                )
+                is not None
+            )
+        claim_session.commit()
+    except Exception:
+        claim_session.rollback()
+        raise
+    finally:
+        claim_session.close()
+    if not claimed and not instance_visible_to_claim_session:
+        # The process instance may still be uncommitted in the caller's
+        # transaction (for example, when its definition was just imported).
+        # In that case the independent session cannot claim it; set the marker
+        # through the caller's transaction instead of returning an unstarted
+        # instance.
+        result = session.execute(
+            update(ProcessInstanceModel)
+            .where(
+                ProcessInstanceModel.m8f_tenant_id == tenant_id,
+                ProcessInstanceModel.id == process_instance.id,
+                ProcessInstanceModel.execution_started_at.is_(None),
+            )
+            .values(execution_started_at=started_at)
+        )
+        session.flush()
+        claimed = isinstance(result, CursorResult) and result.rowcount == 1
+    session.refresh(process_instance, attribute_names=["execution_started_at"])
+    if claimed:
+        _track_independent_start_claim(
+            session,
+            tenant_id=tenant_id,
+            process_instance=process_instance,
+            claimed_at=started_at,
+        )
+    return claimed
+
+
+def _claim_start_execution_before_first_step(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_instance: ProcessInstanceModel,
+    occurred_at: datetime,
+) -> bool:
+    definition = process_instance.bpmn_process_definition
+    if definition is not None and _process_start_uses_shared_transaction(
+        session, definition
+    ):
+        # A Connection-bound Session is short-lived. Committing the marker in
+        # its caller-owned transaction leaves a concurrency window where other
+        # connections see the durable instance without seeing the marker or
+        # workflow state. Claim independently, and bind rollback cleanup to
+        # the caller's Connection transaction.
+        if process_instance.start_key is not None and isinstance(
+            session.get_bind(), Connection
+        ):
+            return _claim_start_execution_independently(
+                session,
+                tenant_id=tenant_id,
+                process_instance=process_instance,
+            )
+        process_instance.execution_started_at = occurred_at
+        session.flush()
+        return True
+    return _claim_start_execution_independently(
+        session,
+        tenant_id=tenant_id,
+        process_instance=process_instance,
+    )
+
+
+def _resume_interrupted_start(
+    session: Session,
+    *,
+    process_instance: ProcessInstanceModel,
+    call_activity_resolver: CallActivityResolver | None,
+) -> ProcessInstanceModel | None:
+    if process_instance.bpmn_version_id is None:
+        return None
+    version = session.scalar(
+        select(ProcessModelBpmnVersionModel).where(
+            ProcessModelBpmnVersionModel.id == process_instance.bpmn_version_id,
+            ProcessModelBpmnVersionModel.m8f_tenant_id
+            == process_instance.m8f_tenant_id,
+        )
+    )
+    if version is None:
+        return None
+    stored_process = process_instance.bpmn_process
+    stored_properties = (
+        stored_process.properties_json if stored_process is not None else None
+    )
+    stored_participant = (
+        stored_properties.get(BPMN_PROCESS_IDENTIFIER_KEY)
+        or stored_properties.get("root")
+        if isinstance(stored_properties, Mapping)
+        else None
+    )
+    participant = (
+        stored_participant
+        if isinstance(stored_participant, str)
+        else _select_process_identifier(
+            version.bpmn_xml_file_contents, bpmn_process_id=None
+        )
+    )
+    return initialize_process_instance_workflow(
+        session,
+        tenant_id=process_instance.m8f_tenant_id,
+        process_instance_id=process_instance.id,
+        bpmn_xml=version.bpmn_xml_file_contents,
+        dmn_xml=version.dmn_xml_file_contents,
+        bpmn_process_id=participant,
+        started_at=process_instance.started_at,
+        call_activity_resolver=call_activity_resolver,
+    )
+
+
+def _apply_start_input_to_workflow(
+    workflow: BpmnWorkflow, start_input: Mapping[str, Any] | None
+) -> None:
+    if start_input:
+        workflow.data.update(copy.deepcopy(start_input))
+        workflow.task_tree.data.update(copy.deepcopy(start_input))
+
+
 def _require_start_condition(
     bpmn_xml: str | bytes,
     *,
     bpmn_process_id: str | None,
     submission_metadata: Mapping[str, Any] | None,
+    start_input: Mapping[str, Any] | None = None,
 ) -> None:
     """Refuse to start a conditional-only process whose conditions are all false.
 
@@ -2360,6 +3364,7 @@ def _require_start_condition(
     if not conditions:
         return
     data = _submitted_values(submission_metadata or {})
+    data.update(start_input or {})
     environment = _script_environment()
     holds = False
     # Every condition is evaluated, so a broken one is reported even when
@@ -2854,22 +3859,64 @@ def _upsert_task_definition_from_payload(
             f"Task definition {task_identifier!r} is missing its typename"
         )
     if task_definition is None:
-        task_definition = TaskDefinitionModel(
-            m8f_tenant_id=tenant_id,
-            bpmn_process_definition_id=process_definition_id,
-            bpmn_identifier=task_identifier,
-            bpmn_name=task_name if isinstance(task_name, str) else None,
-            typename=task_typename,
-            properties_json=serialized_payload,
-            created_at=occurred_at,
-            updated_at=occurred_at,
-        )
-        session.add(task_definition)
-    else:
-        task_definition.bpmn_name = task_name if isinstance(task_name, str) else None
-        task_definition.typename = task_typename
-        task_definition.properties_json = serialized_payload
-        task_definition.updated_at = occurred_at
+        values = {
+            "m8f_tenant_id": tenant_id,
+            "bpmn_process_definition_id": process_definition_id,
+            "bpmn_identifier": task_identifier,
+            "bpmn_name": task_name if isinstance(task_name, str) else None,
+            "typename": task_typename,
+            "properties_json": serialized_payload,
+            "created_at": occurred_at,
+            "updated_at": occurred_at,
+        }
+        dialect_name = session.get_bind().dialect.name
+        if dialect_name == "postgresql":
+            session.execute(
+                postgresql_insert(TaskDefinitionModel)
+                .values(**values)
+                .on_conflict_do_nothing(
+                    index_elements=[
+                        TaskDefinitionModel.m8f_tenant_id,
+                        TaskDefinitionModel.bpmn_process_definition_id,
+                        TaskDefinitionModel.bpmn_identifier,
+                    ]
+                )
+            )
+        elif dialect_name == "sqlite":
+            session.execute(
+                sqlite_insert(TaskDefinitionModel)
+                .values(**values)
+                .on_conflict_do_nothing(
+                    index_elements=[
+                        TaskDefinitionModel.m8f_tenant_id,
+                        TaskDefinitionModel.bpmn_process_definition_id,
+                        TaskDefinitionModel.bpmn_identifier,
+                    ]
+                )
+            )
+        else:
+            task_definition = TaskDefinitionModel(**values)
+            session.add(task_definition)
+            session.flush()
+
+        if task_definition is None:
+            task_definition = session.scalar(
+                select(TaskDefinitionModel).where(
+                    TaskDefinitionModel.m8f_tenant_id == tenant_id,
+                    TaskDefinitionModel.bpmn_process_definition_id
+                    == process_definition_id,
+                    TaskDefinitionModel.bpmn_identifier == task_identifier,
+                )
+            )
+        if task_definition is None:
+            raise InvalidStateError(
+                f"Task definition {task_identifier!r} could not be persisted"
+            )
+
+    task_definition.bpmn_name = task_name if isinstance(task_name, str) else None
+    task_definition.typename = task_typename
+    task_definition.properties_json = serialized_payload
+    task_definition.updated_at = occurred_at
 
     session.flush()
     return task_definition

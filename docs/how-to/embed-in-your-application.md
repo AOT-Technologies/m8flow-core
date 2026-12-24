@@ -159,6 +159,42 @@ iteration only and leaves it through the loop's output mapping.
 To seed metadata when the process starts, use
 `InitializeProcessInstanceFromDefinitionCommand.submission_metadata`.
 
+For structured start data, pass a JSON object through `start_input`. Unlike
+`submission_metadata`, it preserves JSON types and defaults to a 1 MiB
+serialized UTF-8 limit. A host can configure a larger or smaller positive byte
+limit on each `InitializeProcessInstanceFromDefinitionCommand`:
+
+```python
+api.InitializeProcessInstanceFromDefinitionCommand(
+    tenant_id=tenant_id,
+    bpmn_process_definition_id=definition_id,
+    process_initiator_id=user_id,
+    start_input=form_values,
+    start_input_max_bytes=workflow_settings.start_input_max_bytes,
+)
+```
+
+Read this setting from trusted host configuration. Do not let an external
+request choose its own limit. Core stores `start_input` on the process instance
+and in the workflow state, so account for both persisted copies when sizing
+database storage. Pass references to large files instead of embedding file
+contents in start input. Nested JSON values can be at most 100 levels deep. The
+configured size limit is checked on every repeated
+start request too; lowering it can cause a retry to be rejected even when the
+original start was accepted under a larger limit.
+
+Use `start_key` when a caller may retry after a timeout, and provide a stable
+`start_caller_id` for the host integration. This ID identifies the integration,
+not the initiating user or a credential, and should remain stable across client
+replacement. Matching requests in that caller and process model scope return
+the same instance to any caller that is authorized to start the process. The
+original process initiator remains unchanged. If the host requires retries to
+come from the same user, compare `result.instance.process_initiator_id` with
+the current user before returning the result. Check `result.created` to tell
+whether this call created the instance, and use `result.instance` for the
+process model. These keys do not prevent an external call from running more
+than once.
+
 ## Assign tasks through lanes
 
 The library assigns a user task to the users who own its BPMN lane. Set the
@@ -200,11 +236,17 @@ A lane is never treated as the initiator's because of its name. Import rejects
 an `initiator_lanes` entry that names no lane in the BPMN, or that also has a
 key in `lane_owners`, with `ValidationError`.
 
-`lane_owners` is optional. If a lane has no owners, the process still starts
-and the work item waits as `READY` with no potential owners. When your
-application later syncs lane group membership from its directory, call
-`api.assign_pending_tasks_for_user(session, tenant_id=..., user_id=...)` to add
-the user to the waiting work items in their lanes.
+`lane_owners` is optional. If the normal rules find no eligible person, set a
+tenant-qualified group ID as `fallback_group_id` in the definition properties.
+Fallback members become potential owners, and later members can be added with
+`api.assign_pending_tasks_for_user(session, tenant_id=..., user_id=...)`. If no
+eligible fallback member exists, the task remains open and appears in
+`GetPendingTasksQuery(tenant_id=..., unassigned_only=True)`.
+
+Mark host-managed service accounts with `UserModel.is_service_account = True`.
+Core allows them to start a process, but excludes them from task ownership and
+task assignment operations. Existing user rows with `NULL` are treated as
+people. Core does not infer account type from usernames.
 
 ## Read the workflow state back
 

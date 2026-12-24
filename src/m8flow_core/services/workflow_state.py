@@ -18,7 +18,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import ValidationError
-from m8flow_core.models.bpmn_process import BpmnProcessModel
+from m8flow_core.models.bpmn_process import (
+    BPMN_PROCESS_IDENTIFIER_KEY,
+    BpmnProcessModel,
+)
 from m8flow_core.models.json_data import JsonDataModel
 from m8flow_core.models.process_instance import (
     WORKFLOW_STATE_JSON_DATA_KEY,
@@ -262,6 +265,11 @@ def _sync_bpmn_process_from_workflow(
             "data",
         }
     }
+    serialized_spec = serialized_workflow.get("spec")
+    if isinstance(serialized_spec, Mapping):
+        process_identifier = serialized_spec.get("name")
+        if isinstance(process_identifier, str):
+            process_payload[BPMN_PROCESS_IDENTIFIER_KEY] = process_identifier
     bpmn_process.properties_json = process_payload
 
     serialized_data = serialized_workflow.get("data")
