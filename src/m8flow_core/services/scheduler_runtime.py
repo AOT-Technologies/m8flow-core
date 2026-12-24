@@ -331,6 +331,8 @@ def _execute_intermediate_timer_job(
     if process_instance.status not in (
         ProcessInstanceStatus.waiting.value,
         ProcessInstanceStatus.user_input_required.value,
+        # Undo handlers of a cancelled instance can wait on timers.
+        ProcessInstanceStatus.cancelling.value,
     ):
         delete_scheduler_job(
             session,

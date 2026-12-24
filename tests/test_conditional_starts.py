@@ -274,6 +274,17 @@ def test_a_started_instance_gets_every_fact_of_its_key(
     }
 
 
+def test_a_fact_cannot_name_task_owners(session: Session, user: UserModel) -> None:
+    _publish(session, _import(session, user, LOW_STOCK).id)
+
+    _write(session, stock_level=40, lane_owners={"Approver": ["someone"]})
+    _run_jobs(session)
+
+    data = _instance_data(session, _instances(session)[0])
+    assert data["stock_level"] == 40
+    assert "lane_owners" not in data
+
+
 def test_keys_are_tracked_separately(session: Session, user: UserModel) -> None:
     definition = _import(session, user, LOW_STOCK)
     _publish(session, definition.id)
@@ -994,6 +1005,21 @@ def test_a_collaboration_pool_starts_on_its_condition(
 
     [instance] = _instances(session)
     assert _instance_data(session, instance)["sku"] == "A1"
+
+
+def test_a_non_executable_pool_does_not_start_on_its_condition(
+    session: Session, user: UserModel
+) -> None:
+    source = _supply_collaboration().replace(
+        '"Process_reorder" isExecutable="true"',
+        '"Process_reorder" isExecutable="false"',
+    )
+    definition = _import(session, user, source)
+    _publish(session, definition.id)
+
+    assert _actions(_write(session, stock_level=10)) == []
+    _run_jobs(session)
+    assert _instances(session) == []
 
 
 def test_a_conditional_only_pool_is_refused_by_hand_even_with_data(

@@ -35,7 +35,6 @@ from m8flow_core.services.collaborations import (
     read_collaboration,
 )
 from m8flow_core.services.lane_assignment import (
-    enroll_definition_lane_owners,
     validate_initiator_lanes,
 )
 from m8flow_core.services.manual_task_retries import manual_retry_limits
@@ -327,11 +326,6 @@ def import_bpmn_process_definition(
         raise
     except Exception as exc:
         raise ValidationError(f"Invalid conditional start: {exc}") from exc
-    enroll_definition_lane_owners(
-        session,
-        tenant_id=tenant_id,
-        properties_json=effective_properties_json,
-    )
     return definition
 
 
