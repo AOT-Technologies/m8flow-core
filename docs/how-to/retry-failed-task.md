@@ -100,8 +100,39 @@ case, `manualRetries=0` or an exhausted task retry allowance leaves the
 instance unrecoverable through retry commands; terminate the instance. Set a
 positive allowance when operators must be able to retry that Script Task.
 
-The operation uses the caller's transaction. Commit a captured failed result
+By default, the operation uses the caller's transaction. Commit a captured failed result
 to retain its attempt history; rolling back the caller's transaction discards
 both the retry and its ledger record. `RetryInstanceStateError`,
 `NonRetryableTaskError`, `UnknownTaskRunError`, and
 `TaskRetryLimitExceededError` describe engine-state rejections.
+
+## Keep the attempt when the transaction rolls back
+
+A retried Service Task can reach an external system before a later step raises
+an error. With the default behavior, rolling back then also discards the
+attempt, so the external call can be repeated beyond the retry limit. To prevent
+this, let core commit the attempt before the task runs:
+
+```python
+instance = api.execute_command(
+    session,
+    api.RetryFailedTaskCommand(
+        tenant_id="orders",
+        process_instance_id=instance_id,
+        task_run_id=failed_task_guid,
+        user_id=actor_user_id,
+        commit_attempt=True,
+    ),
+)
+session.commit()
+```
+
+This also commits any other pending work in the session, so dispatch the command
+before unrelated changes. Commit the returned result as usual. Use a `Session`
+that is bound to an engine and is not inside a savepoint; core raises
+`ValidationError` otherwise. If you set transaction-local database settings, such
+as a row-level security tenant, apply them in an `after_begin` listener so they
+are set again after the commit.
+
+An attempt that was interrupted by a crash stays `running` and counts against the
+limit. See [`RetryFailedTaskCommand`](../reference/api.md) for the full rules.

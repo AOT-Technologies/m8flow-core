@@ -201,6 +201,7 @@ class RetryFailedTaskCommand:
     user_id: int
     retried_at: datetime | None = None
     request_metadata: dict[str, Any] | None = None
+    commit_attempt: bool = False
 
 
 @dataclass(frozen=True, slots=True)

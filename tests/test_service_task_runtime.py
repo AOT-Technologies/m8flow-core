@@ -1740,7 +1740,10 @@ def test_manual_retry_rejects_non_retryable_task_without_reserving_attempt(
     assert session.scalar(select(TaskRetryAttemptModel.id)) is None
 
 
-def test_concurrent_manual_retries_are_serialized_and_limited(session: Session) -> None:
+@pytest.mark.parametrize("commit_attempt", [False, True])
+def test_concurrent_manual_retries_are_serialized_and_limited(
+    session: Session, commit_attempt: bool
+) -> None:
     tenant, user = _seed_tenant_and_admin(session)
     connector = DemoServiceTaskConnector(fail_operation_id="demo/PrepareReview")
     registry = api.ServiceTaskRegistry(connectors=(connector,))
@@ -1822,6 +1825,7 @@ def test_concurrent_manual_retries_are_serialized_and_limited(session: Session) 
                             process_instance_id=process_instance.id,
                             task_run_id=str(failed_task.id),
                             user_id=user.id,
+                            commit_attempt=commit_attempt,
                         ),
                     )
                     worker_session.commit()

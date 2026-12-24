@@ -56,6 +56,7 @@ They behave as follows:
 | Aspect | Behavior |
 |---|---|
 | First argument | A `sqlalchemy.orm.Session` or a `sqlalchemy.engine.Connection` |
+| With a `Session` | The library never commits it, except when `RetryFailedTaskCommand` sets `commit_attempt=True` |
 | With a `Connection` | The library opens a temporary `Session` bound to it and never commits or rolls back |
 | Return value | The ORM model or list that the matching service function returns |
 | Wrong payload kind | `execute_command` raises `TypeError` for a query or an unknown object; `execute_query` raises `TypeError` for a command or an unknown object |
@@ -691,6 +692,7 @@ executions.
 | `user_id` | `int` | Yes |
 | `retried_at` | `datetime \| None` | No |
 | `request_metadata` | `dict[str, Any] \| None` | No |
+| `commit_attempt` | `bool` | No; defaults to `False` |
 
 The command checks tenant membership and the distinct `task.retry` permission
 on the process instance. M8Flow must apply its tenant-scoped RBAC before
@@ -712,6 +714,22 @@ consume allowance and record `process_instance_retried` even if the runtime
 restore or task execution fails. A missing, malformed, unsupported, or
 task-mismatched checkpoint is rejected before an attempt is reserved. The
 caller owns the transaction and must commit to retain attempt history.
+
+Set `commit_attempt=True` when the task can call an external system. The command
+then commits the attempt and its `process_instance_retried` event before the task
+runs, so a later rollback or a crash cannot restore the used allowance. This is
+the only command option that commits the caller's `Session`:
+
+- Any other pending work in that session is committed with the attempt.
+- The retry result stays in the caller's transaction, which must still commit.
+- If the command raises an unexpected error after that commit, it rolls back the
+  session, commits the attempt as `failed`, and raises the original error. If the
+  process stops, or the caller rolls back a returned result, the attempt stays
+  `running` and still counts against the limit.
+- If the instance changes before the task starts, so that the retry is no longer
+  allowed, the attempt and event are removed and the typed rejection is raised.
+- A `Connection`, a `Session` bound to one, or a session inside a savepoint
+  raises `ValidationError`, because core cannot commit durably there.
 
 Hosts that display retry availability should use `GetTaskRetryAvailabilityQuery`.
 It checks the current workflow snapshot, including whether exactly one task run
