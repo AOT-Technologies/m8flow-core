@@ -9,6 +9,7 @@ import json
 import math
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from SpiffWorkflow.util.task import TaskState
@@ -17,7 +18,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
-from m8flow_core.errors import StartKeyConflictError, ValidationError
+from m8flow_core.errors import (
+    CallActivityResolutionError,
+    StartKeyConflictError,
+    ValidationError,
+)
 from m8flow_core.models.json_data import JsonDataModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.process_instance_metadata import ProcessInstanceMetadataModel
@@ -1952,6 +1957,151 @@ def test_import_definition_schedules_timer_start_job(session: Session) -> None:
             "task_spec_type": "StartEvent",
         },
     }
+
+
+@pytest.mark.parametrize(
+    "timer_bpmn", [TIMER_START_BPMN, CRON_TIMER_START_BPMN], ids=["date", "cron"]
+)
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "embedded"])
+def test_import_timer_start_with_call_activity_needs_no_resolver(
+    session: Session, timer_bpmn: str, nested: bool
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "timer-external-call")
+    call = '<bpmn:callActivity id="Task_1" calledElement="child_process" />'
+    if nested:
+        call = """
+        <bpmn:subProcess id="Task_1">
+          <bpmn:startEvent id="embedded_start"/>
+          <bpmn:callActivity id="embedded_call" calledElement="child_process"/>
+          <bpmn:endEvent id="embedded_end"/>
+          <bpmn:sequenceFlow id="embedded_f1"
+              sourceRef="embedded_start" targetRef="embedded_call"/>
+          <bpmn:sequenceFlow id="embedded_f2"
+              sourceRef="embedded_call" targetRef="embedded_end"/>
+        </bpmn:subProcess>
+        """
+    source = timer_bpmn.replace(
+        '<bpmn:userTask id="Task_1" name="Review Request" />', call
+    )
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="timer-call",
+            user_id=user.id,
+            source_bpmn_xml=source,
+        ),
+    )
+
+    job = session.scalar(
+        select(SchedulerJobModel).where(
+            SchedulerJobModel.m8f_tenant_id == tenant.id,
+            SchedulerJobModel.bpmn_process_definition_id == definition.id,
+        )
+    )
+    assert job is not None
+    assert job.job_type == "timer_start"
+    assert job.payload_json["timer_task"]["task_spec_name"] == "StartEvent_timer_start"
+    assert (
+        api.execute_query(session, api.ListProcessInstancesQuery(tenant_id=tenant.id))
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "timer_bpmn", [TIMER_START_BPMN, CRON_TIMER_START_BPMN], ids=["date", "cron"]
+)
+def test_timer_start_occurrence_resolves_child_and_retries_atomically(
+    session: Session,
+    timer_bpmn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "timer-call-occurrence")
+    child_bpmn = (
+        Path(__file__).with_name("fixtures") / "call-activity-child.bpmn"
+    ).read_text(encoding="utf-8")
+    monkeypatch.setattr(
+        cron_timers, "utc_now", lambda: datetime(2026, 12, 9, 8, 0, tzinfo=UTC)
+    )
+    source = timer_bpmn.replace(
+        '<bpmn:userTask id="Task_1" name="Review Request" />',
+        '<bpmn:callActivity id="Task_1" calledElement="child_process" />',
+    )
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="timer-call-occurrence",
+            user_id=user.id,
+            source_bpmn_xml=source,
+        ),
+    )
+    job = session.scalar(
+        select(SchedulerJobModel).where(
+            SchedulerJobModel.m8f_tenant_id == tenant.id,
+            SchedulerJobModel.bpmn_process_definition_id == definition.id,
+        )
+    )
+    assert job is not None
+    due_at = job.run_at
+    assert api.run_due_scheduler_jobs(session, now=due_at, tenant_id=tenant.id) == 1
+    with pytest.raises(CallActivityResolutionError, match="no call_activity_resolver"):
+        api.run_due_scheduler_jobs(session, now=due_at, tenant_id=tenant.id)
+    # A caller may commit after a failed job in a batch. No orphan parent
+    # should survive, and the occurrence must be available for another poll.
+    session.commit()
+    assert (
+        api.execute_query(session, api.ListProcessInstancesQuery(tenant_id=tenant.id))
+        == []
+    )
+    occurrence = session.scalar(
+        select(SchedulerJobModel).where(
+            SchedulerJobModel.m8f_tenant_id == tenant.id,
+            SchedulerJobModel.job_type == "timer_start_occurrence",
+        )
+    )
+    assert occurrence is not None
+    assert occurrence.locked_by is None
+
+    contexts: list[api.CallActivityContext] = []
+
+    def resolver(context: api.CallActivityContext) -> api.CallActivityDefinition:
+        contexts.append(context)
+        return api.CallActivityDefinition("child_process", child_bpmn)
+
+    assert (
+        api.run_due_scheduler_jobs(
+            session, now=due_at, tenant_id=tenant.id, call_activity_resolver=resolver
+        )
+        == 1
+    )
+    assert (
+        api.run_due_scheduler_jobs(
+            session, now=due_at, tenant_id=tenant.id, call_activity_resolver=resolver
+        )
+        == 0
+    )
+    instances = api.execute_query(
+        session, api.ListProcessInstancesQuery(tenant_id=tenant.id)
+    )
+    assert len(instances) == 1
+    instance = instances[0]
+    assert instance.status == api.ProcessInstanceStatus.user_input_required.value
+    assert contexts == [
+        api.CallActivityContext(
+            tenant_id=tenant.id,
+            called_element="child_process",
+            parent_process_instance_id=instance.id,
+            parent_process_definition_id=definition.id,
+        )
+    ]
+    work_item = session.scalar(
+        select(WorkItemModel).where(
+            WorkItemModel.process_instance_id == instance.id,
+        )
+    )
+    assert work_item is not None
+    assert work_item.task_name == "child_wait"
 
 
 def test_import_cron_timer_start_schedules_first_fire_from_fixed_clock(

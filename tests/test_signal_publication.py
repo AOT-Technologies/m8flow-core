@@ -12,12 +12,13 @@ from threading import Event
 
 import pytest
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import delete, event, insert, inspect, select
+from sqlalchemy import delete, event, insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
 from m8flow_core.models import (
+    BpmnProcessModel,
     M8flowTenantModel,
     ProcessInstanceModel,
     SchedulerJobModel,
@@ -1889,9 +1890,12 @@ def test_signal_start_creation_and_receipt_roll_back_together(session, actor):
     assert delivery.status == "delivered"
     rolled_back = session.get(ProcessInstanceModel, delivery.process_instance_id)
     assert rolled_back is not None
-    rolled_back_process = rolled_back.bpmn_process
+    process_id = rolled_back.bpmn_process_id
+    assert process_id is not None
     session.rollback()
-    assert inspect(rolled_back_process).transient
+    # A lazy load can return a new ORM object for the same runtime row.
+    process_row = select(BpmnProcessModel.id).where(BpmnProcessModel.id == process_id)
+    assert session.scalar(process_row) is None
     assert len(list(session.scalars(select(ProcessInstanceModel)))) == 1
     assert (
         api.list_signal_deliveries(

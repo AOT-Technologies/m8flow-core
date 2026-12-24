@@ -223,19 +223,12 @@ def correlate_message(
         # Match the definition-before-instance lock order used by collaboration
         # starts, scheduler delivery, task completion, and lifecycle operations.
         from m8flow_core.services.collaborations import lock_collaboration_instance
+        from m8flow_core.services.signal_registry import lock_process_instance
 
-        candidate = session.get(ProcessInstanceModel, instance_id)
-        if candidate is not None:
-            lock_collaboration_instance(session, candidate)
-        instance = session.scalar(
-            select(ProcessInstanceModel)
-            .where(
-                ProcessInstanceModel.m8f_tenant_id == command.tenant_id,
-                ProcessInstanceModel.id == instance_id,
-            )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
+        instance = session.get(ProcessInstanceModel, instance_id)
+        if instance is not None:
+            lock_collaboration_instance(session, instance)
+            lock_process_instance(session, instance)
         if (
             instance is None
             or instance.status not in _ELIGIBLE_STATUSES
@@ -244,8 +237,6 @@ def correlate_message(
             raise NotFoundError(
                 "The matching message subscription is no longer waiting"
             )
-        if instance.bpmn_process is not None:
-            session.refresh(instance.bpmn_process)
         receipt.outcome = _deliver(session, instance, task_guid, command, timestamp)
         receipt.process_instance_id = instance_id
         receipt.task_guid = task_guid

@@ -54,7 +54,7 @@ from m8flow_core.services.call_activity_mappings import (
     MappedCallActivity,
     MappedCallActivityConverter,
     MappedCallActivityParser,
-    SignalMetadataCallActivityParser,
+    MetadataCallActivityParser,
 )
 from m8flow_core.services.collaboration_events import (
     CollaborationCatchDefinition,
@@ -221,13 +221,13 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         return _NoopDMNEngine(decision_ref)
 
 
-class _SignalMetadataBpmnParser(_RuntimeSpiffBpmnParser):
+class _MetadataBpmnParser(_RuntimeSpiffBpmnParser):
     """Parse the available scopes without requiring deployed external calls."""
 
     OVERRIDE_PARSER_CLASSES = {
         **_RuntimeSpiffBpmnParser.OVERRIDE_PARSER_CLASSES,
         full_tag("callActivity"): (
-            SignalMetadataCallActivityParser,
+            MetadataCallActivityParser,
             MappedCallActivity,
         ),
     }
@@ -271,7 +271,7 @@ def _parse_signal_specs(
     collaboration: Mapping[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Discover signal event specs without constructing an executable workflow."""
-    parser = _SignalMetadataBpmnParser(
+    parser = _MetadataBpmnParser(
         validator=None,
         use_noop_dmn_engine=dmn_xml is None,
         manage_external_messages=collaboration is None,
@@ -330,8 +330,8 @@ class BpmnError(Exception):
     """Raised by script code to throw a BPMN error, as Camunda's ``BpmnError``.
 
     Scripts call ``raise BpmnError("CODE")`` or ``raise BpmnError("CODE",
-    "message")``. The nearest error boundary with that code, or with no code,
-    catches it. Without a matching catcher the task fails.
+    "message")``. The nearest error boundary or error event subprocess with that
+    code, or with no code, catches it. Without a matching catcher the task fails.
     """
 
     def __init__(self, code: str, message: str | None = None) -> None:
@@ -497,8 +497,12 @@ def _build_workflow(
     call_activity_resolver: CallActivityResolver | None = None,
     call_activity_context: CallActivityContext | None = None,
     collaboration: Mapping[str, Any] | None = None,
+    resolve_call_activities: bool = True,
 ) -> BpmnWorkflow:
-    parser = _RuntimeSpiffBpmnParser(
+    parser_type = (
+        _RuntimeSpiffBpmnParser if resolve_call_activities else _MetadataBpmnParser
+    )
+    parser = parser_type(
         validator=None,
         use_noop_dmn_engine=dmn_xml is None,
         manage_external_messages=collaboration is None,
@@ -508,11 +512,15 @@ def _build_workflow(
         parser, source, bpmn_process_id, collaboration
     )
 
-    called_process_sources = _load_called_process_definitions(
-        parser,
-        root_process_id=selected_process_id,
-        resolver=call_activity_resolver,
-        context=call_activity_context,
+    called_process_sources = (
+        _load_called_process_definitions(
+            parser,
+            root_process_id=selected_process_id,
+            resolver=call_activity_resolver,
+            context=call_activity_context,
+        )
+        if resolve_call_activities
+        else {}
     )
     if dmn_xml is not None:
         parser.add_dmn_str(
@@ -529,6 +537,10 @@ def _build_workflow(
             cause = cause.__cause__ or cause.__context__
         raise
     subprocess_specs = parser.get_subprocess_specs(selected_process_id)
+    if not resolve_call_activities:
+        subprocess_specs = {
+            name: child for name, child in subprocess_specs.items() if child is not None
+        }
     retry_limits_by_scope: dict[str, dict[str, int]] = {}
     for called_process_id, child_source_xml in called_process_sources.items():
         child_retry_limits = manual_retry_task_limits(child_source_xml)

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 from SpiffWorkflow.util.task import TaskState
@@ -292,6 +293,9 @@ def suspend_process_instance(
         process_instance_id=process_instance_id,
         lock=True,
     )
+    from m8flow_core.services.signal_registry import lock_process_instance
+
+    lock_process_instance(session, process_instance)
     require_command_authorization(
         session,
         tenant_id=tenant_id,
@@ -330,7 +334,14 @@ def error_process_instance(
     process_instance_id: int,
     user_id: int | None = None,
     errored_at: datetime | None = None,
+    execution_failed: bool = False,
 ) -> ProcessInstanceModel:
+    """Mark an instance as ``error``.
+
+    ``execution_failed`` is for the runtime reporting a failure of its own,
+    which is also how a failed undo step puts a ``cancelling`` instance in
+    ``error``.
+    """
     if user_id is not None:
         ensure_user_belongs_to_tenant(
             session,
@@ -343,16 +354,31 @@ def error_process_instance(
         process_instance_id=process_instance_id,
         lock=True,
     )
+    from m8flow_core.services.signal_registry import (
+        lock_process_instance,
+        retire_instance_signals,
+    )
+
+    if not execution_failed:
+        # The runtime may save its own failure in a separate session, which
+        # would wait for the lock its caller holds.
+        lock_process_instance(session, process_instance)
     if process_instance.status == ProcessInstanceStatus.error.value:
         return process_instance
     if process_instance.status == ProcessInstanceStatus.complete.value:
         raise InvalidStateError("Cannot mark a completed process instance as errored")
     if process_instance.status == ProcessInstanceStatus.terminated.value:
         raise InvalidStateError("Cannot mark a terminated process instance as errored")
+    if process_instance.status == ProcessInstanceStatus.cancelled.value:
+        raise InvalidStateError("Cannot mark a cancelled process instance as errored")
+    if not execution_failed and _cancel_was_started(process_instance):
+        # A retry would reopen the main flow that the cancel stopped.
+        raise InvalidStateError(
+            "Cannot mark a process instance that is being cancelled as errored"
+        )
 
     occurred_at = _resolve_timestamp(errored_at)
     from m8flow_core.services.message_registry import retire_instance_messages
-    from m8flow_core.services.signal_registry import retire_instance_signals
 
     retire_instance_messages(session, process_instance)
     retire_instance_signals(session, process_instance)
@@ -375,6 +401,13 @@ def error_process_instance(
     )
     session.flush()
     return process_instance
+
+
+def _cancel_was_started(process_instance: ProcessInstanceModel) -> bool:
+    """Whether a cancel started its undo, whatever the status is since."""
+    state = json.loads(process_instance.workflow_state_json or "{}")
+    runs = state.get("m8f_compensation", {}).get("runs", {})
+    return any(run.get("cancel_instance") for run in runs.values())
 
 
 def schedule_process_instance_retry(
@@ -439,6 +472,8 @@ def _close_process_instance_runtime_state(
     *,
     occurred_at: datetime,
     user_id: int | None,
+    task_state: str = M8F_TERMINATED_TASK_STATE,
+    work_item_state: WorkItemState = WorkItemState.TERMINATED,
 ) -> None:
     from m8flow_core.services.task_variable_search import clear_projection
 
@@ -446,8 +481,9 @@ def _close_process_instance_runtime_state(
     process_instance.task_updated_at = occurred_at
     for task in process_instance.tasks:
         if task.state != TaskState.get_name(TaskState.COMPLETED):
-            task.state = M8F_TERMINATED_TASK_STATE
-        task.ended_at = occurred_at
+            task.state = task_state
+        if task.ended_at is None:
+            task.ended_at = occurred_at
         if task.future_task is not None:
             task.future_task.completed = True
             task.future_task.archived_for_process_instance_status = True
@@ -459,7 +495,7 @@ def _close_process_instance_runtime_state(
         work_item = session.merge(work_item)
         close_work_item(
             work_item,
-            state=WorkItemState.TERMINATED,
+            state=work_item_state,
             occurred_at=occurred_at,
             user_id=user_id,
         )
@@ -483,13 +519,10 @@ def _reopen_process_instance_runtime_state(
             task.future_task.archived_for_process_instance_status = False
             task.future_task.updated_at = occurred_at
 
+    # Work that was finished or cancelled before the failure stays as it was.
     for work_item in process_instance.work_items:
-        if (
-            work_item.task_status != WorkItemState.TERMINATED.value
-            and not work_item.completed
-        ):
-            continue
-        reopen_work_item(work_item, occurred_at=occurred_at)
+        if work_item.task_status == WorkItemState.TERMINATED.value:
+            reopen_work_item(work_item, occurred_at=occurred_at)
 
 
 def _delete_scheduled_process_retry_job(

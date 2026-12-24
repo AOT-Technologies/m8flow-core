@@ -196,6 +196,7 @@ class RetryProcessInstanceCommand:
     process_instance_id: int
     user_id: int
     retried_at: datetime | None = None
+    compensation_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +207,7 @@ class RetryFailedTaskCommand:
     user_id: int
     retried_at: datetime | None = None
     request_metadata: dict[str, Any] | None = None
+    commit_attempt: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,3 +225,11 @@ class TerminateProcessInstanceCommand:
     process_instance_id: int
     user_id: int
     terminated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CancelProcessInstanceCommand:
+    tenant_id: str
+    process_instance_id: int
+    user_id: int
+    cancelled_at: datetime | None = None

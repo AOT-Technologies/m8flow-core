@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -15,7 +16,8 @@ from uuid import UUID
 
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -40,7 +42,10 @@ from m8flow_core.models.process_instance import (
     ProcessInstanceModel,
     ProcessInstanceStatus,
 )
-from m8flow_core.models.process_instance_event import ProcessLifecycleEventType
+from m8flow_core.models.process_instance_event import (
+    ProcessInstanceEventModel,
+    ProcessLifecycleEventType,
+)
 from m8flow_core.models.task import TaskModel
 from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
 from m8flow_core.services.authorization import (
@@ -62,12 +67,13 @@ from m8flow_core.services.process_instances import (
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_engine import _restore_workflow
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class _RetryEligibility:
     task_run_uuid: UUID
     canonical_task_run_id: str
-    attempt_count: int
     attempt_limit: int
     attempts: tuple[TaskRetryAttemptSummary, ...]
     checkpoint_state: Any
@@ -195,6 +201,7 @@ def _resolve_retry_eligibility(
     *,
     process_instance: ProcessInstanceModel,
     task_run_id: str,
+    reserved_attempt_number: int | None = None,
 ) -> _RetryEligibility:
     if process_instance.status != ProcessInstanceStatus.error.value:
         raise _RetryNotAvailableError(
@@ -285,7 +292,10 @@ def _resolve_retry_eligibility(
         process_instance=process_instance,
         canonical_task_run_id=canonical_task_run_id,
     )
-    count = len(attempts)
+    # A reservation that is about to run must not count against itself.
+    count = sum(
+        attempt.attempt_number != reserved_attempt_number for attempt in attempts
+    )
     failed_runs = runtime_tasks(current_workflow, state=TaskState.ERROR)
     if len(failed_runs) != 1:
         raise _RetryNotAvailableError(
@@ -329,7 +339,6 @@ def _resolve_retry_eligibility(
     return _RetryEligibility(
         task_run_uuid=task_run_uuid,
         canonical_task_run_id=canonical_task_run_id,
-        attempt_count=count,
         attempt_limit=maximum,
         attempts=attempts,
         checkpoint_state=checkpoint_state,
@@ -399,12 +408,21 @@ def retry_failed_task(
     user_id: int,
     retried_at: datetime | None = None,
     request_metadata: dict[str, Any] | None = None,
+    commit_attempt: bool = False,
 ) -> ProcessInstanceModel:
     """Retry a failed Service Task or Script Task from its pre-run snapshot.
 
     The caller owns the transaction. A started attempt is flushed before task
     execution and is marked failed even if restoring the snapshot fails.
+
+    With ``commit_attempt=True``, the attempt and its lifecycle event are
+    committed on ``session`` before the task runs, together with any other
+    pending work in that session. A later rollback or a crash then cannot
+    return the attempt to the retry allowance after an external call. The
+    retry result itself still belongs to the caller's transaction.
     """
+    if commit_attempt:
+        _require_committable_session(session)
     ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
     if not isinstance(task_run_id, str):
         raise ValidationError("task_run_id must be a UUID string")
@@ -438,22 +456,11 @@ def retry_failed_task(
         resource_id=process_instance_id,
     )
 
-    # The instance row is the serialization point for all retry requests. This
-    # write also obtains SQLite's writer lock, where SELECT FOR UPDATE is absent.
     # Authorization runs first so denied requests do not hold this lock.
-    session.execute(
-        update(ProcessInstanceModel)
-        .where(
-            ProcessInstanceModel.m8f_tenant_id == tenant_id,
-            ProcessInstanceModel.id == process_instance_id,
-        )
-        .values(updated_at=ProcessInstanceModel.updated_at)
-    )
-    process_instance = _load_process_instance(
+    process_instance = _lock_process_instance(
         session,
         tenant_id=tenant_id,
         process_instance_id=process_instance_id,
-        lock=True,
     )
     # UUID accepts multiple textual representations. Persist and query using
     # its canonical form so those representations cannot split the retry budget.
@@ -465,9 +472,199 @@ def retry_failed_task(
         )
     except _RetryNotAvailableError as unavailable:
         raise unavailable.error from None
+    timestamp = _resolve_timestamp(retried_at).astimezone(UTC)
+    attempt = TaskRetryAttemptModel(
+        m8f_tenant_id=tenant_id,
+        process_instance_id=process_instance_id,
+        task_run_id=eligibility.canonical_task_run_id,
+        # Numbers can have gaps: a reservation that never ran is withdrawn.
+        attempt_number=(
+            eligibility.attempts[-1].attempt_number + 1 if eligibility.attempts else 1
+        ),
+        actor_user_id=user_id,
+        request_metadata=request_metadata,
+        started_at=timestamp,
+        outcome="running",
+    )
+    session.add(attempt)
+    session.flush()
+    event = record_process_instance_event(
+        session,
+        tenant_id=tenant_id,
+        process_instance_id=process_instance_id,
+        event_type=ProcessLifecycleEventType.process_instance_retried,
+        occurred_at=timestamp,
+        user_id=user_id,
+    )
+    if not commit_attempt:
+        return _run_reserved_attempt(
+            session,
+            process_instance=process_instance,
+            eligibility=eligibility,
+            attempt=attempt,
+            user_id=user_id,
+            timestamp=timestamp,
+        )
+
+    session.commit()
+    attempt_id = attempt.id
+    event_id = event.id
+    attempt_execution_started = False
+    try:
+        # The commit released the instance lock, so another command may have
+        # changed the instance. Check again before anything runs.
+        process_instance = _lock_process_instance(
+            session,
+            tenant_id=tenant_id,
+            process_instance_id=process_instance_id,
+        )
+        session.refresh(process_instance)
+        eligibility = _resolve_retry_eligibility(
+            session,
+            process_instance=process_instance,
+            task_run_id=task_run_id,
+            reserved_attempt_number=attempt.attempt_number,
+        )
+        attempt_execution_started = True
+        return _run_reserved_attempt(
+            session,
+            process_instance=process_instance,
+            eligibility=eligibility,
+            attempt=attempt,
+            user_id=user_id,
+            timestamp=timestamp,
+        )
+    except _RetryNotAvailableError as unavailable:
+        # Nothing ran, so withdraw the attempt and its event.
+        _withdraw_attempt_before_task_execution(
+            session,
+            tenant_id=tenant_id,
+            attempt_id=attempt_id,
+            event_id=event_id,
+        )
+        raise unavailable.error from None
+    except Exception as exc:
+        if attempt_execution_started:
+            _commit_failed_attempt(
+                session,
+                tenant_id=tenant_id,
+                attempt_id=attempt_id,
+                failure=exc,
+                finished_at=timestamp,
+            )
+        else:
+            _withdraw_attempt_before_task_execution(
+                session,
+                tenant_id=tenant_id,
+                attempt_id=attempt_id,
+                event_id=event_id,
+            )
+        raise
+
+
+def _require_committable_session(session: Session) -> None:
+    if (
+        session.in_nested_transaction()
+        or isinstance(session.get_bind(ProcessInstanceModel), Connection)
+        or getattr(session, "_trans_context_manager", None) is not None
+    ):
+        raise ValidationError(
+            "commit_attempt requires a Session that is bound to an Engine and is "
+            "not inside a savepoint or transaction context manager"
+        )
+
+
+def _lock_process_instance(
+    session: Session, *, tenant_id: str, process_instance_id: int
+) -> ProcessInstanceModel:
+    # The instance row is the serialization point for all retry requests. This
+    # write also obtains SQLite's writer lock, where SELECT FOR UPDATE is absent.
+    session.execute(
+        update(ProcessInstanceModel)
+        .where(
+            ProcessInstanceModel.m8f_tenant_id == tenant_id,
+            ProcessInstanceModel.id == process_instance_id,
+        )
+        .values(updated_at=ProcessInstanceModel.updated_at)
+    )
+    return _load_process_instance(
+        session,
+        tenant_id=tenant_id,
+        process_instance_id=process_instance_id,
+        lock=True,
+    )
+
+
+def _commit_failed_attempt(
+    session: Session,
+    *,
+    tenant_id: str,
+    attempt_id: int,
+    failure: Exception,
+    finished_at: datetime,
+) -> None:
+    """Discard the interrupted retry and close its committed attempt as failed."""
+    session.rollback()
+    # Database errors render the statement and its parameters, which can hold
+    # workflow data. Keep only the driver's own message.
+    message = str(getattr(failure, "orig", None) or failure)
+    try:
+        session.execute(
+            update(TaskRetryAttemptModel)
+            .where(
+                TaskRetryAttemptModel.m8f_tenant_id == tenant_id,
+                TaskRetryAttemptModel.id == attempt_id,
+            )
+            .values(
+                outcome="failed",
+                finished_at=finished_at,
+                failure_type=type(failure).__name__[:255],
+                failure_message=message[:4000],
+            )
+        )
+        session.commit()
+    except SQLAlchemyError:
+        # The caller needs the original error. The attempt stays counted.
+        session.rollback()
+
+
+def _withdraw_attempt_before_task_execution(
+    session: Session, *, tenant_id: str, attempt_id: int, event_id: int
+) -> None:
+    """Remove a committed reservation when task execution never began."""
+    session.rollback()
+    try:
+        session.execute(
+            delete(ProcessInstanceEventModel).where(
+                ProcessInstanceEventModel.m8f_tenant_id == tenant_id,
+                ProcessInstanceEventModel.id == event_id,
+            )
+        )
+        session.execute(
+            delete(TaskRetryAttemptModel).where(
+                TaskRetryAttemptModel.m8f_tenant_id == tenant_id,
+                TaskRetryAttemptModel.id == attempt_id,
+            )
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+        logger.exception("Could not withdraw a task retry attempt that did not start")
+
+
+def _run_reserved_attempt(
+    session: Session,
+    *,
+    process_instance: ProcessInstanceModel,
+    eligibility: _RetryEligibility,
+    attempt: TaskRetryAttemptModel,
+    user_id: int,
+    timestamp: datetime,
+) -> ProcessInstanceModel:
+    """Run the task for a reserved attempt while holding the instance lock."""
+    tenant_id = process_instance.m8f_tenant_id
+    process_instance_id = process_instance.id
     task_run_uuid = eligibility.task_run_uuid
-    canonical_task_run_id = eligibility.canonical_task_run_id
-    count = eligibility.attempt_count
     checkpoint_state = eligibility.checkpoint_state
     workflow_state_json = process_instance.workflow_state_json
     if workflow_state_json is None:
@@ -478,20 +675,6 @@ def retry_failed_task(
         _apply_task_retry_checkpoint,
     )
 
-    timestamp = _resolve_timestamp(retried_at).astimezone(UTC)
-    attempt = TaskRetryAttemptModel(
-        m8f_tenant_id=tenant_id,
-        process_instance_id=process_instance_id,
-        task_run_id=canonical_task_run_id,
-        attempt_number=count + 1,
-        actor_user_id=user_id,
-        request_metadata=request_metadata,
-        started_at=timestamp,
-        outcome="running",
-    )
-    session.add(attempt)
-    session.flush()
-
     process_instance.status = ProcessInstanceStatus.running.value
     process_instance.ended_at = None
     process_instance.updated_at = timestamp
@@ -499,14 +682,6 @@ def retry_failed_task(
         session,
         tenant_id=tenant_id,
         process_instance_id=process_instance_id,
-    )
-    record_process_instance_event(
-        session,
-        tenant_id=tenant_id,
-        process_instance_id=process_instance_id,
-        event_type=ProcessLifecycleEventType.process_instance_retried,
-        occurred_at=timestamp,
-        user_id=user_id,
     )
     failure: Exception | None = None
     workflow: Any | None = None
@@ -650,6 +825,7 @@ def retry_failed_task(
             process_instance_id=process_instance_id,
             user_id=user_id,
             errored_at=timestamp,
+            execution_failed=True,
         )
 
     attempt.finished_at = timestamp

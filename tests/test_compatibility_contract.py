@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import fields
 from datetime import UTC, datetime
+from inspect import Parameter, signature
 from pathlib import Path
 
 import pytest
@@ -174,6 +175,16 @@ EXPECTED_QUERY_FIELDS = {
 }
 
 
+def test_scheduler_resolver_is_an_optional_keyword_argument() -> None:
+    from m8flow_core import api
+
+    parameter = signature(api.run_due_scheduler_jobs).parameters[
+        "call_activity_resolver"
+    ]
+    assert parameter.kind is Parameter.KEYWORD_ONLY
+    assert parameter.default is None
+
+
 def test_public_command_and_query_field_order_is_compatible() -> None:
     for model, expected_fields in EXPECTED_COMMAND_FIELDS.items():
         assert [field.name for field in fields(model)] == expected_fields
@@ -272,6 +283,8 @@ PROCESS_EVENT_TYPES = {
     "process_instance_retried",
     "process_instance_completed",
     "process_instance_terminated",
+    "process_instance_cancel_requested",
+    "process_instance_cancelled",
 }
 TASK_EVENT_TYPES = {
     "task_claimed",
@@ -402,13 +415,16 @@ ALL_PROCESS_INSTANCE_STATUSES = {
     "complete",
     "error",
     "terminated",
+    "cancelling",
+    "cancelled",
 }
-TERMINAL_PROCESS_INSTANCE_STATUSES = {"complete", "error", "terminated"}
+TERMINAL_PROCESS_INSTANCE_STATUSES = {"complete", "error", "terminated", "cancelled"}
 ACTIVE_PROCESS_INSTANCE_STATUSES = {
     "not_started",
     "running",
     "user_input_required",
     "waiting",
+    "cancelling",
 }
 
 

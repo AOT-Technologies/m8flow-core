@@ -88,13 +88,25 @@ class ServiceTaskExecutionError(BpmnCoreError, RuntimeError):
     """A BPMN service task failed while invoking a registered connector.
 
     ``error_code`` (for example ``"HttpError404"``) makes the failure a BPMN
-    error: the nearest error boundary with that code, or with no code, catches
-    it. Without a matching catcher, or without a code, the task fails as before.
+    error: the nearest error boundary or error event subprocess with that code,
+    or with no code, catches it. Without a matching catcher, or without a code,
+    the task fails as before.
+
+    ``response_body`` is what the remote service answered. It may hold private
+    data, so it is kept out of the message: show it only to users allowed to see
+    task data. It is whole here, so a host can mask secrets in it before core
+    saves the start of it on the failed task.
     """
 
-    def __init__(self, *args: object, error_code: str | None = None) -> None:
+    def __init__(
+        self,
+        *args: object,
+        error_code: str | None = None,
+        response_body: str | None = None,
+    ) -> None:
         super().__init__(*args)
         self.error_code = error_code
+        self.response_body = response_body or None
 
 
 class CallActivityResolutionError(ValidationError):

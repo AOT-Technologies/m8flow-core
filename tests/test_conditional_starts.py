@@ -275,6 +275,17 @@ def test_a_started_instance_gets_every_fact_of_its_key(
     }
 
 
+def test_a_fact_cannot_name_task_owners(session: Session, user: UserModel) -> None:
+    _publish(session, _import(session, user, LOW_STOCK).id)
+
+    _write(session, stock_level=40, lane_owners={"Approver": ["someone"]})
+    _run_jobs(session)
+
+    data = _instance_data(session, _instances(session)[0])
+    assert data["stock_level"] == 40
+    assert "lane_owners" not in data
+
+
 def test_keys_are_tracked_separately(session: Session, user: UserModel) -> None:
     definition = _import(session, user, LOW_STOCK)
     _publish(session, definition.id)

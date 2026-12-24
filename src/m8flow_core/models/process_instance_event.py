@@ -36,6 +36,8 @@ class ProcessLifecycleEventType(StrEnum):
     process_instance_retried = "process_instance_retried"
     process_instance_completed = "process_instance_completed"
     process_instance_terminated = "process_instance_terminated"
+    process_instance_cancel_requested = "process_instance_cancel_requested"
+    process_instance_cancelled = "process_instance_cancelled"
 
 
 class TaskEventType(StrEnum):
