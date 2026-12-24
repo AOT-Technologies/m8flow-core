@@ -26,7 +26,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from lxml import etree
 from sqlalchemy.orm import object_session
@@ -57,11 +57,13 @@ class DecisionSource:
 class DecisionResolutionContext:
     """What core knows about the definition it is about to build.
 
-    ``session`` is the session the definition belongs to, already scoped to
-    the tenant, so a resolver can read its own rows in the same transaction.
-    During an import it is the import's session, even for the not-yet-stored
-    definition that import validation builds. It is ``None`` only for a
-    definition built outside both.
+    ``session`` is the SQLAlchemy session the definition belongs to, so a
+    resolver can read its own rows in the same transaction. It is not scoped
+    to a tenant: a resolver's queries must filter by ``tenant_id`` themselves,
+    or they can read another tenant's rows. During an import it is the
+    import's session, even for the not-yet-stored definition that import
+    validation builds. It is ``None`` only for a definition built outside
+    both.
     """
 
     tenant_id: str
@@ -83,8 +85,10 @@ DecisionSourceResolver = Callable[
 
 
 _DEFAULT_DECISION_SOURCE_RESOLVER: DecisionSourceResolver | None = None
-_ACTIVE_DECISION_SOURCE_RESOLVER: ContextVar[DecisionSourceResolver | None] = (
-    ContextVar("m8flow_core_decision_source_resolver", default=None)
+# A scope that sets None disables the default; only an unset scope falls back.
+_NO_SCOPE: Any = object()
+_ACTIVE_DECISION_SOURCE_RESOLVER: ContextVar[Any] = ContextVar(
+    "m8flow_core_decision_source_resolver", default=_NO_SCOPE
 )
 
 # Set on a definition object for the duration of its import, so builds that
@@ -106,7 +110,11 @@ def set_default_decision_source_resolver(
 def decision_source_resolver_scope(
     resolver: DecisionSourceResolver | None,
 ) -> Iterator[None]:
-    """Use ``resolver`` for builds inside this block, overriding the default."""
+    """Use ``resolver`` for builds inside this block, overriding the default.
+
+    ``None`` turns decision sources off inside the block, even when a default
+    resolver is installed.
+    """
     token = _ACTIVE_DECISION_SOURCE_RESOLVER.set(resolver)
     try:
         yield
@@ -115,7 +123,10 @@ def decision_source_resolver_scope(
 
 
 def active_decision_source_resolver() -> DecisionSourceResolver | None:
-    return _ACTIVE_DECISION_SOURCE_RESOLVER.get() or _DEFAULT_DECISION_SOURCE_RESOLVER
+    scoped = _ACTIVE_DECISION_SOURCE_RESOLVER.get()
+    if scoped is _NO_SCOPE:
+        return _DEFAULT_DECISION_SOURCE_RESOLVER
+    return cast("DecisionSourceResolver | None", scoped)
 
 
 def called_decision_ids(bpmn_xml: str | bytes | None) -> frozenset[str]:

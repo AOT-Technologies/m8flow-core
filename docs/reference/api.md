@@ -487,12 +487,17 @@ Sources reach a workflow build in two ways:
    re-import it with `source_dmn_xml`, with no resolver installed. Core doesn't ask the resolver for a BPMN that calls no
    decisions. Install it once with
    `set_default_decision_source_resolver(resolver)` (pass `None` to remove it),
-   or for one block with `decision_source_resolver_scope(resolver)`. Every
-   process that starts or advances workflows must install it.
+   or for one block with `decision_source_resolver_scope(resolver)`;
+   `decision_source_resolver_scope(None)` turns the default off inside the
+   block. Every process that starts or advances workflows must install it.
+   `context.session` is the definition's SQLAlchemy session and isn't scoped
+   to a tenant: filter the resolver's queries by `context.tenant_id`.
 
 With sources, `source_dmn_xml` isn't loaded and every Business Rule Task gets a
-real engine. Each called decision must have a source. These fail with
-`DecisionResolutionError`: a called decision without a source, a decision id
+real engine. Each called decision must have a source of its own process: a
+parent never runs a called process's table, or the other way round. These fail
+with `DecisionResolutionError`: a called decision without a source, a decision
+id defined twice in one document, a decision id
 registered from two different documents (including between a parent and a
 called process; the same document shared by several processes is registered
 once), a decision that isn't in its document, a decision that requires other decisions (DRD), and

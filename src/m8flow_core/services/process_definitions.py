@@ -515,7 +515,7 @@ def _validate_bpmn_source(
         if decision_sources is not None:
             add_decision_sources(parser, decision_sources)
             require_called_decisions(
-                parser, called_decision_ids(bpmn_xml), context="import"
+                decision_sources, called_decision_ids(bpmn_xml), context="import"
             )
         elif dmn_xml_text is not None:
             parser.add_dmn_str(

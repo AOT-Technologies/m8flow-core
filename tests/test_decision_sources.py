@@ -575,6 +575,81 @@ def test_same_decision_id_from_a_different_document_fails_clearly() -> None:
         _parent_and_child_sharing_risk(BOTH_DMN)
 
 
+def test_parent_never_runs_a_child_decision_it_has_no_source_for() -> None:
+    """Parent and child both call dmn2_risk; only the child supplies it."""
+    with pytest.raises(
+        api.DecisionResolutionError, match="No decision source for 'dmn2_risk'"
+    ):
+        _build_workflow(
+            bpmn_xml=_parent_bpmn(parent_decision="dmn2_risk"),
+            dmn_xml=None,
+            bpmn_process_id="parent",
+            call_activity_resolver=lambda _c: api.CallActivityDefinition(
+                CHILD_ID,
+                CHILD_BPMN,
+                decision_sources={
+                    "dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)
+                },
+            ),
+            call_activity_context=_call_context(),
+            decision_sources={
+                "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+            },
+        )
+
+
+def test_child_never_runs_a_parent_decision_it_has_no_source_for() -> None:
+    with pytest.raises(
+        api.DecisionResolutionError,
+        match=f"No decision source for 'dmn2_risk' \\(called process '{CHILD_ID}'\\)",
+    ):
+        _build_workflow(
+            bpmn_xml=_parent_bpmn(parent_decision="dmn2_risk"),
+            dmn_xml=None,
+            bpmn_process_id="parent",
+            call_activity_resolver=lambda _c: api.CallActivityDefinition(
+                CHILD_ID,
+                CHILD_BPMN,
+                decision_sources={
+                    "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+                },
+            ),
+            call_activity_context=_call_context(),
+            decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)},
+        )
+
+
+def test_a_decision_id_repeated_in_one_document_is_rejected() -> None:
+    import re
+
+    decision = re.search(r"<decision .*?</decision>", RISK_DMN, re.S)
+    assert decision is not None
+    doubled = RISK_DMN.replace(decision.group(0), decision.group(0) * 2, 1)
+    with pytest.raises(api.DecisionResolutionError, match="more than once in one DMN"):
+        _build_workflow(
+            bpmn_xml=order_bpmn(decisions=("dmn2_risk",)),
+            dmn_xml=None,
+            bpmn_process_id=PROCESS_ID,
+            decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", doubled)},
+        )
+
+
+def test_a_none_scope_turns_off_the_default_resolver() -> None:
+    from m8flow_core.services.decision_sources import active_decision_source_resolver
+
+    def default(_context):
+        return None
+
+    api.set_default_decision_source_resolver(default)
+    try:
+        assert active_decision_source_resolver() is default
+        with api.decision_source_resolver_scope(None):
+            assert active_decision_source_resolver() is None
+        assert active_decision_source_resolver() is default
+    finally:
+        api.set_default_decision_source_resolver(None)
+
+
 def _parent_dmn_and_child_sources(parent_dmn: str):
     return _build_workflow(
         bpmn_xml=_parent_bpmn(parent_decision="dmn2_risk"),

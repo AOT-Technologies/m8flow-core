@@ -539,7 +539,7 @@ def _build_workflow(
     if decision_sources is not None:
         add_decision_sources(parser, decision_sources)
         require_called_decisions(
-            parser,
+            decision_sources,
             called_decision_ids(source),
             context="runtime workflow",
         )
@@ -812,7 +812,7 @@ def _load_called_process_definitions(
                     if definition.decision_sources is not None:
                         add_decision_sources(parser, definition.decision_sources)
                         require_called_decisions(
-                            parser,
+                            definition.decision_sources,
                             called_decision_ids(definition.bpmn_xml),
                             context=f"called process {called_element!r}",
                         )

@@ -183,10 +183,18 @@ def add_single_dmn(parser: Any, dmn_xml: bytes, *, filename: str) -> None:
 
 
 def require_called_decisions(
-    parser: Any, called: frozenset[str] | set[str], *, context: str
+    sources: Mapping[str, DecisionSource] | None,
+    called: frozenset[str] | set[str],
+    *,
+    context: str,
 ) -> None:
-    """Fail clearly when a called decision has no registered source."""
-    missing = sorted(set(called) - set(parser.dmn_parsers))
+    """Fail clearly when a called decision is missing from ``sources``.
+
+    Checked against the process's own sources, not the shared parser: a
+    call-activity child's decision must never stand in for one its parent
+    lacks.
+    """
+    missing = sorted(set(called) - set(normalize_decision_sources(sources) or {}))
     if missing:
         raise DecisionResolutionError(
             f"No decision source for {', '.join(repr(m) for m in missing)} ({context})"
@@ -215,10 +223,16 @@ def _parse_document(
 def _decision_element(
     node: Any, namespaces: Mapping[str, str], decision_id: str
 ) -> Any:
-    for element in node.xpath("dmn:decision", namespaces=dict(namespaces)):
-        if element.get("id") == decision_id:
-            return element
-    return None
+    matches = [
+        element
+        for element in node.xpath("dmn:decision", namespaces=dict(namespaces))
+        if element.get("id") == decision_id
+    ]
+    if len(matches) > 1:
+        raise DecisionResolutionError(
+            f"Decision id {decision_id!r} is defined more than once in one DMN document"
+        )
+    return matches[0] if matches else None
 
 
 def _reject_unsupported(element: Any, decision_id: str, file_name: str | None) -> None:
