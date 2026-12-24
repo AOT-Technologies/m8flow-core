@@ -12,6 +12,7 @@ from typing import Any, cast
 
 from defusedxml import ElementTree
 from SpiffWorkflow.bpmn.parser.util import full_tag
+from SpiffWorkflow.spiff.parser.task_spec import CallActivityParser
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -472,9 +473,8 @@ class _ImportCallActivityParser(MappedCallActivityParser):
             self.node.get("calledElement")
         ):
             return super().create_task()
-        return cast(
-            MappedCallActivity, super(MappedCallActivityParser, self).create_task()
-        )
+        # Skip MappedCallActivityParser's same-document mapping checks.
+        return cast(MappedCallActivity, CallActivityParser.create_task(self))
 
 
 class _ImportValidationParser(_RuntimeSpiffBpmnParser):
