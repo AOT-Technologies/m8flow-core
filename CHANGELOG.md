@@ -103,6 +103,10 @@ and what each version part means.
 
 ### Fixed
 
+- Timer Start definitions with external Call Activities now import and schedule
+  without resolving child processes. Scheduled timer occurrences accept a
+  tenant-aware Call Activity resolver and roll back partial starts on failure.
+
 - BPMN files with one executable pool next to black-box or non-executable pools
   import as single-process definitions again. Before, import required a Receive
   Task or a correlated message in the executable pool. Message events, Receive

@@ -861,6 +861,7 @@ api.run_due_scheduler_jobs(
     limit=100,
     worker_id="inline",
     tenant_id=None,
+    call_activity_resolver=None,
 )
 ```
 
@@ -881,6 +882,7 @@ count includes each scheduling and execution job that was completed.
 | `limit` | The most jobs to run in one call. Must be greater than zero. |
 | `worker_id` | A non-blank ID stored on each job while this call has it claimed |
 | `tenant_id` | Runs only this tenant's jobs |
+| `call_activity_resolver` | Optional tenant-aware resolver used when a scheduled Timer Start creates an instance that references external Call Activities |
 
 Returns the number of due jobs processed. A collaboration message deferred
 while it waits for a unique recipient is counted when delivered. A queued

@@ -355,6 +355,7 @@ def run_due_scheduler_jobs(
     limit: int = 100,
     worker_id: str = "inline",
     tenant_id: str | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> int:
     with _session_scope(session_or_connection) as session:
         return _run_due_scheduler_jobs(
@@ -363,6 +364,7 @@ def run_due_scheduler_jobs(
             limit=limit,
             worker_id=worker_id,
             tenant_id=tenant_id,
+            call_activity_resolver=call_activity_resolver,
         )
 
 

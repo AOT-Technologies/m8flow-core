@@ -318,6 +318,11 @@ receives the same parent and tenant context as manual process initialization.
 Importing or reconciling signal definitions does not require resolving those
 external calls.
 
+Timer Starts likewise import without resolving external Call Activities. Pass
+that same tenant-aware resolver as `call_activity_resolver` to
+`api.run_due_scheduler_jobs` so the scheduled occurrence can initialize its
+parent workflow and resolve the called process.
+
 ## Correlated collaboration delivery
 
 BPMN property retrievals and receiver bindings can refine selection inside a

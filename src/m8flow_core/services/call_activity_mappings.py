@@ -164,8 +164,8 @@ class MappedCallActivityParser(CallActivityParser):
         return task
 
 
-class SignalMetadataCallActivityParser(MappedCallActivityParser):
-    """Parse external calls without loading their mappings for signal discovery."""
+class MetadataCallActivityParser(MappedCallActivityParser):
+    """Parse external calls without loading their mappings for metadata discovery."""
 
     def create_task(self) -> MappedCallActivity:
         called_element = self.node.get("calledElement")

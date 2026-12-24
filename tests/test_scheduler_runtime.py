@@ -2517,7 +2517,7 @@ def test_due_cadence_poll_keeps_all_execution_job_types_eligible(
 
     processed_types: list[str] = []
 
-    def process_and_delete(session, *, job, occurred_at):
+    def process_and_delete(session, *, job, occurred_at, call_activity_resolver=None):
         processed_types.append(job.job_type)
         delete_scheduler_job(
             session,
@@ -2591,7 +2591,7 @@ def test_repeated_execution_failure_cannot_starve_overdue_timer_cadence(
 
     execute_job = scheduler_runtime._execute_claimed_scheduler_job
 
-    def fail_retry(session, *, job, occurred_at):
+    def fail_retry(session, *, job, occurred_at, call_activity_resolver=None):
         if job.job_type == SchedulerJobType.process_retry.value:
             raise api.ValidationError("retry keeps failing")
         return execute_job(session, job=job, occurred_at=occurred_at)
@@ -3142,7 +3142,9 @@ def test_run_due_scheduler_jobs_continues_batch_after_job_error(
 
     executed_job_keys: list[str] = []
 
-    def _execute_with_first_failure(session, *, job, occurred_at) -> None:
+    def _execute_with_first_failure(
+        session, *, job, occurred_at, call_activity_resolver=None
+    ) -> None:
         executed_job_keys.append(job.job_key)
         if job.id == first_job.id:
             raise api.ValidationError("boom")
@@ -3220,7 +3222,9 @@ def test_run_due_scheduler_jobs_raises_summary_for_multiple_job_errors(
 
     executed_job_keys: list[str] = []
 
-    def _fail_both_jobs(session, *, job, occurred_at) -> None:
+    def _fail_both_jobs(
+        session, *, job, occurred_at, call_activity_resolver=None
+    ) -> None:
         executed_job_keys.append(job.job_key)
         if job.id == first_job.id:
             raise api.ValidationError("first failure")
