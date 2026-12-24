@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from m8flow_core.errors import NotFoundError, ValidationError
 from m8flow_core.models.group import GroupModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
@@ -352,10 +353,13 @@ def assign_work_item_potential_owners(
             tenant_identifiers=tenant_identifiers,
         )
         # Named owners own this task only. They never join the lane group, which
-        # would make them owners of every later task in the lane.
-        identifiers = _effective_lane_owners(task_data, definition_properties)
-        for user in resolver.lane_owners(lane, identifiers.get(lane, [])):
-            owners[user.id] = WorkItemUserAddedBy.lane_owner
+        # would make them owners of every later task in the lane. Directory-managed
+        # lanes follow current group membership, so named owners do not apply there.
+        tenant = session.get(M8flowTenantModel, tenant_id)
+        if tenant is None or not tenant.directory_managed_lanes:
+            identifiers = _effective_lane_owners(task_data, definition_properties)
+            for user in resolver.lane_owners(lane, identifiers.get(lane, [])):
+                owners[user.id] = WorkItemUserAddedBy.lane_owner
 
         group = find_or_create_lane_group(session, tenant_id=tenant_id, lane=lane)
         if group is not None:

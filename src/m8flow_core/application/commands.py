@@ -62,6 +62,15 @@ class UnclaimTaskCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class ReconcileTaskOwnerCommand:
+    tenant_id: str
+    work_item_id: int
+    expected_owner_id: int
+    expected_claimed_at: datetime | None
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class ReassignTaskCommand:
     tenant_id: str
     work_item_id: int

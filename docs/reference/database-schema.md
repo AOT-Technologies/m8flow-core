@@ -19,7 +19,7 @@ tenant ownership of an instance's definition and BPMN process. The
 `signal_start_progress` records progress for Parallel Multiple Signal Starts.
 `conditional_start_watcher` adds conditional starts and `task_retry_attempts`
 stores accepted manual task retry attempts. `m8f_merge_retry_heads` joins
-these branches. The `task_assignment` revision adds claim timestamps and
+these branches. The `task_current_membership` revision adds explicit owner provenance and the tenant directory-managed lane setting, and backfills missing claim timestamps for existing open owned tasks. The `task_assignment` revision adds claim timestamps and
 assignment audit details. `merge_task_assignment_retry` joins the assignment
 and retry migration histories. The current head, `task_search_variables`, adds
 the task search configuration and variable index tables. See
@@ -61,7 +61,7 @@ The library defines the following tables:
 | `bpmn_process` | `BpmnProcessModel` | Yes | The serialized workflow of a process instance |
 | `task_definition` | `TaskDefinitionModel` | Yes | BPMN task specifications |
 | `task` | `TaskModel` | Yes | Runtime task state, using SpiffWorkflow state names such as `READY` and `COMPLETED` |
-| `work_item` | `WorkItemModel` | Yes | Claim state of a human task: lane, owner, nullable UTC `claimed_at`, completing user, status, and `completed` |
+| `work_item` | `WorkItemModel` | Yes | Claim state of a human task: lane, owner, nullable UTC `claimed_at`, `owner_assigned_outside_lane`, completing user, status, and `completed` |
 | `work_item_user` | `WorkItemUserModel` | Yes | The potential owners of a work item. The library writes `added_by` as `process_initiator`, `lane_owner`, or `lane_assignment`; hosts may also write `NULL`. Other values already stored, such as `guest` or `manual`, are read back as-is |
 | `json_data` | `JsonDataModel` | Yes | Process and task data payloads, keyed by `(m8f_tenant_id, hash)` |
 | `process_instance_event` | `ProcessInstanceEventModel` | Yes | Event history: `event_type`, `category`, `occurred_at`, the acting user, and optional `assignment` JSON describing a work item, previous and new owners, and the reassignment comment |

@@ -9,9 +9,10 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import Select, exists, select, update
+from sqlalchemy import Select, and_, exists, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from m8flow_core.errors import (
     AuthorizationError,
@@ -27,6 +28,7 @@ from m8flow_core.models.process_instance_event import (
     ProcessLifecycleEventType,
     TaskEventType,
 )
+from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import (
@@ -34,13 +36,17 @@ from m8flow_core.models.work_item_user import (
     WorkItemUserModel,
 )
 from m8flow_core.services.authorization import (
+    TASK_ANY_REASSIGN_COMMAND,
     TASK_CLAIM_COMMAND,
     TASK_COMPLETE_COMMAND,
     TASK_CROSS_GROUP_COMMAND,
+    TASK_GROUP_REASSIGN_COMMAND,
     TASK_OVERRIDE_COMMAND,
     TASK_REASSIGN_COMMAND,
     TASK_UNCLAIM_COMMAND,
+    build_authorization_request,
     require_command_authorization,
+    resolve_authorization_policy,
 )
 from m8flow_core.services.collaborations import lock_collaboration_instance
 from m8flow_core.services.process_instances import (
@@ -64,16 +70,7 @@ def get_pending_tasks(
         WorkItemModel.completed.is_(False),
     )
     if user_id is not None:
-        stmt = stmt.where(
-            (WorkItemModel.actual_owner_id == user_id)
-            | exists(
-                select(1).where(
-                    WorkItemUserModel.work_item_id == WorkItemModel.id,
-                    WorkItemUserModel.m8f_tenant_id == tenant_id,
-                    WorkItemUserModel.user_id == user_id,
-                )
-            )
-        )
+        stmt = stmt.where(task_candidate_condition(user_id))
     return list(session.scalars(stmt.order_by(WorkItemModel.id)).all())
 
 
@@ -132,10 +129,10 @@ def claim_task(
     item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
     _authorize_task(session, item, user_id, TASK_CLAIM_COMMAND)
     _require_open(item)
-    if item.actual_owner_id == user_id:
-        return item
     if not _user_is_assigned(session, tenant_id, item.id, user_id):
         raise AuthorizationError("User is not assigned to this task")
+    if item.actual_owner_id == user_id:
+        return item
     if item.actual_owner_id is not None:
         raise InvalidStateError("Task is already claimed by another user")
     return _assign_task(session, item, user_id, user_id, TaskEventType.task_claimed)
@@ -150,7 +147,8 @@ def unclaim_task(
     if item.actual_owner_id is None:
         raise InvalidStateError("Task is already unassigned")
     if item.actual_owner_id != user_id:
-        raise AuthorizationError("Only the current owner can unclaim this task")
+        # Return to queue: a non-owner needs the takeover grant.
+        _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
     return _assign_task(session, item, user_id, None, TaskEventType.task_unclaimed)
 
 
@@ -165,21 +163,50 @@ def reassign_task(
 ) -> WorkItemModel:
     item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
     _authorize_task(session, item, user_id, TASK_REASSIGN_COMMAND)
-    _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
+    broad_reassign = _allows_tenant_task_command(
+        session, item, user_id, TASK_ANY_REASSIGN_COMMAND
+    )
+    delegated = _allows_tenant_task_command(
+        session, item, user_id, TASK_GROUP_REASSIGN_COMMAND
+    )
+    if not broad_reassign and not delegated:
+        _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
     _require_open(item)
     if item.actual_owner_id == user_id:
         raise AuthorizationError(
             "Current owners must release the task before reassignment"
         )
-    if item.actual_owner_id == assignee_id:
-        return item
     if assignee_id == user_id:
         raise ValidationError("Use claim or takeover to assign the task to yourself")
     if comment is not None and (not isinstance(comment, str) or len(comment) > 2000):
         raise ValidationError("Reassignment comment must be at most 2000 characters")
-    _authorize_assignee(session, item, user_id, assignee_id)
+    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=assignee_id)
+    in_group = _is_eligible_assignee(session, item, assignee_id)
+    if (
+        delegated
+        and not broad_reassign
+        and not _allows_tenant_task_command(
+            session, item, user_id, TASK_OVERRIDE_COMMAND
+        )
+    ):
+        if not in_group or not _is_lane_member(session, item, user_id):
+            raise AuthorizationError(
+                "Delegated reassignment requires membership in the task group"
+            )
+    elif not in_group and not broad_reassign:
+        _authorize_task(session, item, user_id, TASK_CROSS_GROUP_COMMAND)
+    if item.actual_owner_id == assignee_id and (
+        in_group or item.owner_assigned_outside_lane
+    ):
+        return item
     return _assign_task(
-        session, item, user_id, assignee_id, TaskEventType.task_reassigned, comment
+        session,
+        item,
+        user_id,
+        assignee_id,
+        TaskEventType.task_reassigned,
+        comment,
+        outside_lane=not in_group,
     )
 
 
@@ -192,7 +219,14 @@ def take_over_task(
     if item.actual_owner_id == user_id:
         return item
     _authorize_assignee(session, item, user_id, user_id)
-    return _assign_task(session, item, user_id, user_id, TaskEventType.task_taken_over)
+    return _assign_task(
+        session,
+        item,
+        user_id,
+        user_id,
+        TaskEventType.task_taken_over,
+        outside_lane=not _is_eligible_assignee(session, item, user_id),
+    )
 
 
 def _authorize_assignee(
@@ -204,26 +238,54 @@ def _authorize_assignee(
     ensure_user_belongs_to_tenant(
         session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
     )
-    in_group = item.lane_assignment_id is not None and session.scalar(
-        select(
-            exists().where(
-                UserGroupAssignmentModel.group_id == item.lane_assignment_id,
-                UserGroupAssignmentModel.user_id == assignee_id,
-            )
-        )
-    )
-    # A named lane owner is eligible for this task without being in the group.
-    named_owner = session.scalar(
-        select(
-            exists().where(
-                WorkItemUserModel.work_item_id == item.id,
-                WorkItemUserModel.user_id == assignee_id,
-                WorkItemUserModel.added_by == WorkItemUserAddedBy.lane_owner,
-            )
-        )
-    )
-    if not in_group and not named_owner:
+    if not _is_eligible_assignee(session, item, assignee_id):
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
+
+
+def _is_lane_member(session: Session, item: WorkItemModel, user_id: int) -> bool:
+    return item.lane_assignment_id is not None and bool(
+        session.scalar(
+            select(
+                exists().where(
+                    UserGroupAssignmentModel.group_id == item.lane_assignment_id,
+                    UserGroupAssignmentModel.user_id == user_id,
+                )
+            )
+        )
+    )
+
+
+def _is_named_lane_owner(session: Session, item: WorkItemModel, user_id: int) -> bool:
+    """A named lane owner is eligible for this task without being in the group."""
+    return bool(
+        session.scalar(
+            select(
+                exists().where(
+                    WorkItemUserModel.work_item_id == item.id,
+                    WorkItemUserModel.user_id == user_id,
+                    WorkItemUserModel.added_by == WorkItemUserAddedBy.lane_owner,
+                )
+            )
+        )
+    )
+
+
+def _is_eligible_assignee(session: Session, item: WorkItemModel, user_id: int) -> bool:
+    return _is_lane_member(session, item, user_id) or _is_named_lane_owner(
+        session, item, user_id
+    )
+
+
+def _allows_tenant_task_command(
+    session: Session, item: WorkItemModel, user_id: int, command: str
+) -> bool:
+    request = build_authorization_request(
+        tenant_id=item.m8f_tenant_id,
+        actor_user_id=user_id,
+        command_key=command,
+        metadata=_task_authorization_metadata(item),
+    )
+    return resolve_authorization_policy().authorize(session, request).allowed
 
 
 def _authorize_task(
@@ -274,10 +336,12 @@ def _compare_and_update(
 def _assign_task(
     session: Session,
     item: WorkItemModel,
-    actor_id: int,
+    actor_id: int | None,
     assignee_id: int | None,
     event_type: TaskEventType,
     comment: str | None = None,
+    *,
+    outside_lane: bool = False,
 ) -> WorkItemModel:
     now = datetime.now(UTC)
     previous_owner = item.actual_owner_id
@@ -285,6 +349,7 @@ def _assign_task(
         session,
         item,
         actual_owner_id=assignee_id,
+        owner_assigned_outside_lane=outside_lane,
         claimed_at=now if assignee_id is not None else None,
         task_status=WorkItemState.CLAIMED
         if assignee_id is not None
@@ -325,15 +390,60 @@ def _require_claim(item: WorkItemModel, action: str) -> int:
 def _load_task_for_write(
     session: Session, tenant_id: str, work_item_id: int, user_id: int
 ) -> WorkItemModel:
+    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
+    return _lock_task(session, tenant_id, work_item_id)
+
+
+def _lock_task(session: Session, tenant_id: str, work_item_id: int) -> WorkItemModel:
     from m8flow_core.services.signal_registry import lock_event_instance
 
-    ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=user_id)
     item = _load_work_item(session, tenant_id=tenant_id, work_item_id=work_item_id)
     instance = item.process_instance
     lock_collaboration_instance(session, instance)
     lock_event_instance(session, instance)
     session.refresh(item)
     return item
+
+
+def reconcile_task_owner(
+    session: Session,
+    *,
+    tenant_id: str,
+    work_item_id: int,
+    expected_owner_id: int,
+    expected_claimed_at: datetime | None,
+    reason: str,
+) -> bool:
+    """Release an observed open claim if it remains ineligible after locking.
+
+    The trusted embedder verifies inactivity or tenant removal. Core checks
+    current group membership again before releasing for loss of group access.
+    """
+    reasons = {
+        "owner_inactive": "Released: user deactivated",
+        "owner_removed": "Released: user removed from tenant",
+        "owner_not_in_group": "Released: user removed from task group",
+    }
+    if reason not in reasons:
+        raise ValidationError("Unknown automatic release reason")
+    item = _lock_task(session, tenant_id, work_item_id)
+    if (
+        item.completed
+        or item.actual_owner_id != expected_owner_id
+        or item.claimed_at != expected_claimed_at
+    ):
+        return False
+    if reason == "owner_not_in_group" and _user_is_assigned(
+        session, tenant_id, item.id, expected_owner_id
+    ):
+        return False
+    try:
+        _assign_task(
+            session, item, None, None, TaskEventType.task_unclaimed, reasons[reason]
+        )
+    except InvalidStateError:
+        return False
+    return True
 
 
 def complete_task(
@@ -347,15 +457,13 @@ def complete_task(
 ) -> WorkItemModel:
     item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
     _authorize_task(session, item, user_id, TASK_COMPLETE_COMMAND)
-    if item.actual_owner_id is None and not _user_is_assigned(
-        session, tenant_id, item.id, user_id
-    ):
-        raise AuthorizationError("User is not assigned to this task")
-    owner_id = _require_claim(item, "completion")
-    if owner_id != user_id:
+    if item.actual_owner_id is not None and item.actual_owner_id != user_id:
         raise AuthorizationError(
             "User does not own this task; take over before completion"
         )
+    if not _user_is_assigned(session, tenant_id, item.id, user_id):
+        raise AuthorizationError("User is not assigned to this task")
+    _require_claim(item, "completion")
     process_instance = item.process_instance
     if (
         process_instance is not None
@@ -444,18 +552,54 @@ def _load_work_item(
     return item
 
 
+def task_candidate_condition(user_id: int) -> ColumnElement[bool]:
+    """SQL condition for current assignment eligibility on a WorkItemModel."""
+    current_member = exists().where(
+        UserGroupAssignmentModel.group_id == WorkItemModel.lane_assignment_id,
+        UserGroupAssignmentModel.user_id == user_id,
+    )
+    direct_candidate = exists().where(
+        WorkItemUserModel.work_item_id == WorkItemModel.id,
+        WorkItemUserModel.m8f_tenant_id == WorkItemModel.m8f_tenant_id,
+        WorkItemUserModel.user_id == user_id,
+    )
+    # Standalone embedders may persist direct, legacy assignments on lane tasks,
+    # and named lane owners own a task without joining its group.
+    # Directory-managed tenants use authoritative lane membership.
+    standalone_direct = exists().where(
+        WorkItemUserModel.work_item_id == WorkItemModel.id,
+        WorkItemUserModel.m8f_tenant_id == WorkItemModel.m8f_tenant_id,
+        WorkItemUserModel.user_id == user_id,
+        or_(
+            WorkItemUserModel.added_by.is_(None),
+            WorkItemUserModel.added_by != WorkItemUserAddedBy.lane_assignment,
+        ),
+    ) & ~exists().where(
+        M8flowTenantModel.id == WorkItemModel.m8f_tenant_id,
+        M8flowTenantModel.directory_managed_lanes.is_(True),
+    )
+    owner = WorkItemModel.actual_owner_id == user_id
+    return or_(
+        and_(WorkItemModel.lane_assignment_id.is_not(None), current_member),
+        and_(WorkItemModel.lane_assignment_id.is_(None), or_(direct_candidate, owner)),
+        and_(owner, WorkItemModel.owner_assigned_outside_lane.is_(True)),
+        standalone_direct,
+    )
+
+
 def _user_is_assigned(
     session: Session, tenant_id: str, work_item_id: int, user_id: int
 ) -> bool:
-    return (
+    return bool(
         session.scalar(
-            select(WorkItemUserModel).where(
-                WorkItemUserModel.m8f_tenant_id == tenant_id,
-                WorkItemUserModel.work_item_id == work_item_id,
-                WorkItemUserModel.user_id == user_id,
+            select(
+                exists().where(
+                    WorkItemModel.m8f_tenant_id == tenant_id,
+                    WorkItemModel.id == work_item_id,
+                    task_candidate_condition(user_id),
+                )
             )
         )
-        is not None
     )
 
 

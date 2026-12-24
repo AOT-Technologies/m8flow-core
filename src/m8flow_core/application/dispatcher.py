@@ -23,6 +23,7 @@ from m8flow_core.application.commands import (
     InitializeProcessInstanceWorkflowCommand,
     PublishSignalCommand,
     ReassignTaskCommand,
+    ReconcileTaskOwnerCommand,
     RecordProcessInstanceEventCommand,
     ResumeProcessInstanceCommand,
     RetryFailedTaskCommand,
@@ -90,6 +91,7 @@ from m8flow_core.services.tasks import (
     complete_task,
     get_pending_tasks,
     reassign_task,
+    reconcile_task_owner,
     take_over_task,
     unclaim_task,
 )
@@ -156,6 +158,15 @@ def execute_command(
                 tenant_id=command.tenant_id,
                 work_item_id=command.work_item_id,
                 user_id=command.user_id,
+            )
+        if isinstance(command, ReconcileTaskOwnerCommand):
+            return reconcile_task_owner(
+                session,
+                tenant_id=command.tenant_id,
+                work_item_id=command.work_item_id,
+                expected_owner_id=command.expected_owner_id,
+                expected_claimed_at=command.expected_claimed_at,
+                reason=command.reason,
             )
         if isinstance(command, ReassignTaskCommand):
             return reassign_task(

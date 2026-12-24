@@ -29,6 +29,16 @@ and what each version part means.
   script's `lane_owners` leaves out their lane. Reassigning to, or takeover by,
   a named owner still needs no `task.reassign_cross_group`.
 
+- Task eligibility now follows current lane group membership. Add delegated
+  and tenant-wide reassignment grants, explicit outside-lane owner provenance,
+  and idempotent automatic release for ineligible owners with audit history.
+  Backfill legacy open claim timestamps. Tenants with directory-managed lanes
+  ignore `lane_owners`; elsewhere a named owner stays eligible for their task.
+
+- `UnclaimTaskCommand` lets a non-owner with tenant-scoped `task.override`
+  return another user's claim to the group queue in one step. It records a
+  single `task_unclaimed` event naming the actor and the previous owner.
+
 - **Behavior change:** Overdue recurring cron timers inside a running process
   (intermediate catches, boundary timers, and event-subprocess timer starts)
   fire once, then calculate the next boundary from the current time. Missed

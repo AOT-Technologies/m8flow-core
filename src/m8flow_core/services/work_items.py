@@ -62,6 +62,7 @@ def claim_work_item(
     item: WorkItemModel, *, user_id: int, occurred_at: datetime
 ) -> None:
     item.actual_owner_id = user_id
+    item.owner_assigned_outside_lane = False
     item.task_status = WorkItemState.CLAIMED.value
     item.claimed_at = occurred_at
     item.updated_at = occurred_at
@@ -72,6 +73,8 @@ def complete_work_item(
 ) -> None:
     item.completed = True
     item.completed_by_user_id = user_id
+    if item.actual_owner_id != user_id:
+        item.owner_assigned_outside_lane = False
     item.actual_owner_id = user_id
     item.task_status = WorkItemState.COMPLETED.value
     item.updated_at = occurred_at
@@ -89,6 +92,8 @@ def close_work_item(
     item.task_status = state.value
     item.updated_at = occurred_at
     if user_id is not None:
+        if item.actual_owner_id != user_id:
+            item.owner_assigned_outside_lane = False
         item.actual_owner_id = user_id
 
 
@@ -96,6 +101,7 @@ def reopen_work_item(item: WorkItemModel, *, occurred_at: datetime) -> None:
     item.completed = False
     item.completed_by_user_id = None
     item.actual_owner_id = None
+    item.owner_assigned_outside_lane = False
     item.claimed_at = None
     item.task_status = WorkItemState.READY.value
     item.updated_at = occurred_at
@@ -106,5 +112,6 @@ def prepare_work_item_for_ready_state(item: Any, *, occurred_at: datetime) -> No
     item.completed = False
     item.completed_by_user_id = None
     item.actual_owner_id = None
+    item.owner_assigned_outside_lane = False
     item.claimed_at = None
     item.updated_at = occurred_at

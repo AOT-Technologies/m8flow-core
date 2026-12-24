@@ -53,7 +53,8 @@ TASK_ASSIGNMENT_REVISION = "task_assignment"
 TASK_RETRY_REVISION = "task_retry_attempts"
 RETRY_MERGE_REVISION = "m8f_merge_retry_heads"
 ASSIGNMENT_RETRY_MERGE_REVISION = "merge_task_assignment_retry"
-HEAD_REVISION = "task_search_variables"
+TASK_SEARCH_REVISION = "task_search_variables"
+HEAD_REVISION = "task_current_membership"
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
 
@@ -140,7 +141,8 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
 
     assert all(len(revision.revision) <= 32 for revision in revisions)
     assert {revision.revision: revision.down_revision for revision in revisions} == {
-        HEAD_REVISION: ASSIGNMENT_RETRY_MERGE_REVISION,
+        HEAD_REVISION: TASK_SEARCH_REVISION,
+        TASK_SEARCH_REVISION: ASSIGNMENT_RETRY_MERGE_REVISION,
         ASSIGNMENT_RETRY_MERGE_REVISION: (
             TASK_ASSIGNMENT_REVISION,
             RETRY_MERGE_REVISION,
@@ -1501,5 +1503,75 @@ def test_distinct_historical_names_cannot_map_to_the_same_revision(
                 sa.text("DELETE FROM alembic_version WHERE version_num = :other"),
                 {"other": other},
             )
+        engine.dispose()
+        command.downgrade(config, "base")
+
+
+@pytest.mark.parametrize("migration_database", _DATABASES, indirect=True)
+def test_assignment_upgrade_backfills_only_open_owned_missing_claim_times(
+    migration_database,
+):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy.orm import Session
+
+    from m8flow_core.models.process_instance import ProcessInstanceModel
+    from m8flow_core.models.tenant import M8flowTenantModel
+    from m8flow_core.models.user import UserModel
+    from m8flow_core.models.work_item import WorkItemModel
+
+    config = _alembic_config()
+    command.upgrade(config, HEAD_REVISION)
+    engine = sa.create_engine(migration_database)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    earlier = now - timedelta(days=1)
+    try:
+        with Session(engine) as session, session.begin():
+            tenant = M8flowTenantModel(id="claims", slug="claims", name="Claims")
+            user = UserModel(username="owner", service="issuer", service_id="owner")
+            session.add_all([tenant, user])
+            session.flush()
+            instance = ProcessInstanceModel(
+                m8f_tenant_id=tenant.id,
+                process_model_identifier="model",
+                process_model_display_name="Model",
+                process_initiator_id=user.id,
+            )
+            session.add(instance)
+            session.flush()
+            rows = [
+                WorkItemModel(
+                    m8f_tenant_id=tenant.id,
+                    process_instance_id=instance.id,
+                    actual_owner_id=user.id if owned else None,
+                    claimed_at=claimed_at,
+                    updated_at=now,
+                    task_status="COMPLETED" if completed else "CLAIMED",
+                    completed=completed,
+                )
+                for owned, completed, claimed_at in (
+                    (True, False, None),
+                    (True, False, earlier),
+                    (True, True, None),
+                    (False, False, None),
+                )
+            ]
+            session.add_all(rows)
+            session.flush()
+            ids = [item.id for item in rows]
+
+        command.downgrade(config, TASK_SEARCH_REVISION)
+        command.upgrade(config, HEAD_REVISION)
+        with Session(engine) as session:
+            assert [
+                session.get(WorkItemModel, item_id).claimed_at for item_id in ids
+            ] == [
+                now,
+                earlier,
+                None,
+                None,
+            ]
+            assert not session.get(WorkItemModel, ids[0]).owner_assigned_outside_lane
+    finally:
         engine.dispose()
         command.downgrade(config, "base")
