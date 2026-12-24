@@ -109,15 +109,10 @@ def read_collaboration(source: bytes) -> dict[str, Any] | None:
     executable_ids = [
         process_id for process_id in participant_by_process if process_id in executable
     ]
-    if len(executable_ids) == len(executable) == len(participant_by_process) == 1:
-        process = processes[executable_ids[0]]
-        if process.find(f".//{_BPMN}receiveTask") is not None or (
-            process.find(f".//{_BPMN}messageEventDefinition") is not None
-            and process.find(_BPMN + "correlationSubscription") is not None
-        ):
-            # The single-process import path validates the external receiver.
-            return None
-    if len(executable_ids) < 2:
+    if len(executable_ids) == 1:
+        # The single-process import path validates the only executable pool.
+        return None
+    if not executable_ids:
         raise ValidationError(
             "A collaboration deployment requires two executable participant processes"
         )

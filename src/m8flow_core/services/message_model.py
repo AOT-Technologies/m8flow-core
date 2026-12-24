@@ -153,9 +153,17 @@ def compile_message_catches(
             in {BPMN + "message", BPMN + "correlationProperty", BPMN + "correlationKey"}
         ]
     )
+    # A non-executable process never runs, so its message setup is ignored.
+    ignored = {
+        process
+        for process in root.findall(BPMN + "process")
+        if process.get("isExecutable") in {"false", "0"}
+    }
     events = [
-        *root.iter(BPMN + "messageEventDefinition"),
-        *root.iter(BPMN + "receiveTask"),
+        event
+        for tag in ("messageEventDefinition", "receiveTask")
+        for event in root.iter(BPMN + tag)
+        if ignored.isdisjoint(event.iterancestors(BPMN + "process"))
     ]
     # Collaboration throws and starts are routed by the modeled Message Flow.
     # Ordinary models keep their existing external-catch restrictions.
@@ -215,6 +223,7 @@ def compile_message_catches(
     process_subscriptions = {
         process.get("id"): _subscriptions(root, process, properties)
         for process in root.findall(BPMN + "process")
+        if process not in ignored
     }
     catches: dict[tuple[str, str], MessageCatch] = {}
     gateways = {item.get("id") for item in root.iter(BPMN + "eventBasedGateway")}
@@ -373,7 +382,10 @@ def read_message_catches(
 
 
 def validate_message_bpmn(source_bpmn_xml: str | bytes) -> None:
-    """Validate supported Message Catch Events, Receive Tasks and correlation."""
+    """Validate supported Message Catch Events, Receive Tasks and correlation.
+
+    The message setup of a non-executable process is ignored.
+    """
     read_message_catches(source_bpmn_xml)
 
 

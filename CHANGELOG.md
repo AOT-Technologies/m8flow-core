@@ -90,6 +90,12 @@ and what each version part means.
   assignment and reassignment. The public ID resolver continues to hash the
   whole group name, including literal commas.
 
+- BPMN files with one executable pool next to black-box or non-executable pools
+  import as single-process definitions again. Before, import required a Receive
+  Task or a correlated message in the executable pool. Message events, Receive
+  Tasks and correlation subscriptions in non-executable processes are no longer
+  validated, and their conditional start events are no longer registered.
+
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.
 

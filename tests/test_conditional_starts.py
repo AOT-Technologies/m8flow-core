@@ -996,6 +996,21 @@ def test_a_collaboration_pool_starts_on_its_condition(
     assert _instance_data(session, instance)["sku"] == "A1"
 
 
+def test_a_non_executable_pool_does_not_start_on_its_condition(
+    session: Session, user: UserModel
+) -> None:
+    source = _supply_collaboration().replace(
+        '"Process_reorder" isExecutable="true"',
+        '"Process_reorder" isExecutable="false"',
+    )
+    definition = _import(session, user, source)
+    _publish(session, definition.id)
+
+    assert _actions(_write(session, stock_level=10)) == []
+    _run_jobs(session)
+    assert _instances(session) == []
+
+
 def test_a_conditional_only_pool_is_refused_by_hand_even_with_data(
     session: Session, user: UserModel
 ) -> None:
