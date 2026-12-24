@@ -233,7 +233,17 @@ def _authorize_assignee(
             group_ids=group_ids,
         )
     )
-    if not in_group:
+    # A named lane owner is eligible for this task without being in the group.
+    named_owner = session.scalar(
+        select(
+            exists().where(
+                WorkItemUserModel.work_item_id == item.id,
+                WorkItemUserModel.user_id == assignee_id,
+                WorkItemUserModel.added_by == WorkItemUserAddedBy.lane_owner,
+            )
+        )
+    )
+    if not in_group and not named_owner:
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
 
 
@@ -266,9 +276,9 @@ def _lane_group_ids(
 
     ``lane_assignment_id`` holds the first listed group; a lane that lists
     several groups or users, such as ``Approvers, Finance, bob``, adds the
-    other groups and any existing whole-name group, which holds the named
-    users. Reconciliation can reuse lookups for identical lane names within a
-    single tenant and call.
+    other groups and any existing whole-name group. Named users join no group;
+    they are ``lane_owner`` rows on the work item. Reconciliation can reuse
+    lookups for identical lane names within a single tenant and call.
     """
     if item.lane_assignment_id is None:
         return set()
@@ -311,6 +321,12 @@ def _authorize_task(
 def _compare_and_update(
     session: Session, item: WorkItemModel, **values: object
 ) -> None:
+    from m8flow_core.services.signal_registry import lock_process_instance
+
+    if item.process_instance is not None:
+        # Every task write also updates the instance. Lock it before the task,
+        # as cancel and terminate do, or the two can deadlock.
+        lock_process_instance(session, item.process_instance)
     result = session.execute(
         update(WorkItemModel)
         .where(

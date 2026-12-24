@@ -307,8 +307,10 @@ tasks:
 - `lane_owners`: a mapping from lane name to a list of user identifiers, for
   example `{"Manager": ["manager1", "reviewer"]}`. An identifier matches a
   tenant user's `username`, `email`, or `service_id`, or, if it contains `@`
-  and matches nobody, the `username` before the `@`. Import adds every
-  resolved owner to the tenant's lane group for that lane. The value isn't
+  and matches nobody, the `username` before the `@`. Owners are resolved when
+  a task runs and never join the tenant's lane group. Only the definition and
+  its scripts can set it: `lane_owners` in `task_payload`,
+  `submission_metadata`, facts, or process metadata is ignored. The value isn't
   validated: malformed entries are ignored, and identifiers that match no
   tenant user are skipped with a logged warning.
 - `initiator_lanes`: a list of lane names whose tasks go to the user who
@@ -547,13 +549,14 @@ and returns the updated `WorkItemModel`.
   of at most 2,000 characters and always requires `task.reassign` on the task
   and tenant-scoped `task.override`. The current owner must release the task
   before reassignment, even when they hold both permissions.
-  Reassigning outside the original lane group also requires tenant-scoped
+  Reassigning to someone who is neither in the original lane group nor a named
+  `lane_owners` user of the task also requires tenant-scoped
   `task.reassign_cross_group`. The basic `admin` role includes both
   `task.reassign` and `task.override`, but not `task.reassign_cross_group`.
   Grant that permission separately for each tenant.
 - `TakeOverTaskCommand` assigns another user's claim to the caller with
-  `task.override`. Taking over from outside the lane group also requires
-  `task.reassign_cross_group`.
+  `task.override`. A caller who is neither in the lane group nor a named
+  `lane_owners` user of the task also needs `task.reassign_cross_group`.
 
 The actor and recipient must resolve to the task's tenant. Embedders with a
 directory can scope authoritative membership using
@@ -647,15 +650,15 @@ Raises:
 ### Lifecycle commands
 
 `SuspendProcessInstanceCommand`, `ResumeProcessInstanceCommand`,
-`RetryProcessInstanceCommand`, and `TerminateProcessInstanceCommand` share
-one shape:
+`RetryProcessInstanceCommand`, `TerminateProcessInstanceCommand`, and
+`CancelProcessInstanceCommand` share one shape:
 
 | Field | Type | Required |
 |---|---|---|
 | `tenant_id` | `str` | Yes |
 | `process_instance_id` | `int` | Yes |
 | `user_id` | `int` | Yes |
-| `suspended_at`, `resumed_at`, `retried_at`, or `terminated_at` | `datetime \| None` | No |
+| `suspended_at`, `resumed_at`, `retried_at`, `terminated_at`, or `cancelled_at` | `datetime \| None` | No |
 
 Each returns `ProcessInstanceModel`. Each checks tenant membership and the
 matching command permission before it checks the state transition:
@@ -665,10 +668,13 @@ matching command permission before it checks the state transition:
 | `SuspendProcessInstanceCommand` | `process.suspend` | Non-terminal → `suspended` | Terminal instances |
 | `ResumeProcessInstanceCommand` | `process.resume` | `suspended` → `running` | Terminal or non-suspended instances |
 | `RetryProcessInstanceCommand` | `process.retry` | `error` → `running` | Instances not in `error` |
-| `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete` and `error` instances |
+| `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete`, `error` and `cancelled` instances |
+| `CancelProcessInstanceCommand` | `process.cancel` | Active → `cancelling` → `cancelled` | `suspended`, `complete`, `error` and `terminated` instances |
 
 `RetryProcessInstanceCommand` reruns failed Service Tasks and resumes failed
-compensation. For an isolated failed Script Task in a workflow without Data
+compensation. Its optional `compensation_only: bool = False` field limits the
+retry to failed compensation: with `True`, an instance with no failed
+compensation handler raises `InvalidStateError` and nothing changes. For an isolated failed Script Task in a workflow without Data
 Stores or managed messages, it raises `InvalidStateError`; use
 `RetryFailedTaskCommand` with the failed task-run ID instead.
 If that Script Task has `m8flow:manualRetries` set to `0`, or its retry
@@ -742,8 +748,25 @@ Typed rejections are `RetryInstanceStateError`, `NonRetryableTaskError`,
 raises `NotFoundError` for a missing instance or user and `AuthorizationError`
 for tenant membership or permission failures.
 
-The four lifecycle commands above are idempotent: suspending a suspended instance, resuming a
-running one, or terminating a terminated one returns the instance unchanged.
+The lifecycle commands above are idempotent: suspending a suspended instance, resuming a
+running one, terminating a terminated one, or cancelling a `cancelling` or
+`cancelled` one returns the instance unchanged.
+
+`CancelProcessInstanceCommand` undoes completed work before it ends the
+instance; `TerminateProcessInstanceCommand` does not. Cancel records
+`process_instance_cancel_requested` with the acting user, stops the main flow,
+closes its open work items, and runs the compensation handlers of every
+completed, uncompensated activity in the root scope and in subprocesses that
+are still running, newest completion first. Without such handlers, the
+instance is `cancelled` at once. Otherwise it is `cancelling` while handlers
+wait for people or timers, and becomes `cancelled`, with a
+`process_instance_cancelled` event that names the user who cancelled, once they
+all finish. A handler failure
+raises `CompensationExecutionError` or `ServiceTaskExecutionError` and puts the
+instance in `error`, as for any compensation failure; `RetryProcessInstanceCommand`
+resumes the undo, which still ends `cancelled`. Terminating a `cancelling`
+instance stops the remaining undo. See
+[Cancel a process instance](../how-to/run-compensation.md#cancel-a-process-instance).
 
 ### `ErrorProcessInstanceCommand`
 
@@ -766,7 +789,8 @@ Raises:
 - `NotFoundError` if the process instance doesn't exist, or `user_id` is set
   and the user doesn't exist.
 - `AuthorizationError` if `user_id` is set and the user isn't in the tenant.
-- `InvalidStateError` for `complete` and `terminated` instances.
+- `InvalidStateError` for `complete`, `terminated` and `cancelled` instances, and
+  for one that is being cancelled. Terminate that one instead.
 
 ### `ScheduleProcessInstanceRetryCommand`
 
@@ -980,6 +1004,7 @@ are the following:
 | `PROCESS_RESUME_COMMAND` | `"process.resume"` | `process_instance` | The instance ID |
 | `PROCESS_RETRY_COMMAND` | `"process.retry"` | `process_instance` | The instance ID |
 | `PROCESS_TERMINATE_COMMAND` | `"process.terminate"` | `process_instance` | The instance ID |
+| `PROCESS_CANCEL_COMMAND` | `"process.cancel"` | `process_instance` | The instance ID |
 | `TASK_CLAIM_COMMAND` | `"task.claim"` | `task` | The task GUID |
 | `TASK_COMPLETE_COMMAND` | `"task.complete"` | `task` | The task GUID |
 | `TASK_UNCLAIM_COMMAND` | `"task.unclaim"` | `task` | The task GUID |
@@ -1001,7 +1026,7 @@ the workflow runtime:
 |---|---|
 | `advance_process_instance_workflow(session, *, tenant_id, process_instance_id, completed_task_guid, completed_at=None, task_payload=None)` | Restores an initialized workflow, records `task_payload` (inside a multi-instance iteration, applies it to that iteration only), completes the given runtime task GUID, advances the process, and saves the new state |
 | `validate_compensation_bpmn(source_bpmn_xml)` | Checks compensation bindings, embedded compensation event subprocesses, and Transaction Cancel Event placement in BPMN XML (`str` or `bytes`). Raises `ValidationError` for unsupported forms. Imports also check executable specs and optional DMN. |
-| `resolve_lane_assignment_id(lane_name, tenant_id=None)` | Returns the stable positive integer ID for one group name, including any literal commas. Trims outer whitespace and ignores case. With `tenant_id`, the hash input is `<tenant_id>:<lane_name>`. For a comma-separated lane, call the helper separately for each listed group. The whole-name result also identifies a literal comma-name group or the group's named lane owners. The persisted work item's `lane_assignment_id` is selected at runtime and can differ from the helper result, including when an existing legacy group supplies its ID. |
+| `resolve_lane_assignment_id(lane_name, tenant_id=None)` | Returns the stable positive integer ID for one group name, including any literal commas. Trims outer whitespace and ignores case. With `tenant_id`, the hash input is `<tenant_id>:<lane_name>`. For a comma-separated lane, call the helper separately for each listed group. The whole-name result also identifies a literal comma-name group. The persisted work item's `lane_assignment_id` is selected at runtime and can differ from the helper result, including when an existing legacy group supplies its ID. |
 | `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant where they currently belong to a group listed in the lane or an existing group with the whole lane name and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |
 
 Lane group lookups, pending-task reconciliation, and in-group reassignment
@@ -1016,27 +1041,28 @@ number of groups.
 
 A comma-separated part of a lane name that has no group with tenant members
 resolves to the tenant users with that username, email or service ID. Those
-users are potential owners labelled `lane_owner` and join the whole-lane
-group. A part that matches neither is logged as a warning.
+users are potential owners of that task, labelled `lane_owner`, like users
+named in `lane_owners`; they join no group. A part that matches neither is
+logged as a warning.
 
 ## Enums
 
-`ProcessInstanceStatus` has the following values: `complete`, `error`,
-`not_started`, `running`, `suspended`, `terminated`, `user_input_required`,
-and `waiting`.
+`ProcessInstanceStatus` has the following values: `cancelled`, `cancelling`,
+`complete`, `error`, `not_started`, `running`, `suspended`, `terminated`,
+`user_input_required`, and `waiting`.
 
-The values fall into three groups. `complete`, `error`, and `terminated` are
-terminal: the instance doesn't advance on its own, although `error` instances
-can still be retried. `not_started`, `running`, `user_input_required`, and
-`waiting` are active. `suspended` is neither terminal nor active.
+The values fall into three groups. `cancelled`, `complete`, `error`, and
+`terminated` are terminal: the instance doesn't advance on its own, although
+`error` instances can still be retried. `cancelling`, `not_started`,
+`running`, `user_input_required`, and `waiting` are active. `suspended` is neither terminal nor active.
 `ProcessInstanceModel.has_terminal_status()` returns `True` when an instance is
 in a terminal status and `False` otherwise, including when `status` isn't set
 yet. `ProcessInstanceModel.active_statuses()` is a class method that returns
-the four active values as strings, in no guaranteed order, and can be passed
+the five active values as strings, in no guaranteed order, and can be passed
 directly to `ProcessInstanceModel.status.in_(...)`.
 
 `ProcessLifecycleEventType` covers events that concern the whole process
-instance. It has seven values:
+instance. It has nine values:
 
 - `process_instance_created`
 - `process_instance_suspended`
@@ -1045,6 +1071,8 @@ instance. It has seven values:
 - `process_instance_retried`
 - `process_instance_completed`
 - `process_instance_terminated`
+- `process_instance_cancel_requested`
+- `process_instance_cancelled`
 
 `TaskEventType` covers task and compensation-handler outcomes. Its values are
 `task_completed`, `task_failed`, `task_cancelled`, `compensation_started`,

@@ -53,8 +53,8 @@ A work item's potential owners are the users who may claim it. Each one is a
 
 Lane groups are qualified by tenant, so two tenants with a lane named
 `Finance` never share an owner list, and only users who belong to the tenant
-are ever assigned. Named lane owners are added to the lane group, which keeps
-the group as the tenant-wide record of who works a lane.
+are ever assigned. Named lane owners don't join the lane group, so the group
+stays the tenant-wide record of who works a lane.
 
 The label is informational. Claiming and completing depend only on whether a
 row exists, so rows with older labels keep working.

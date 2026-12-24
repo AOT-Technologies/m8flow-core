@@ -28,7 +28,10 @@ from m8flow_core.services.process_instances import (
     _resolve_timestamp,
     record_process_instance_event,
 )
-from m8flow_core.services.signal_registry import retire_instance_signals
+from m8flow_core.services.signal_registry import (
+    lock_process_instance,
+    retire_instance_signals,
+)
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_runtime import _cancel_compensation
 
@@ -49,6 +52,7 @@ def terminate_process_instance(
     process_instance = _load_process_instance(
         session, tenant_id=tenant_id, process_instance_id=process_instance_id, lock=True
     )
+    lock_process_instance(session, process_instance)
     require_command_authorization(
         session,
         tenant_id=tenant_id,
@@ -59,12 +63,9 @@ def terminate_process_instance(
     )
     if process_instance.status == ProcessInstanceStatus.terminated.value:
         return process_instance
-    if process_instance.status in (
-        ProcessInstanceStatus.complete.value,
-        ProcessInstanceStatus.error.value,
-    ):
+    if process_instance.has_terminal_status():
         raise InvalidStateError(
-            "Cannot terminate a completed or errored process instance"
+            "Cannot terminate a completed, errored or cancelled process instance"
         )
 
     occurred_at = _resolve_timestamp(terminated_at)

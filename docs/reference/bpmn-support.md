@@ -168,11 +168,20 @@ establish a unique tenant.
    owners, labelled `lane_owner`. The mapping
    comes from `properties_json["lane_owners"]`, unless the task's data has a
    `lane_owners` mapping (for example, set by an earlier script task), which
-   replaces it. Identifiers that match no user in the tenant are skipped with a
-   logged warning.
-4. **Owners join the lane group.** Named lane owners and users named in the
-   lane are added to the group for the whole lane name, at import and when a
-   task runs, so reassigning to them stays within the lane.
+   replaces all of it: a lane that mapping leaves out has no named owners.
+   A `lane_owners` value submitted with a form, start data, facts, or process
+   metadata is ignored, so people can't choose who works on later tasks.
+   Identifiers that match no user in the tenant are skipped with a logged
+   warning.
+4. **Named owners don't join the lane group.** Being named, in `lane_owners`
+   or in the lane name, makes a user an owner of that task only, not of other
+   tasks in the lane. Reassigning to a named owner, or takeover by one, needs
+   no cross-group permission. A script's `lane_owners` stays in the process
+   data, so later tasks of the same instance use it too. To go back to the
+   definition's owners, set `lane_owners = None` in a later script. Setting
+   `lane_owners = {}` instead removes every named owner from `lane_owners`,
+   including the definition's, so later tasks go to the lane's groups and the
+   users named in the lane only.
 5. **Lane group members.** Every other tenant member of the lane's groups is
    a potential owner, labelled `lane_assignment`. The work item's
    `lane_assignment_id` is the first available listed group, or the existing
