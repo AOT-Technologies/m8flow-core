@@ -164,6 +164,7 @@ from m8flow_core.services.workflow_engine import (
 from m8flow_core.services.workflow_engine import (
     _coerce_xml_bytes as _coerce_xml_bytes,
 )
+from m8flow_core.services.workflow_engine import _MetadataBpmnParser
 from m8flow_core.services.workflow_engine import (
     _restore_workflow as _restore_workflow,
 )
@@ -405,6 +406,7 @@ def _initialize_process_instance_from_timer_start_definition(
     timer_start_task_spec_name: str,
     bpmn_process_id: str | None = None,
     started_at: datetime | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> ProcessInstanceModel:
     ensure_user_belongs_to_tenant(
         session,
@@ -427,6 +429,7 @@ def _initialize_process_instance_from_timer_start_definition(
                 started_at=started_at,
                 start_event_id=timer_start_task_spec_name,
                 timer_start=True,
+                call_activity_resolver=call_activity_resolver,
             )
     process_model_identifier = process_definition.process_model_identifier or str(
         process_definition.id
@@ -456,6 +459,13 @@ def _initialize_process_instance_from_timer_start_definition(
             tenant_id=tenant_id,
             process_instance_id=process_instance.id,
             process_definition_id=process_definition.id,
+        ),
+        call_activity_resolver=call_activity_resolver,
+        call_activity_context=CallActivityContext(
+            tenant_id=tenant_id,
+            called_element="",
+            parent_process_instance_id=process_instance.id,
+            parent_process_definition_id=process_definition.id,
         ),
     )
     workflow._m8f_timer_start_occurrence_task_spec_name = (  # type: ignore[attr-defined]
@@ -3633,7 +3643,7 @@ def _collect_timer_start_payloads_for_definition(
 
     collaboration = process_definition.collaboration_metadata
     if collaboration is not None:
-        parser = _RuntimeSpiffBpmnParser(validator=None)
+        parser = _MetadataBpmnParser(validator=None)
         parser.add_bpmn_str(
             collaboration_parser_source(_coerce_xml_bytes(source_bpmn_xml))
         )
@@ -3649,9 +3659,11 @@ def _collect_timer_start_payloads_for_definition(
                 continue
             workflow = BpmnWorkflow(
                 spec,
-                parser.get_subprocess_specs(
-                    process_id, require_call_activity_specs=False
-                ),
+                {
+                    name: child
+                    for name, child in parser.get_subprocess_specs(process_id).items()
+                    if child is not None
+                },
             )
             _validate_timer_start_events(workflow)
             _prime_collaboration_start_events(workflow)
@@ -3665,6 +3677,7 @@ def _collect_timer_start_payloads_for_definition(
         bpmn_xml=source_bpmn_xml,
         dmn_xml=process_definition.source_dmn_xml,
         bpmn_process_id=None,
+        resolve_call_activities=False,
     )
     # Inspect top-level timer starts without executing any start path. This
     # avoids consuming a plain start or running due-start side effects such as
