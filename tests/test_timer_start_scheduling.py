@@ -107,6 +107,13 @@ MIXED_MANUAL_TIMER_START_BPMN = """<?xml version="1.0" encoding="UTF-8"?>
 </bpmn:definitions>
 """
 
+MUTATING_START_INPUT_BPMN = MIXED_MANUAL_TIMER_START_BPMN.replace(
+    '<bpmn:userTask id="ManualReview" name="Manual Review" />',
+    '<bpmn:scriptTask id="ManualReview" scriptFormat="python">'
+    '<bpmn:script>order["lines"][0]["qty"] = 99</bpmn:script>'
+    "</bpmn:scriptTask>",
+)
+
 TIMER_AND_SIGNAL_START_BPMN = MIXED_MANUAL_TIMER_START_BPMN.replace(
     '<bpmn:startEvent id="ManualStart" />',
     '<bpmn:startEvent id="SignalStart">'
@@ -299,6 +306,40 @@ def test_start_input_preserves_json_types_and_start_key_is_idempotent(
         )
         == first.instance.id
     )
+
+
+def test_script_task_cannot_mutate_caller_start_input_or_change_retry_digest(
+    session: Session,
+) -> None:
+    tenant, user = _seed_timer_start_admin(session, "isolated-start-input")
+    definition = api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            tenant_id=tenant.id,
+            bpmn_identifier="isolated-start-input-process",
+            user_id=user.id,
+            source_bpmn_xml=MUTATING_START_INPUT_BPMN,
+        ),
+    )
+    payload = {"order": {"lines": [{"qty": 1}]}}
+    command = api.InitializeProcessInstanceFromDefinitionCommand(
+        tenant_id=tenant.id,
+        bpmn_process_definition_id=definition.id,
+        process_initiator_id=user.id,
+        start_input=payload,
+        start_key="isolated-start-input-key",
+        start_caller_id="timer-tests",
+    )
+
+    first = api.execute_command(session, command)
+    repeated = api.execute_command(session, command)
+
+    assert payload == {"order": {"lines": [{"qty": 1}]}}
+    assert first.instance.start_input == payload
+    restored = _restore_workflow(first.instance.workflow_state_json)
+    assert restored.data["order"]["lines"][0]["qty"] == 99
+    assert repeated.created is False
+    assert repeated.instance.id == first.instance.id
 
 
 def test_start_without_key_keeps_process_instance_return_type(session: Session) -> None:
@@ -947,6 +988,40 @@ def test_independent_start_claim_is_cleared_after_caller_rollback(
             break
         time.sleep(0.02)
     assert cleared
+
+
+def test_start_claim_rollback_cleanup_thread_is_not_daemon(
+    engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from m8flow_core.services import workflow_runtime
+
+    cleanup_finished = False
+
+    def finish_cleanup(_engine, _claims) -> None:
+        nonlocal cleanup_finished
+        cleanup_finished = True
+
+    monkeypatch.setattr(
+        workflow_runtime, "_finish_pending_start_claims", finish_cleanup
+    )
+    real_thread = workflow_runtime.Thread
+    cleanup_threads = []
+
+    def capture_thread(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        cleanup_threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(workflow_runtime, "Thread", capture_thread)
+
+    workflow_runtime._schedule_pending_start_claim_cleanup(engine, [])
+
+    assert len(cleanup_threads) == 1
+    cleanup_thread = cleanup_threads[0]
+    assert cleanup_thread.daemon is False
+    cleanup_thread.join(timeout=1)
+    assert not cleanup_thread.is_alive()
+    assert cleanup_finished
 
 
 def test_connection_keyed_start_stays_in_caller_transaction(

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import logging
@@ -2916,7 +2917,7 @@ def _schedule_pending_start_claim_cleanup(
         target=_finish_pending_start_claims,
         args=(engine, tuple(claims)),
         name="m8f-start-claim-cleanup",
-        daemon=True,
+        daemon=False,
     ).start()
 
 
@@ -3313,8 +3314,8 @@ def _apply_start_input_to_workflow(
     workflow: BpmnWorkflow, start_input: Mapping[str, Any] | None
 ) -> None:
     if start_input:
-        workflow.data.update(start_input)
-        workflow.task_tree.data.update(start_input)
+        workflow.data.update(copy.deepcopy(start_input))
+        workflow.task_tree.data.update(copy.deepcopy(start_input))
 
 
 def _require_start_condition(

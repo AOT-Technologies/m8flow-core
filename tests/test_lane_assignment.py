@@ -718,6 +718,28 @@ def test_service_account_initiator_uses_fallback_group_and_late_join(
     assert [item.id for item in assigned] == [work_item.id]
     assert _owners(session, work_item) == {("fallback-late-joiner", "fallback_group")}
 
+    host_owner = _user(session, "fallback-task-host-owner")
+    session.add(
+        WorkItemUserModel(
+            m8f_tenant_id=TENANT_A,
+            work_item_id=work_item.id,
+            user_id=host_owner.id,
+            added_by=None,
+        )
+    )
+    later_fallback_member = _user(session, "fallback-after-normal-owner")
+    _join(session, group, later_fallback_member)
+    assert (
+        api.assign_pending_tasks_for_user(
+            session, tenant_id=TENANT_A, user_id=later_fallback_member.id
+        )
+        == []
+    )
+    assert _owners(session, work_item) == {
+        ("fallback-late-joiner", "fallback_group"),
+        ("fallback-task-host-owner", None),
+    }
+
 
 def test_empty_fallback_group_keeps_lane_group_for_late_joiner(
     session: Session,

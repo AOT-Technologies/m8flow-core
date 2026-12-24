@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import Integer, Select, case, exists, literal, or_, select, update
+from sqlalchemy import Integer, Select, case, exists, func, literal, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -29,6 +29,7 @@ from m8flow_core.models.process_instance_event import (
     ProcessLifecycleEventType,
     TaskEventType,
 )
+from m8flow_core.models.task import TaskModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
@@ -190,6 +191,19 @@ def assign_pending_tasks_for_user(
             UserGroupAssignmentModel.user_id == user_id,
         )
     )
+    task_lane_name = func.coalesce(
+        TaskModel.properties_json["lane"].as_string(),
+        TaskModel.runtime_info["lane"].as_string(),
+    )
+    task_has_lane_name = exists(
+        select(1)
+        .select_from(TaskModel)
+        .where(
+            TaskModel.guid == WorkItemModel.task_guid,
+            TaskModel.m8f_tenant_id == tenant_id,
+            func.nullif(func.trim(task_lane_name), "").is_not(None),
+        )
+    )
     has_normal_human_potential_owner = exists(
         select(1)
         .select_from(WorkItemUserModel)
@@ -204,7 +218,7 @@ def assign_pending_tasks_for_user(
         )
     )
     lane_member = member_of_lane_group & (
-        ~lane_assignment_is_fallback_group | has_normal_human_potential_owner
+        ~lane_assignment_is_fallback_group | task_has_lane_name
     )
     member_of_fallback_group = (
         exists(
@@ -240,7 +254,7 @@ def assign_pending_tasks_for_user(
             .where(
                 WorkItemModel.m8f_tenant_id == tenant_id,
                 WorkItemModel.completed.is_(False),
-                or_(member_of_lane_group, member_of_fallback_group),
+                or_(lane_member, member_of_fallback_group),
                 ~already_potential_owner,
             )
             .order_by(WorkItemModel.id)
