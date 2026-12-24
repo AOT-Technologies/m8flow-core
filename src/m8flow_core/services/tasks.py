@@ -236,6 +236,12 @@ def _authorize_task(
 def _compare_and_update(
     session: Session, item: WorkItemModel, **values: object
 ) -> None:
+    from m8flow_core.services.signal_registry import lock_process_instance
+
+    if item.process_instance is not None:
+        # Every task write also updates the instance. Lock it before the task,
+        # as cancel and terminate do, or the two can deadlock.
+        lock_process_instance(session, item.process_instance)
     result = session.execute(
         update(WorkItemModel)
         .where(

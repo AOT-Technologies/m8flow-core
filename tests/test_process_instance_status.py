@@ -17,7 +17,13 @@ from m8flow_core.models.process_instance import (
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 
-ACTIVE_STATUSES = {"not_started", "running", "user_input_required", "waiting"}
+ACTIVE_STATUSES = {
+    "not_started",
+    "running",
+    "user_input_required",
+    "waiting",
+    "cancelling",
+}
 
 
 def test_has_terminal_status_is_false_before_status_is_set() -> None:

@@ -49,6 +49,18 @@ and what each version part means.
   holds. Owners release their tasks before reassignment, supervisors take over
   before completion, and conflicting claims raise `InvalidStateError`.
 
+- Added `CancelProcessInstanceCommand` and `cancel_process_instance` to cancel
+  an active instance with undo (a suspended one must be resumed first): the main flow stops and the
+  compensation handlers of completed work run newest first. Added the
+  `cancelling` (active) and `cancelled` (terminal) statuses, the
+  `process_instance_cancel_requested` and `process_instance_cancelled` events,
+  and the `process.cancel` permission (`PROCESS_CANCEL_COMMAND`), granted to the
+  V1 `admin` role. A failed undo step recovers with `RetryProcessInstanceCommand`
+  and still ends `cancelled`. Terminate refuses a `cancelled` instance and
+  otherwise works as before. No schema change.
+- Added `RetryProcessInstanceCommand.compensation_only` (default `False`). With
+  `True`, the retry runs only when a compensation handler failed, and raises
+  `InvalidStateError` otherwise.
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
   instance, plus `GetTaskRetryAvailabilityQuery` for authorization-aware
@@ -98,6 +110,23 @@ and what each version part means.
   their called child processes. Legacy Signal End recovery matches the owning
   process scope as well as the event ID, preserving plain End Events in called
   children that reuse the same ID.
+- A timer that fires while its instance is completing a task, being terminated,
+  or being cancelled no longer deadlocks with that command on PostgreSQL. Every
+  command, and every message and signal delivery, now locks the instance's
+  scheduler jobs before the instance, as the scheduler does.
+- Suspend, resume and error now wait for a command that is still ending the
+  same instance, then refuse it. Before, on PostgreSQL, they could overwrite
+  `cancelled` or `terminated` when the workflow had no compensation, signals or
+  messages, which left an active instance with no open tasks.
+- When a human undo task's own script fails, the undo run is now recorded as
+  failed and the instance moves to `error` with a recovery point, so a retry
+  reopens the task. Before, `CompleteTaskCommand` raised `WorkflowTaskException`
+  and recorded nothing; it now raises `CompensationExecutionError`.
+- A task keeps its `ended_at` once it has ended. Before, every later save, and
+  terminating or erroring the instance, moved it to the time of that change.
+- Retrying an errored instance no longer clears `completed_by_user_id`,
+  `actual_owner_id`, and `claimed_at` on work items that were completed or
+  cancelled before the failure.
 
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.
