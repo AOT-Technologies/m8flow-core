@@ -302,6 +302,7 @@ def execute_command(
                 user_id=command.user_id,
                 retried_at=command.retried_at,
                 request_metadata=command.request_metadata,
+                commit_attempt=command.commit_attempt,
             )
         if isinstance(command, ScheduleProcessInstanceRetryCommand):
             return schedule_process_instance_retry(

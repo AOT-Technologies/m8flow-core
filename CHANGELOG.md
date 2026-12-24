@@ -77,6 +77,14 @@ and what each version part means.
   holds. Owners release their tasks before reassignment, supervisors take over
   before completion, and conflicting claims raise `InvalidStateError`.
 
+- Added the opt-in `commit_attempt` option to `RetryFailedTaskCommand` and
+  `retry_failed_task`. It commits the attempt and its lifecycle event before the
+  task runs, so a rollback or crash after an external call cannot restore the
+  used retry allowance. The default still leaves every write in the caller's
+  transaction. The option rejects SQLAlchemy transaction context-manager
+  blocks before committing, so callers do not leave a closed managed
+  transaction with a stranded attempt.
+
 - Added `CancelProcessInstanceCommand` and `cancel_process_instance` to cancel
   an active instance with undo (a suspended one must be resumed first): the main flow stops and the
   compensation handlers of completed work run newest first. Added the
@@ -89,6 +97,7 @@ and what each version part means.
 - Added `RetryProcessInstanceCommand.compensation_only` (default `False`). With
   `True`, the retry runs only when a compensation handler failed, and raises
   `InvalidStateError` otherwise.
+
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
   instance, plus `GetTaskRetryAvailabilityQuery` for authorization-aware

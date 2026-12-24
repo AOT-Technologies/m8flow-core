@@ -335,6 +335,7 @@ def retry_failed_task(
     user_id: int,
     retried_at: datetime | None = None,
     request_metadata: dict[str, Any] | None = None,
+    commit_attempt: bool = False,
 ) -> ProcessInstanceModel:
     with _session_scope(session_or_connection) as session:
         return _retry_failed_task(
@@ -345,6 +346,7 @@ def retry_failed_task(
             user_id=user_id,
             retried_at=retried_at,
             request_metadata=request_metadata,
+            commit_attempt=commit_attempt,
         )
 
 
