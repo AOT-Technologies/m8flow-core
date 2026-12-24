@@ -36,6 +36,7 @@ from test_bpmn_error_escalation_standards import (
     ESCALATION,
     _boundary,
     _error_end,
+    _escalation_then_continue,
     _flow,
     _handler,
     _markers,
@@ -195,6 +196,19 @@ def test_error_event_subprocess_always_interrupts(thrower):
     assert _markers(workflow) == {"before_throw", "outer_handled", "handler_saw"}
 
 
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("thrower", THROWERS)
+def test_error_boundary_always_interrupts(thrower, restore):
+    """BPMN 2.0: ``cancelActivity="false"`` does not apply to error boundaries."""
+    outer = _boundary(
+        "B", "Work", ERROR("ErrA"), "outer_handled", cancel_activity=False
+    )
+    workflow = _run(_process(_work(thrower), outer), restore=restore)
+    assert workflow.completed
+    assert _markers(workflow) == {"before_throw", "outer_handled"}
+    assert _named(workflow, "Work").state == TaskState.CANCELLED
+
+
 def test_error_from_an_escalation_handler_reaches_the_error_handler():
     escalate = (
         f'<bpmn:intermediateThrowEvent id="Boom">{ESCALATION}'
@@ -221,12 +235,20 @@ def test_error_from_an_escalation_handler_reaches_the_error_handler():
     ],
 )
 @pytest.mark.parametrize("catcher", ["boundary", "event-subprocess"])
-def test_variable_and_both_tasks_receive_the_details(thrower, message, catcher):
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("error_name", ["ErrA", ERROR_DETAILS_KEY])
+def test_variable_and_both_tasks_receive_the_details(
+    thrower, message, catcher, restore, error_name
+):
+    """An error may have the name that the details are saved under."""
     if catcher == "boundary":
         outer, catching = _boundary("C", "Work", ERROR("ErrA"), "outer_handled"), ["C"]
     else:
         outer, catching = _handler("C", ERROR("ErrA"), "outer_handled"), ["C", "CS"]
-    workflow = _run(_with_variable(_process(_work(thrower), outer)))
+    xml = _with_variable(_process(_work(thrower), outer))
+    xml = xml.replace('name="ErrA"', f'name="{error_name}"')
+    message = message.replace("ErrA", error_name)
+    workflow = _run(xml, restore=restore)
 
     assert workflow.data["err"] == {"code": "A", "message": message}
     details = _named(workflow, "Boom").internal_data[ERROR_DETAILS_KEY]
@@ -239,6 +261,23 @@ def test_variable_and_both_tasks_receive_the_details(thrower, message, catcher):
     assert details["task_guid"] == str(_named(workflow, "Boom").id)
     for name in catching:
         assert _named(workflow, name).internal_data[ERROR_DETAILS_KEY] == details
+
+
+def test_an_escalation_may_have_the_name_the_details_are_saved_under():
+    xml = _process(
+        _work(_escalation_then_continue()),
+        _boundary("B", "Work", ESCALATION, "outer_handled"),
+    ).replace(
+        '<bpmn:escalation id="EscA" name="EscA" escalationCode="A" />',
+        f'<bpmn:escalation id="EscA" name="{ERROR_DETAILS_KEY}" escalationCode="A">'
+        '<bpmn:extensionElements xmlns:s="http://spiffworkflow.org/bpmn/schema/1.0/core">'
+        "<s:payloadExpression>{'level': 2}</s:payloadExpression>"
+        "<s:variableName>seen</s:variableName>"
+        "</bpmn:extensionElements></bpmn:escalation>",
+    )
+    workflow = _run(xml)
+    assert _markers(workflow) == {"before_throw", "outer_handled"}
+    assert workflow.data["seen"] == {"level": 2}
 
 
 def test_uncaught_error_end_event_says_which_error_was_not_caught():

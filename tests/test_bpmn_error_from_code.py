@@ -203,6 +203,15 @@ def test_script_bpmn_error_is_caught_by_matching_boundary(session: Session) -> N
     _assert_caught(_start(session, _bpmn(_script('raise BpmnError("E1")'), "E1")))
 
 
+def test_error_boundary_ignores_cancel_activity_false(session: Session) -> None:
+    """A caught error must not leave the instance waiting with nothing to resume."""
+    xml = _bpmn(_script('raise BpmnError("E1")'), "E1").replace(
+        '<bpmn:boundaryEvent id="CatchError"',
+        '<bpmn:boundaryEvent id="CatchError" cancelActivity="false"',
+    )
+    _assert_caught(_start(session, xml))
+
+
 def test_boundary_without_error_code_catches_any_bpmn_error(session: Session) -> None:
     _assert_caught(_start(session, _bpmn(_script('raise BpmnError("ANY")'), None)))
 

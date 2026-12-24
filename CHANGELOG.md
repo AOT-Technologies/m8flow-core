@@ -35,8 +35,9 @@ and what each version part means.
   event. Uncaught escalations are still ignored.
 - **Behavior change:** Connector proxy errors no longer include the response
   body in their message. It is on `ServiceTaskExecutionError.response_body`.
-- An error event subprocess always interrupts its scope, as BPMN 2.0 requires;
-  `isInterrupting="false"` on its start event is ignored.
+- An error always interrupts the activity or scope that catches it, as BPMN 2.0
+  requires: `cancelActivity="false"` on an error boundary and
+  `isInterrupting="false"` on an error start event are ignored.
 
 - **Behavior change:** Overdue recurring cron timers inside a running process
   (intermediate catches, boundary timers, and event-subprocess timer starts)

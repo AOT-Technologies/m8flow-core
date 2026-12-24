@@ -28,6 +28,7 @@ from SpiffWorkflow.bpmn.specs.event_definitions.item_aware_event import (
     ErrorEventDefinition,
     EscalationEventDefinition,
 )
+from SpiffWorkflow.bpmn.specs.mixins.events.event_types import CatchingEvent
 from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import BoundaryEvent
 from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
@@ -44,6 +45,7 @@ _INTERRUPTING_EXTENSION = "m8f_interrupting"
 # Task ``internal_data`` key for an error's details: on the task that failed and
 # on the boundary event or event subprocess that caught it.
 ERROR_DETAILS_KEY = "m8f_error"
+_PENDING_PAYLOAD_KEY = "m8f_error_payload"
 MAX_RESPONSE_BODY_LENGTH = 4000
 
 
@@ -110,6 +112,15 @@ def install_scoped_error_escalation_throw(workflow: BpmnWorkflow) -> None:
             definition = getattr(task_spec, "event_definition", None)
             if isinstance(definition, ErrorEventDefinition | EscalationEventDefinition):
                 definition.throw = MethodType(_throw_to_nearest_catcher, definition)
+            # Until a catcher runs, Spiff keeps the payload in its internal_data
+            # under the error's name, which must not be the details' key. Errors
+            # match by code, so the catcher's name is free to change.
+            if (
+                isinstance(definition, ErrorEventDefinition)
+                and isinstance(task_spec, CatchingEvent)
+                and definition.name == ERROR_DETAILS_KEY
+            ):
+                definition.name = _PENDING_PAYLOAD_KEY
 
 
 def _connect_handlers_to_scope_end(spec: Any, subprocess_specs: Any) -> None:
@@ -224,7 +235,8 @@ def record_error_details(
 def clear_own_error_details(task: Any) -> None:
     """Forget ``task``'s own failure before it runs again; keep one it caught."""
     details = task.internal_data.get(ERROR_DETAILS_KEY)
-    if details is not None and details["task_guid"] == str(task.id):
+    # Any other event with this name keeps its own payload here until it runs.
+    if isinstance(details, dict) and details.get("task_guid") == str(task.id):
         del task.internal_data[ERROR_DETAILS_KEY]
 
 
@@ -286,7 +298,11 @@ def _catch_on_boundary(host: Any, event: BpmnEvent) -> list[Any]:
             and task.task_spec.catches(task, event)
         ):
             _deliver(task, event)
-            if task.task_spec.cancel_activity:
+            # BPMN 2.0: an error always interrupts the activity.
+            if (
+                isinstance(event.event_definition, ErrorEventDefinition)
+                or task.task_spec.cancel_activity
+            ):
                 _interrupt([host])
             return [task]
     return []

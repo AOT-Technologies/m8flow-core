@@ -364,10 +364,10 @@ def _connector_proxy_error_code(parsed_body: object | None) -> str | None:
 
 
 def _connector_proxy_response_body(parsed_body: object | None) -> str | None:
-    """What the remote service answered, or the proxy's own reply without one."""
+    """What the remote service answered, or the whole reply without an envelope."""
     body = parsed_body
-    if isinstance(parsed_body, Mapping) and "error" in parsed_body:
-        response = parsed_body.get("command_response")
+    if isinstance(parsed_body, Mapping) and "command_response" in parsed_body:
+        response = parsed_body["command_response"]
         body = response.get("body") if isinstance(response, Mapping) else None
     if body is None or isinstance(body, str):
         return body

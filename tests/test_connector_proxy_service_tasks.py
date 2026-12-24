@@ -340,6 +340,16 @@ def test_connector_proxy_connect_failure(
             '{"reason": "private"}',
         ),
         (500, {"reason": "private"}, '{"reason": "private"}'),
+        (
+            400,
+            {"error": "invalid_grant", "error_description": "private"},
+            '{"error": "invalid_grant", "error_description": "private"}',
+        ),
+        (
+            400,
+            {"error": {"reason": "private"}},
+            '{"error": {"reason": "private"}}',
+        ),
     ],
 )
 def test_connector_proxy_error_keeps_the_response_body_out_of_the_message(
