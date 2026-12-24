@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import pytest
 from sqlalchemy import select, text
@@ -33,6 +34,7 @@ from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserModel
 from m8flow_core.services import cron_timers, scheduler_runtime, workflow_runtime
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
+from m8flow_core.services.error_escalation_runtime import ERROR_DETAILS_KEY
 from m8flow_core.services.scheduler_jobs import (
     delete_scheduler_job,
     upsert_scheduler_job,
@@ -834,6 +836,9 @@ def test_intermediate_timer_script_failure_records_retryable_task_run(
     assert process_instance.status == api.ProcessInstanceStatus.error.value
     assert len(failed_events) == 1
     assert failed_events[0].task_guid is not None
+    details = _saved_error_details(process_instance, failed_events[0].task_guid)
+    assert details is not None
+    assert "timer script failed" in details["message"]
     assert (
         session.scalar(
             select(SchedulerJobModel.id).where(
@@ -856,6 +861,15 @@ def test_intermediate_timer_script_failure_records_retryable_task_run(
         == api.ProcessInstanceStatus.complete.value
     )
     assert calls == 2
+    assert _saved_error_details(process_instance, failed_events[0].task_guid) is None
+
+
+def _saved_error_details(
+    process_instance: ProcessInstanceModel, task_guid: str
+) -> dict[str, str] | None:
+    workflow = _restore_workflow(process_instance.workflow_state_json)
+    task = workflow.get_task_from_id(UUID(task_guid))
+    return task.internal_data.get(ERROR_DETAILS_KEY)
 
 
 def test_intermediate_timer_script_failure_survives_session_rollback(
@@ -949,6 +963,9 @@ def test_intermediate_timer_script_failure_survives_session_rollback(
         assert failed_instance.status == api.ProcessInstanceStatus.error
         assert len(failed_events) == 1
         assert failed_events[0].task_guid is not None
+        details = _saved_error_details(failed_instance, failed_events[0].task_guid)
+        assert details is not None
+        assert "timer script failed" in details["message"]
         assert (
             api.run_due_scheduler_jobs(
                 verification_session,

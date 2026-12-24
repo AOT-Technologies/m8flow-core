@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from typing import NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request
@@ -32,6 +33,7 @@ from m8flow_core.services.service_tasks import (
 from m8flow_core.utils.http_client import is_http_url, open_http_url
 
 DEFAULT_CONNECTOR_PROXY_TIMEOUT_SECONDS = 10.0
+CONNECTOR_TIMEOUT_ERROR_CODE = "ConnectorTimeout"
 
 
 class ConnectorProxyServiceTaskConnector:
@@ -266,33 +268,53 @@ def _connector_proxy_json_request(
     )
 
     try:
-        with open_http_url(request, timeout=normalized_timeout_seconds) as response:
-            raw_body = response.read()
-            parsed_body = _parse_connector_proxy_response_body(raw_body)
-            _raise_for_connector_proxy_error_payload(
-                parsed_body,
-                operation_id=operation_id,
-                base_url=normalized_base_url,
+        try:
+            with open_http_url(request, timeout=normalized_timeout_seconds) as response:
+                raw_body = response.read()
+                status = response.status
+        except HTTPError as exc:
+            _raise_connector_proxy_http_error(
+                exc, operation_id=operation_id, base_url=normalized_base_url
             )
-            return parsed_body, response.status
-    except HTTPError as exc:
-        raw_body = exc.read()
-        raise ServiceTaskExecutionError(
-            _connector_proxy_http_error_message(
-                operation_id=operation_id,
-                base_url=normalized_base_url,
-                status_code=exc.code,
-                raw_body=raw_body,
-            ),
-            error_code=_connector_proxy_error_code(
-                _parse_connector_proxy_response_body(raw_body)
-            ),
-        ) from exc
-    except URLError as exc:
+    except (TimeoutError, URLError) as exc:
+        # A connect timeout arrives inside a URLError, a read timeout bare.
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        if isinstance(reason, TimeoutError):
+            raise ServiceTaskExecutionError(
+                f"Connector {operation_id!r} did not respond within "
+                f"{normalized_timeout_seconds:g}s. The remote service may be "
+                "unreachable from the connector proxy.",
+                error_code=CONNECTOR_TIMEOUT_ERROR_CODE,
+            ) from exc
         raise ServiceTaskExecutionError(
             "Connector proxy call for "
-            f"{operation_id!r} could not reach {normalized_base_url}: {exc.reason}"
+            f"{operation_id!r} could not reach {normalized_base_url}: {reason}"
         ) from exc
+    parsed_body = _parse_connector_proxy_response_body(raw_body)
+    _raise_for_connector_proxy_error_payload(
+        parsed_body, operation_id=operation_id, base_url=normalized_base_url
+    )
+    return parsed_body, status
+
+
+def _raise_connector_proxy_http_error(
+    exc: HTTPError, *, operation_id: str, base_url: str
+) -> NoReturn:
+    raw_body = exc.read()
+    parsed_body = _parse_connector_proxy_response_body(raw_body)
+    message = (
+        f"Connector proxy call for {operation_id!r} at {base_url} failed with HTTP "
+        f"{exc.code}"
+    )
+    raw_error = parsed_body.get("error") if isinstance(parsed_body, Mapping) else None
+    detail = raw_error.get("message") if isinstance(raw_error, Mapping) else None
+    if isinstance(detail, str) and detail.strip():
+        message = f"{message}: {detail}"
+    raise ServiceTaskExecutionError(
+        message,
+        error_code=_connector_proxy_error_code(parsed_body),
+        response_body=_connector_proxy_response_body(parsed_body),
+    ) from exc
 
 
 def _parse_connector_proxy_response_body(raw_body: bytes) -> object | None:
@@ -326,6 +348,7 @@ def _raise_for_connector_proxy_error_payload(
         "Connector proxy call for "
         f"{operation_id!r} at {base_url} failed: {error_message}",
         error_code=_connector_proxy_error_code(parsed_body),
+        response_body=_connector_proxy_response_body(parsed_body),
     )
 
 
@@ -340,35 +363,15 @@ def _connector_proxy_error_code(parsed_body: object | None) -> str | None:
     return error_code if isinstance(error_code, str) and error_code.strip() else None
 
 
-def _connector_proxy_http_error_message(
-    *,
-    operation_id: str,
-    base_url: str,
-    status_code: int,
-    raw_body: bytes,
-) -> str:
-    parsed_body = _parse_connector_proxy_response_body(raw_body)
-    if isinstance(parsed_body, Mapping):
-        raw_error = parsed_body.get("error")
-        if isinstance(raw_error, Mapping):
-            message = raw_error.get("message")
-            if isinstance(message, str) and message.strip():
-                return (
-                    "Connector proxy call for "
-                    f"{operation_id!r} at {base_url} failed with HTTP "
-                    f"{status_code}: {message}"
-                )
-    detail = (
-        parsed_body
-        if isinstance(parsed_body, str)
-        else json.dumps(parsed_body, sort_keys=True)
-        if parsed_body is not None
-        else "empty response body"
-    )
-    return (
-        "Connector proxy call for "
-        f"{operation_id!r} at {base_url} failed with HTTP {status_code}: {detail}"
-    )
+def _connector_proxy_response_body(parsed_body: object | None) -> str | None:
+    """What the remote service answered, or the whole reply without an envelope."""
+    body = parsed_body
+    if isinstance(parsed_body, Mapping) and "command_response" in parsed_body:
+        response = parsed_body["command_response"]
+        body = response.get("body") if isinstance(response, Mapping) else None
+    if body is None or isinstance(body, str):
+        return body
+    return json.dumps(body, sort_keys=True)
 
 
 def _normalize_base_url(base_url: str) -> str:

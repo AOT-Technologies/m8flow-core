@@ -330,8 +330,8 @@ class BpmnError(Exception):
     """Raised by script code to throw a BPMN error, as Camunda's ``BpmnError``.
 
     Scripts call ``raise BpmnError("CODE")`` or ``raise BpmnError("CODE",
-    "message")``. The nearest error boundary with that code, or with no code,
-    catches it. Without a matching catcher the task fails.
+    "message")``. The nearest error boundary or error event subprocess with that
+    code, or with no code, catches it. Without a matching catcher the task fails.
     """
 
     def __init__(self, code: str, message: str | None = None) -> None:

@@ -28,6 +28,16 @@ and what each version part means.
   the lane group. The same goes for an owner named in the definition when a
   script's `lane_owners` leaves out their lane. Reassigning to, or takeover by,
   a named owner still needs no `task.reassign_cross_group`.
+- **Behavior change:** An error end event that nothing catches now puts the
+  process instance into error, like any other uncaught error. Before, it ended
+  its path and the instance could still complete. Models that relied on this
+  need a matching error boundary or error event subprocess, or a plain end
+  event. Uncaught escalations are still ignored.
+- **Behavior change:** Connector proxy errors no longer include the response
+  body in their message. It is on `ServiceTaskExecutionError.response_body`.
+- An error always interrupts the activity or scope that catches it, as BPMN 2.0
+  requires: `cancelActivity="false"` on an error boundary and
+  `isInterrupting="false"` on an error start event are ignored.
 
 - **Behavior change:** Overdue recurring cron timers inside a running process
   (intermediate catches, boundary timers, and event-subprocess timer starts)
@@ -51,6 +61,13 @@ and what each version part means.
 
 ### Added
 
+- Error event subprocesses catch errors raised by task code: a script's
+  `BpmnError` and a connector's coded failure.
+- Connector proxy timeouts have the error code `ConnectorTimeout`, so error
+  boundaries and error event subprocesses can catch them.
+- The failed task and the event that caught its error keep the error's code,
+  message, time and source task. The error variable of an error end event
+  receives `code` and `message` when no `payloadExpression` is set.
 - Typed process and task-local variable indexing for open and completed tasks, with
   tenant/model allowlists and resumable backfill.
 
@@ -112,6 +129,12 @@ and what each version part means.
   Task or a correlated message in the executable pool. Message events, Receive
   Tasks and correlation subscriptions in non-executable processes are no longer
   validated, and their conditional start events are no longer registered.
+- BPMN errors go to the nearest matching catcher whoever raises them. An outer
+  boundary no longer beats a nearer event subprocess, a multi-instance
+  sub-process's boundary catches an error end event inside it, and a boundary no
+  longer catches an error from another boundary's path.
+- An error or escalation handler that throws its own event again passes it
+  outward instead of starting itself without end.
 
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.

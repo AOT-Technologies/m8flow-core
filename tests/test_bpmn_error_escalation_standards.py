@@ -12,6 +12,7 @@ behaviour is product policy and lives in test_bpmn_error_escalation_policy.py.
 from __future__ import annotations
 
 import pytest
+from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.util.task import TaskState
 
 from m8flow_core.services.workflow_runtime import _build_workflow
@@ -165,6 +166,18 @@ def _markers(workflow) -> set[str]:
     return MARKERS & set(workflow.data)
 
 
+def _run_uncaught(xml: str, *, fails: bool = True):
+    """Run ``xml``, whose event nothing catches: an error fails its instance."""
+    workflow = _build_workflow(bpmn_xml=xml, dmn_xml=None, bpmn_process_id=None)
+    if fails:
+        with pytest.raises(WorkflowTaskException, match="was not caught"):
+            workflow.run_all(halt_on_manual=True)
+    else:
+        workflow.run_all(halt_on_manual=True)
+    assert workflow.completed is not fails
+    return workflow
+
+
 # --- boundary events -----------------------------------------------------------
 
 
@@ -195,18 +208,20 @@ def test_catch_all_error_boundary_catches_any_code():
 
 
 @pytest.mark.parametrize(
-    ("thrower", "catcher"),
+    ("thrower", "catcher", "fails"),
     [
         pytest.param(
-            _escalation_then_continue(), ERROR("ErrA"), id="escalation-vs-error"
+            _escalation_then_continue(), ERROR("ErrA"), False, id="escalation-vs-error"
         ),
-        pytest.param(_error_end(ERROR("ErrA")), ESCALATION, id="error-vs-escalation"),
+        pytest.param(
+            _error_end(ERROR("ErrA")), ESCALATION, True, id="error-vs-escalation"
+        ),
     ],
 )
-def test_error_and_escalation_are_not_cross_caught(thrower, catcher):
+def test_error_and_escalation_are_not_cross_caught(thrower, catcher, fails):
     catcher_xml = _boundary("OuterB", "Work", catcher, "outer_handled")
     xml = _process(_work(thrower), catcher_xml)
-    assert "outer_handled" not in _markers(_run(xml))
+    assert "outer_handled" not in _markers(_run_uncaught(xml, fails=fails))
 
 
 def test_escalation_boundary_catches_and_interrupts_the_activity():
@@ -278,23 +293,24 @@ def test_non_matching_error_event_subprocess_does_not_catch():
         _work(_error_end(ERROR("ErrB"))),
         _handler("Outer", ERROR("ErrA"), "outer_handled"),
     )
-    assert "outer_handled" not in _markers(_run(xml))
+    assert "outer_handled" not in _markers(_run_uncaught(xml))
 
 
 @pytest.mark.parametrize(
-    ("thrower", "catcher"),
+    ("thrower", "catcher", "fails"),
     [
         pytest.param(
-            _escalation_then_continue(), ERROR("ErrA"), id="escalation-vs-error"
+            _escalation_then_continue(), ERROR("ErrA"), False, id="escalation-vs-error"
         ),
-        pytest.param(_error_end(ERROR("ErrA")), ESCALATION, id="error-vs-escalation"),
+        pytest.param(
+            _error_end(ERROR("ErrA")), ESCALATION, True, id="error-vs-escalation"
+        ),
     ],
 )
-def test_event_subprocess_does_not_catch_the_other_event_type(thrower, catcher):
+def test_event_subprocess_does_not_catch_the_other_event_type(thrower, catcher, fails):
     """Same code ``A`` on both, but an error catcher never takes an escalation."""
     xml = _process(_work(thrower), _handler("Outer", catcher, "outer_handled"))
-    workflow = _run(xml)
-    assert workflow.completed
+    workflow = _run_uncaught(xml, fails=fails)
     assert {"outer_handled", "handler_saw"}.isdisjoint(_markers(workflow))
 
 

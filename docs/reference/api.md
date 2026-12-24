@@ -972,10 +972,30 @@ does not provide exactly-once execution for connector calls.
 A connector failure reaches the caller as `ServiceTaskExecutionError`.
 Give it an `error_code`, as in
 `ServiceTaskExecutionError(message, error_code="HttpError404")`, to make the
-failure a BPMN error: a waiting error boundary with that code, or with no
-code, catches it, and the instance carries on instead of failing. The
-connector proxy client sets `error_code` from the `error.error_code` field of
-the proxy's reply. See [BPMN support](bpmn-support.md).
+failure a BPMN error: an error boundary or error event subprocess with that
+code, or with no code, catches it, and the instance carries on instead of
+failing. The connector proxy client sets `error_code` from the
+`error.error_code` field of the proxy's reply, or to `ConnectorTimeout` when
+the proxy doesn't answer in time. See [BPMN support](bpmn-support.md).
+
+`response_body` holds what the remote service answered. It may contain private
+data, so core keeps it out of the message. Show it only to users who may see
+task data, and mask secrets in it before the error leaves your registry.
+
+Core keeps why a task failed in the workflow snapshot, under `m8f_error` in the
+task's `internal_data`. The boundary event or event subprocess that catches the
+error gets the same details:
+
+| Key | Value |
+|---|---|
+| `code` | The BPMN error code, or null for a failure no error event can catch |
+| `message` | The script's or connector's failure message. For any other exception, only its type |
+| `time` | When it failed, in UTC (ISO 8601) |
+| `task_guid`, `task_id`, `task_name` | The task that failed: its GUID, BPMN element ID and name |
+| `response_body` | The first 4,000 characters of the response body, when there is one |
+
+A task's own details are removed when it runs again.
+
 [About service task execution](../explanation/service-task-execution.md)
 explains when a failure is saved even if the caller rolls back.
 
