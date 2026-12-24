@@ -18,6 +18,17 @@ and what each version part means.
 
 ### Changed
 
+- **Behavior change:** Users named in `lane_owners` no longer join the tenant's
+  lane group, at import or when a task runs. They own the tasks they are named
+  for and stop receiving every later task in that lane. Existing group
+  memberships are not removed: prune them from your directory sync, or add
+  users to the lane group yourself if you relied on the enrolment. A named
+  owner who is active in another tenant when the task runs is skipped, and
+  `assign_pending_tasks_for_user` no longer adds them later unless they are in
+  the lane group. The same goes for an owner named in the definition when a
+  script's `lane_owners` leaves out their lane. Reassigning to, or takeover by,
+  a named owner still needs no `task.reassign_cross_group`.
+
 - **Behavior change:** Overdue recurring cron timers inside a running process
   (intermediate catches, boundary timers, and event-subprocess timer starts)
   fire once, then calculate the next boundary from the current time. Missed
@@ -349,6 +360,14 @@ and what each version part means.
 
 ### Security
 
+- `lane_owners` submitted from outside a process is now ignored: in a task
+  payload (also inside a multi-instance iteration), start data, facts, or
+  process metadata, including rows stored before the upgrade. Before, anyone
+  completing a task could name the owners of later tasks, so a requester could
+  approve their own request. Definitions and scripts still set `lane_owners`.
+  If your application passed it as data, submit the user under another name and
+  set `lane_owners` in a script. A running instance keeps owners it already
+  took from such data until a script sets `lane_owners` again.
 - Connector proxy calls and the Keycloak provisioning helper no longer follow
   an HTTP redirect to a non-http(s) URL such as `ftp://`. They also no longer
   carry handlers for `ftp:`, `file:`, or `data:` URLs.

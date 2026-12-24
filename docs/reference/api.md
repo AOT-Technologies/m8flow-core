@@ -307,8 +307,10 @@ tasks:
 - `lane_owners`: a mapping from lane name to a list of user identifiers, for
   example `{"Manager": ["manager1", "reviewer"]}`. An identifier matches a
   tenant user's `username`, `email`, or `service_id`, or, if it contains `@`
-  and matches nobody, the `username` before the `@`. Import adds every
-  resolved owner to the tenant's lane group for that lane. The value isn't
+  and matches nobody, the `username` before the `@`. Owners are resolved when
+  a task runs and never join the tenant's lane group. Only the definition and
+  its scripts can set it: `lane_owners` in `task_payload`,
+  `submission_metadata`, facts, or process metadata is ignored. The value isn't
   validated: malformed entries are ignored, and identifiers that match no
   tenant user are skipped with a logged warning.
 - `initiator_lanes`: a list of lane names whose tasks go to the user who
@@ -547,13 +549,14 @@ and returns the updated `WorkItemModel`.
   of at most 2,000 characters and always requires `task.reassign` on the task
   and tenant-scoped `task.override`. The current owner must release the task
   before reassignment, even when they hold both permissions.
-  Reassigning outside the original lane group also requires tenant-scoped
+  Reassigning to someone who is neither in the original lane group nor a named
+  `lane_owners` user of the task also requires tenant-scoped
   `task.reassign_cross_group`. The basic `admin` role includes both
   `task.reassign` and `task.override`, but not `task.reassign_cross_group`.
   Grant that permission separately for each tenant.
 - `TakeOverTaskCommand` assigns another user's claim to the caller with
-  `task.override`. Taking over from outside the lane group also requires
-  `task.reassign_cross_group`.
+  `task.override`. A caller who is neither in the lane group nor a named
+  `lane_owners` user of the task also needs `task.reassign_cross_group`.
 
 The actor and recipient must resolve to the task's tenant. Embedders with a
 directory can scope authoritative membership using
