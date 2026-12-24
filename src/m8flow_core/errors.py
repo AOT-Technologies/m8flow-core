@@ -102,6 +102,14 @@ class StartConditionNotMetError(ValidationError):
     that does not make any start condition true. No instance is created."""
 
 
+class DecisionResolutionError(ValidationError):
+    """A Business Rule Task's decision source is missing, duplicated or invalid.
+
+    Raised only when a host supplies decision sources; the single-DMN path keeps
+    its existing errors.
+    """
+
+
 __all__ = [
     "DataStoreExecutionError",
     "DataStoreConflictError",
@@ -110,6 +118,7 @@ __all__ = [
     "BpmnCoreError",
     "CallActivityResolutionError",
     "CompensationExecutionError",
+    "DecisionResolutionError",
     "InvalidStateError",
     "MessageDeliveryConflictError",
     "NonRetryableTaskError",

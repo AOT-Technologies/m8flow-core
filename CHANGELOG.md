@@ -60,6 +60,28 @@ and what each version part means.
   holds. Owners release their tasks before reassignment, supervisors take over
   before completion, and conflicting claims raise `InvalidStateError`.
 
+- Business Rule Tasks can use decisions from several DMN documents, and from
+  documents that hold several decisions. A host passes `decision_sources`
+  (decision id to `DecisionSource`) to `ImportBpmnProcessDefinitionCommand`, and
+  installs a `DecisionSourceResolver` (`set_default_decision_source_resolver` or
+  `decision_source_resolver_scope`) that supplies the same sources whenever core
+  builds a workflow from the stored definition. `CallActivityDefinition` gains
+  an optional `decision_sources` field for called processes; processes can
+  share a decision from the same document. `InitializeProcessInstanceWorkflowCommand`
+  gains one too, and without it uses the instance's stored definition like
+  every other start. Missing, conflicting (one id from
+  two different documents), chained (DRD) and non-table decisions fail with
+  the new `DecisionResolutionError`, as does a build of a definition imported
+  with decision sources when no resolver supplies them. An import without
+  `decision_sources` asks the active resolver, and validates what it returns.
+  A single `dmn_xml` document can't replace a decision that a call-activity
+  child or parent registered from decision sources; that fails with
+  `DecisionResolutionError` too. The same document may be shared between the
+  two paths in either order, including a document with several decisions.
+  A re-import keeps a definition on decision sources unless it passes
+  `source_dmn_xml`. Without decision sources, every definition runs
+  exactly as before, including the single `source_dmn_xml` document and the
+  no-op engine when a definition has no DMN.
 - Added `CancelProcessInstanceCommand` and `cancel_process_instance` to cancel
   an active instance with undo (a suspended one must be resumed first): the main flow stops and the
   compensation handlers of completed work run newest first. Added the
@@ -103,6 +125,10 @@ and what each version part means.
 
 ### Fixed
 
+- A Business Rule Task whose `calledDecisionId` has surrounding whitespace, for
+  example from a pretty-printed BPMN file, now finds its decision. Before, it
+  failed to start with "No DMN Diagram available" naming a decision that the
+  DMN does define.
 - BPMN files with one executable pool next to black-box or non-executable pools
   import as single-process definitions again. Before, import required a Receive
   Task or a correlated message in the executable pool. Message events, Receive

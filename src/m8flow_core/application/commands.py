@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -14,6 +15,7 @@ from m8flow_core.models.process_instance_event import (
     TaskEventType,
 )
 from m8flow_core.services.call_activities import CallActivityResolver
+from m8flow_core.services.decision_sources import DecisionSource
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +127,7 @@ class ImportBpmnProcessDefinitionCommand:
     created_at: datetime | None = None
     updated_at: datetime | None = None
     activate_signal_starts: bool = True
+    decision_sources: Mapping[str, DecisionSource] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +153,7 @@ class InitializeProcessInstanceWorkflowCommand:
     started_at: datetime | None = None
     dmn_xml: str | bytes | None = None
     call_activity_resolver: CallActivityResolver | None = None
+    decision_sources: Mapping[str, DecisionSource] | None = None
 
 
 @dataclass(frozen=True, slots=True)

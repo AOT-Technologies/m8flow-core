@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" id="Definitions_dmn_repeat" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="dmn_repeat" name="dmn_repeat" isExecutable="true">
+    <bpmn:startEvent id="start" />
+    <bpmn:scriptTask id="set_order" name="Set order">
+      <bpmn:script>amount = 1500
+customer_type = "gold"</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:businessRuleTask id="risk_first" name="dmn2_risk">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_risk</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+    </bpmn:businessRuleTask>
+    <bpmn:businessRuleTask id="risk_again" name="dmn2_risk">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_risk</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+    </bpmn:businessRuleTask>
+    <bpmn:businessRuleTask id="decide_risk_each" name="Risk x3">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_risk</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+      <bpmn:multiInstanceLoopCharacteristics isSequential="true">
+        <bpmn:loopCardinality>3</bpmn:loopCardinality>
+      </bpmn:multiInstanceLoopCharacteristics>
+    </bpmn:businessRuleTask>
+    <bpmn:endEvent id="end" />
+    <bpmn:sequenceFlow id="Flow_start_set_order" sourceRef="start" targetRef="set_order" />
+    <bpmn:sequenceFlow id="Flow_set_order_risk_first" sourceRef="set_order" targetRef="risk_first" />
+    <bpmn:sequenceFlow id="Flow_risk_first_risk_again" sourceRef="risk_first" targetRef="risk_again" />
+    <bpmn:sequenceFlow id="Flow_risk_again_decide_risk_each" sourceRef="risk_again" targetRef="decide_risk_each" />
+    <bpmn:sequenceFlow id="Flow_decide_risk_each_end" sourceRef="decide_risk_each" targetRef="end" />
+  </bpmn:process>
+</bpmn:definitions>

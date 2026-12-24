@@ -23,7 +23,9 @@ A definition must meet the following rules:
   distinct executable participants. Pass `bpmn_process_id` to start an
   executable participant from a collaboration.
 - A definition can include one DMN file next to the BPMN, imported with
-  `source_dmn_xml`.
+  `source_dmn_xml`. To use several DMN documents, or documents with several
+  decisions, the host supplies
+  [decision sources](api.md#decision-sources) instead.
 - Collaborations with one participant and its lane set are supported.
 - A cross-pool collaboration requires at least two executable participants.
   A file with one executable pool next to black-box or non-executable pools
@@ -58,7 +60,7 @@ The following elements are supported:
 | Transaction and Cancel Events | A Cancel End directly inside a Transaction stops its active work and runs compensation before its attached Cancel Boundary Event. |
 | Task (untyped) | Becomes a human task, like a user task |
 | Script task | Python script run by the SpiffWorkflow script engine |
-| Business rule task | Evaluates a DMN decision table from the definition's DMN file |
+| Business rule task | Evaluates a DMN decision table from the definition's DMN file, or from the host's [decision sources](api.md#decision-sources). Decision tables only; decisions that require other decisions (DRDs) and literal-expression decisions aren't supported. Cells are Python expressions. |
 | Service task | Runs through a registered connector, synchronously. Uses the `spiffworkflow:serviceTaskOperator` extension. See [Call external services](../how-to/call-external-services.md). |
 | Manual retry extension | Failed Service Tasks and Script Tasks can be retried in the same instance. `m8flow:manualRetries` in `extensionElements` sets a non-negative per-task limit; when absent, the limit is three additional attempts. See [Retry one failed task](../how-to/retry-failed-task.md). |
 | Exclusive gateway | Split and merge |

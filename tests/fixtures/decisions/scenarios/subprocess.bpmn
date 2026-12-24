@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" id="Definitions_dmn_subprocess" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="dmn_subprocess" name="dmn_subprocess" isExecutable="true">
+    <bpmn:startEvent id="start" />
+    <bpmn:scriptTask id="set_order" name="Set order">
+      <bpmn:script>amount = 1500
+customer_type = "gold"</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:subProcess id="sub" name="Pricing">
+      <bpmn:startEvent id="sub_start" />
+      <bpmn:userTask id="review" name="Review order" />
+    <bpmn:businessRuleTask id="decide_discount" name="dmn2_discount">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_discount</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+    </bpmn:businessRuleTask>
+    <bpmn:subProcess id="inner" name="Risk check">
+      <bpmn:startEvent id="inner_start" />
+      <bpmn:businessRuleTask id="decide_risk" name="dmn2_risk">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_risk</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+    </bpmn:businessRuleTask>
+      <bpmn:endEvent id="inner_end" />
+    <bpmn:sequenceFlow id="Flow_inner_start_decide_risk" sourceRef="inner_start" targetRef="decide_risk" />
+    <bpmn:sequenceFlow id="Flow_decide_risk_inner_end" sourceRef="decide_risk" targetRef="inner_end" />
+    </bpmn:subProcess>
+      <bpmn:endEvent id="sub_end" />
+    <bpmn:sequenceFlow id="Flow_sub_start_review" sourceRef="sub_start" targetRef="review" />
+    <bpmn:sequenceFlow id="Flow_review_decide_discount" sourceRef="review" targetRef="decide_discount" />
+    <bpmn:sequenceFlow id="Flow_decide_discount_inner" sourceRef="decide_discount" targetRef="inner" />
+    <bpmn:sequenceFlow id="Flow_inner_sub_end" sourceRef="inner" targetRef="sub_end" />
+    </bpmn:subProcess>
+    <bpmn:endEvent id="end" />
+    <bpmn:sequenceFlow id="Flow_start_set_order" sourceRef="start" targetRef="set_order" />
+    <bpmn:sequenceFlow id="Flow_set_order_sub" sourceRef="set_order" targetRef="sub" />
+    <bpmn:sequenceFlow id="Flow_sub_end" sourceRef="sub" targetRef="end" />
+  </bpmn:process>
+</bpmn:definitions>

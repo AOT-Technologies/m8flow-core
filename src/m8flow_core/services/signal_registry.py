@@ -20,7 +20,7 @@ from uuid import uuid4
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from m8flow_core.errors import NotFoundError, ValidationError
+from m8flow_core.errors import DecisionResolutionError, NotFoundError, ValidationError
 from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.scheduler_job import SchedulerJobModel
@@ -168,6 +168,7 @@ def validate_signal_source(
     process_id: str | None = None,
     *,
     collaboration: Mapping[str, Any] | None = None,
+    decision_sources: Mapping[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]] | None:
     """Validate signal references and names before definition rows are written."""
     from defusedxml import ElementTree
@@ -187,7 +188,10 @@ def validate_signal_source(
             dmn_xml=dmn_xml,
             bpmn_process_id=process_id,
             collaboration=collaboration,
+            decision_sources=decision_sources,
         )
+    except DecisionResolutionError:
+        raise
     except Exception as exc:
         raise ValidationError(f"Signal BPMN definition is invalid: {exc}") from exc
     if collaboration and any(
@@ -233,11 +237,13 @@ def _register_definition_starts(
     source = definition.source_bpmn_xml
     if source is None or definition.collaboration_metadata is not None:
         return
-    parsed = validate_signal_source(
-        source,
-        definition.source_dmn_xml,
-        definition.bpmn_identifier,
-    )
+    if "signalEventDefinition" not in source:
+        return
+    # Only the signal start events are read here, and no decision runs, so parse
+    # without DMN. Import already validated the decisions. Asking for decision
+    # sources would fail in a process without a resolver and stop the signal
+    # registry for every other definition of the tenant.
+    parsed = validate_signal_source(source, None, definition.bpmn_identifier)
     if parsed is None:
         return
     spec, _ = parsed
@@ -733,9 +739,10 @@ def bind_signal_runtime(
         if legacy:
             from m8flow_core.services.workflow_engine import _parse_signal_specs
 
+            # Only signal event definitions are read, so no DMN is needed.
             parsed_spec, parsed_subprocess_specs = _parse_signal_specs(
                 bpmn_xml=source,
-                dmn_xml=definition.source_dmn_xml,
+                dmn_xml=None,
                 bpmn_process_id=workflow.spec.name,
                 collaboration=definition.collaboration_metadata,
             )

@@ -112,6 +112,7 @@ EXPECTED_COMMAND_FIELDS = {
         "created_at",
         "updated_at",
         "activate_signal_starts",
+        "decision_sources",
     ],
     InitializeProcessInstanceFromDefinitionCommand: [
         "tenant_id",
@@ -133,6 +134,7 @@ EXPECTED_COMMAND_FIELDS = {
         "started_at",
         "dmn_xml",
         "call_activity_resolver",
+        "decision_sources",
     ],
     RecordProcessInstanceEventCommand: [
         "tenant_id",

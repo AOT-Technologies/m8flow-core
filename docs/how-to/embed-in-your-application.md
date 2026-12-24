@@ -297,6 +297,41 @@ want to retain the failure for retry. Rolling back discards undo completions
 from that transaction. Configure connector deduplication with the compensation
 idempotency metadata. See [Run compensation handlers](run-compensation.md).
 
+## Supply decisions from several DMN documents
+
+By default a definition carries one DMN document, and each Business Rule Task
+can call only the first decision in it. To let tasks call any decision in any
+of a model's DMN documents, supply *decision sources*: a mapping from each
+called decision id to an `api.DecisionSource` that holds the DMN document
+defining it.
+
+1. Pass the mapping as `decision_sources` to
+   `ImportBpmnProcessDefinitionCommand`. Import fails with
+   `api.DecisionResolutionError` when a called decision has no source, so a
+   broken model fails before its first start.
+2. Install a resolver with `api.set_default_decision_source_resolver`, or
+   `api.decision_source_resolver_scope` for one block. Core calls it whenever it
+   builds a workflow from a stored definition: starts, timers, signals,
+   conditional starts and call activities. Return the same mapping as at
+   import, or `None` to keep the single-DMN path.
+3. Install the resolver in every process that builds workflows, such as the
+   web application and the scheduler worker. If the resolver is installed when
+   you import, you can leave out `decision_sources`: core asks the resolver and
+   validates its sources at import. For a definition imported with
+   decision sources, a process without a resolver, or a resolver that returns
+   `None`, fails the build with `api.DecisionResolutionError`. It never runs
+   the rules as no-ops.
+
+Decisions inside embedded and event subprocesses resolve the same way. A
+call-activity child takes its own sources through
+`CallActivityDefinition.decision_sources`. Processes in one workflow can
+share a decision when they supply the same DMN document for it; the same
+decision id from a different document fails with `api.DecisionResolutionError`.
+Running
+instances keep the decision tables they started with, so changing a source
+affects new instances only. See [Decision sources](../reference/api.md#decision-sources)
+for the full contract and what is unsupported.
+
 ## Deliver signals
 
 Hosts that distinguish drafts from deployed releases can import with

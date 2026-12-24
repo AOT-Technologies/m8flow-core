@@ -224,6 +224,7 @@ def execute_command(
                 created_at=command.created_at,
                 updated_at=command.updated_at,
                 activate_signal_starts=command.activate_signal_starts,
+                decision_sources=command.decision_sources,
             )
         if isinstance(command, InitializeProcessInstanceFromDefinitionCommand):
             return initialize_process_instance_from_definition(
@@ -249,6 +250,7 @@ def execute_command(
                 bpmn_process_id=command.bpmn_process_id,
                 started_at=command.started_at,
                 call_activity_resolver=command.call_activity_resolver,
+                decision_sources=command.decision_sources,
             )
         if isinstance(command, UpsertProcessInstanceMetadataCommand):
             return upsert_process_instance_metadata(

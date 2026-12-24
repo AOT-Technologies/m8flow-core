@@ -8,15 +8,18 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from defusedxml import ElementTree
+from SpiffWorkflow.bpmn.parser.util import full_tag
+from SpiffWorkflow.spiff.parser.task_spec import CallActivityParser
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from m8flow_core.errors import ValidationError
 from m8flow_core.models.bpmn_process_definition import (
     COLLABORATION_PROPERTY_KEY,
+    DECISION_SOURCES_PROPERTY_KEY,
     SOURCE_BPMN_XML_PROPERTY_KEY,
     SOURCE_DMN_XML_PROPERTY_KEY,
     BpmnProcessDefinitionModel,
@@ -29,10 +32,26 @@ from m8flow_core.services.authorization import (
     PROCESS_DEFINITION_IMPORT_COMMAND,
     require_command_authorization,
 )
+from m8flow_core.services.call_activity_mappings import (
+    MappedCallActivity,
+    MappedCallActivityParser,
+)
 from m8flow_core.services.collaborations import (
     collaboration_parser_source,
     lock_collaboration_definition,
     read_collaboration,
+)
+from m8flow_core.services.decision_parser import (
+    add_decision_sources,
+    require_called_decisions,
+)
+from m8flow_core.services.decision_sources import (
+    DecisionSource,
+    attach_import_decision_sources,
+    called_decision_ids,
+    detach_import_decision_sources,
+    normalize_decision_sources,
+    resolve_import_decision_sources,
 )
 from m8flow_core.services.lane_assignment import (
     validate_initiator_lanes,
@@ -63,7 +82,9 @@ def import_bpmn_process_definition(
     created_at: datetime | None = None,
     updated_at: datetime | None = None,
     activate_signal_starts: bool = True,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
 ) -> BpmnProcessDefinitionModel:
+    decision_sources = normalize_decision_sources(decision_sources)
     ensure_user_belongs_to_tenant(
         session,
         tenant_id=tenant_id,
@@ -81,6 +102,17 @@ def import_bpmn_process_definition(
     source_dmn_xml_text = (
         _coerce_xml_text(source_dmn_xml) if source_dmn_xml is not None else None
     )
+    if decision_sources is None:
+        # A resolver may supply the sources instead. Treat them as explicit, so
+        # they are validated now and the definition is marked as needing them.
+        decision_sources = resolve_import_decision_sources(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=bpmn_identifier,
+            bpmn_version_control_type=bpmn_version_control_type,
+            bpmn_version_control_identifier=bpmn_version_control_identifier,
+            bpmn_xml=source_bpmn_xml_text,
+        )
     source_bytes = source_bpmn_xml_text.encode("utf-8")
     manual_retry_limits(source_bpmn_xml_text)
     collaboration = read_collaboration(source_bytes)
@@ -107,6 +139,7 @@ def import_bpmn_process_definition(
         bpmn_xml=parser_source,
         dmn_xml_text=source_dmn_xml_text,
         participant_ids=participant_ids,
+        decision_sources=decision_sources,
     )
     if collaboration is None and len(process_ids) != 1:
         raise ValidationError(
@@ -125,6 +158,7 @@ def import_bpmn_process_definition(
             source_dmn_xml_text,
             process_id,
             collaboration=collaboration,
+            decision_sources=decision_sources,
         )
     resolved_process_xml_digest = (
         process_xml_digest if process_xml_digest is not None else actual_digest
@@ -163,7 +197,15 @@ def import_bpmn_process_definition(
         m8f_tenant_id=tenant_id,
         process_xml_digest=resolved_process_xml_digest,
         bpmn_identifier=resolved_process_definition_identifier,
+        process_model_identifier=bpmn_identifier,
+        bpmn_version_control_type=bpmn_version_control_type,
+        bpmn_version_control_identifier=bpmn_version_control_identifier,
         properties_json=validation_properties,
+    )
+    # The timer preflight builds the workflow, so it needs the same decision
+    # sources (and, for a resolver, the session) as every later build.
+    attach_import_decision_sources(
+        validation_definition, decision_sources, session=session
     )
     # Preflight timer starts through the runtime before any import state changes.
     # Reuse these payloads when synchronizing jobs below so import and runtime
@@ -208,9 +250,16 @@ def import_bpmn_process_definition(
         if definition is not None and definition.source_bpmn_xml == source_bpmn_xml_text
         else None
     )
+    # Read before host properties replace the stored ones, which would drop it.
+    needed_decision_sources = (
+        definition is not None
+        and DECISION_SOURCES_PROPERTY_KEY in (definition.properties_json or {})
+    )
     resolved_properties_json = dict(properties_json or {})
     resolved_properties_json.pop(FIELDS, None)
     resolved_properties_json.pop(COLLABORATION_PROPERTY_KEY, None)
+    # Core owns the marker; a host can't set or clear it through properties.
+    resolved_properties_json.pop(DECISION_SOURCES_PROPERTY_KEY, None)
     effective_properties_json = (
         resolved_properties_json
         if properties_json is not None or definition is None
@@ -255,78 +304,107 @@ def import_bpmn_process_definition(
         elif created_at is not None:
             definition.updated_at = created_at
     definition.process_model_identifier = bpmn_identifier
-    if (
-        not activate_signal_starts
-        or MANAGED_SIGNAL_STARTS in definition.properties_json
-    ):
-        definition.properties_json = {
-            **definition.properties_json,
-            MANAGED_SIGNAL_STARTS: not activate_signal_starts,
+    attach_import_decision_sources(definition, decision_sources)
+    # Builds inside the import use the host's explicit sources. Detach them
+    # afterwards: the session's identity map returns this same object to later
+    # queries, which must ask the resolver instead.
+    try:
+        if (
+            not activate_signal_starts
+            or MANAGED_SIGNAL_STARTS in definition.properties_json
+        ):
+            definition.properties_json = {
+                **definition.properties_json,
+                MANAGED_SIGNAL_STARTS: not activate_signal_starts,
+            }
+        definition.source_bpmn_xml = source_bpmn_xml_text
+        if source_dmn_xml is not None:
+            definition.source_dmn_xml = source_dmn_xml_text
+        if collaboration is not None:
+            definition.properties_json = {
+                **definition.properties_json,
+                COLLABORATION_PROPERTY_KEY: collaboration,
+            }
+        # Record that this definition needs decision sources, so a later build
+        # without a resolver fails instead of running its rules as no-ops. Only
+        # a re-import with a single source_dmn_xml returns it to today's path.
+        # Any other re-import keeps what the definition had, whether or not it
+        # passes properties_json, and from a process with or without a resolver.
+        needs_decision_sources = decision_sources is not None or (
+            needed_decision_sources and source_dmn_xml is None
+        )
+        properties = {
+            key: value
+            for key, value in definition.properties_json.items()
+            if key != DECISION_SOURCES_PROPERTY_KEY
         }
-    definition.source_bpmn_xml = source_bpmn_xml_text
-    if source_dmn_xml is not None:
-        definition.source_dmn_xml = source_dmn_xml_text
-    if collaboration is not None:
-        definition.properties_json = {
-            **definition.properties_json,
-            COLLABORATION_PROPERTY_KEY: collaboration,
-        }
+        if needs_decision_sources:
+            properties[DECISION_SOURCES_PROPERTY_KEY] = sorted(
+                called_decision_ids(source_bpmn_xml_text)
+            )
+        if properties != definition.properties_json:
+            definition.properties_json = properties
 
-    searchable = (
-        prior_searchable
-        if prior_searchable is not None
-        else read_declarations(source_bpmn_xml_text)
-    )
-    if (
-        searchable
-        or FIELDS in definition.properties_json
-        or prior_searchable is not None
-    ):
-        definition.properties_json = {**definition.properties_json, FIELDS: searchable}
+        searchable = (
+            prior_searchable
+            if prior_searchable is not None
+            else read_declarations(source_bpmn_xml_text)
+        )
+        if (
+            searchable
+            or FIELDS in definition.properties_json
+            or prior_searchable is not None
+        ):
+            definition.properties_json = {
+                **definition.properties_json,
+                FIELDS: searchable,
+            }
 
-    if is_new_definition:
-        session.add(definition)
-    session.flush()
-    snapshot_timestamp = (
-        updated_at
-        if updated_at is not None
-        else created_at
-        if created_at is not None
-        else datetime.now(UTC)
-    )
-    _ensure_bpmn_version_snapshot(
-        session,
-        tenant_id=tenant_id,
-        process_model_identifier=bpmn_identifier,
-        bpmn_xml_text=source_bpmn_xml_text,
-        occurred_at=snapshot_timestamp,
-    )
-    if collaboration is None or is_new_definition:
-        _sync_timer_start_scheduler_jobs_for_definition(
+        if is_new_definition:
+            session.add(definition)
+        session.flush()
+        snapshot_timestamp = (
+            updated_at
+            if updated_at is not None
+            else created_at
+            if created_at is not None
+            else datetime.now(UTC)
+        )
+        _ensure_bpmn_version_snapshot(
             session,
-            process_definition=definition,
+            tenant_id=tenant_id,
+            process_model_identifier=bpmn_identifier,
+            bpmn_xml_text=source_bpmn_xml_text,
             occurred_at=snapshot_timestamp,
-            timer_start_payloads=timer_start_payloads,
+        )
+        if collaboration is None or is_new_definition:
+            _sync_timer_start_scheduler_jobs_for_definition(
+                session,
+                process_definition=definition,
+                occurred_at=snapshot_timestamp,
+                timer_start_payloads=timer_start_payloads,
+            )
+
+        from m8flow_core.services.signal_registry import (
+            _ensure_registry,
+            sync_definition_signals,
         )
 
-    from m8flow_core.services.signal_registry import (
-        _ensure_registry,
-        sync_definition_signals,
-    )
+        _ensure_registry(session, tenant_id, snapshot_timestamp)
+        sync_definition_signals(session, definition, snapshot_timestamp)
+        from m8flow_core.services.conditional_starts import (
+            sync_definition_conditional_starts,
+        )
 
-    _ensure_registry(session, tenant_id, snapshot_timestamp)
-    sync_definition_signals(session, definition, snapshot_timestamp)
-    from m8flow_core.services.conditional_starts import (
-        sync_definition_conditional_starts,
-    )
-
-    try:
-        sync_definition_conditional_starts(session, definition, snapshot_timestamp)
-    except ValidationError:
-        raise
-    except Exception as exc:
-        raise ValidationError(f"Invalid conditional start: {exc}") from exc
-    return definition
+        try:
+            sync_definition_conditional_starts(session, definition, snapshot_timestamp)
+        except ValidationError:
+            raise
+        except Exception as exc:
+            raise ValidationError(f"Invalid conditional start: {exc}") from exc
+        return definition
+    finally:
+        detach_import_decision_sources(definition)
 
 
 def _hash_text(value: str) -> str:
@@ -382,41 +460,89 @@ def _ensure_bpmn_version_snapshot(
         session.flush()
 
 
+class _ImportCallActivityParser(MappedCallActivityParser):
+    """Parse a call activity whose called process is in another definition.
+
+    Import has no call-activity resolver, so a child defined elsewhere can't be
+    found. The child is checked when it is resolved at run time; a child in the
+    same document still has its mappings checked here.
+    """
+
+    def create_task(self) -> MappedCallActivity:
+        if self.process_parser.parser.get_process_parser(
+            self.node.get("calledElement")
+        ):
+            return super().create_task()
+        # Skip MappedCallActivityParser's same-document mapping checks.
+        return cast(MappedCallActivity, CallActivityParser.create_task(self))
+
+
+class _ImportValidationParser(_RuntimeSpiffBpmnParser):
+    """Validation parser for the full parse that decision sources require."""
+
+    OVERRIDE_PARSER_CLASSES = {
+        **_RuntimeSpiffBpmnParser.OVERRIDE_PARSER_CLASSES,
+        full_tag("callActivity"): (_ImportCallActivityParser, MappedCallActivity),
+    }
+
+
 def _validate_bpmn_source(
     *,
     bpmn_xml: bytes,
     dmn_xml_text: str | None,
     participant_ids: list[str] | None,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
 ) -> list[str]:
     """Parse the BPMN (and optional DMN) source to verify it is well-formed.
 
     Catches malformed XML, missing executable processes, and DMN parse errors at
     import time, instead of letting them surface during workflow execution.
     """
-    parser = _RuntimeSpiffBpmnParser(
+    parser_class = (
+        _RuntimeSpiffBpmnParser if decision_sources is None else _ImportValidationParser
+    )
+    parser = parser_class(
         validator=None,
-        use_noop_dmn_engine=dmn_xml_text is None,
+        use_noop_dmn_engine=dmn_xml_text is None and decision_sources is None,
         manage_external_messages=participant_ids is None,
     )
+    declared_process_ids: list[str] | None = None
     try:
         parser.add_bpmn_str(
             bpmn_xml,
             filename="import-validation.bpmn",
         )
-        if dmn_xml_text is not None:
+        if decision_sources is not None:
+            add_decision_sources(parser, decision_sources)
+            require_called_decisions(
+                parser, called_decision_ids(bpmn_xml), context="import"
+            )
+        elif dmn_xml_text is not None:
             parser.add_dmn_str(
                 dmn_xml_text.encode("utf-8"),
                 filename="import-validation.dmn",
             )
         for process_id in participant_ids or ():
             parser.get_spec(process_id)
+        if decision_sources is not None and participant_ids is None:
+            # Decision sources are new: parse every process fully so a broken
+            # decision table fails the import, not the first start. Take the
+            # ids first: get_spec registers each embedded subProcess as a
+            # process parser, so get_process_ids() grows as specs are parsed.
+            declared_process_ids = list(parser.get_process_ids())
+            for process_id in declared_process_ids:
+                parser.get_spec(process_id)
     except ValidationError:
         raise
     except Exception as exc:
         raise ValidationError(f"BPMN/DMN source is not parseable: {exc}") from exc
 
     try:
-        process_ids = parser.get_process_ids()
+        process_ids = (
+            declared_process_ids
+            if declared_process_ids is not None
+            else parser.get_process_ids()
+        )
     except Exception as exc:
         raise ValidationError(
             f"BPMN source does not declare any usable process: {exc}"
