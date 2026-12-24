@@ -13,6 +13,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from m8flow_core.models.base import Base
 from m8flow_core.models.tenant_scoped import M8fTenantScopedMixin, TenantScoped
 
+# Task data keeps one marker per metadata key it has received. Hidden, like the
+# other ``__m8f`` keys.
+APPLIED_METADATA_PREFIX = "__m8f_applied:"
+
 
 class ProcessInstanceMetadataModel(M8fTenantScopedMixin, TenantScoped, Base):
     __tablename__ = "process_instance_metadata"

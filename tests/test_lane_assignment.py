@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from sqlalchemy import select, text
@@ -631,6 +632,10 @@ _REQUEST_OWNERS = {"Requester": ["requester"], "Approver": ["boss"]}
 _SELF_APPROVAL = {"lane_owners": "{'Approver': ['requester']}"}
 
 
+def _submission(typed: bool) -> dict[str, Any]:
+    return {"lane_owners": {"Approver": ["requester"]}} if typed else _SELF_APPROVAL
+
+
 def _requester_and_boss(session: Session) -> tuple[UserModel, UserModel, UserModel]:
     alice = _user(session, "alice", admin=True)
     requester, boss = _user(session, "requester"), _user(session, "boss")
@@ -647,12 +652,15 @@ def _complete(
     session: Session,
     work_item: WorkItemModel,
     user: UserModel,
-    payload: dict[str, str] | None = None,
+    payload: dict[str, Any] | None = None,
+    *,
+    typed: bool = False,
 ) -> WorkItemModel:
     """Complete ``work_item`` and return the instance's next open work item."""
+    submitted = {"task_data" if typed else "task_payload": payload}
     for command in (
         api.ClaimTaskCommand(TENANT_A, work_item.id, user.id),
-        api.CompleteTaskCommand(TENANT_A, work_item.id, user.id, task_payload=payload),
+        api.CompleteTaskCommand(TENANT_A, work_item.id, user.id, **submitted),
     ):
         api.execute_command(session, command)
     return session.scalars(
@@ -663,15 +671,27 @@ def _complete(
     ).one()
 
 
-@pytest.mark.parametrize("source", ["form", "loop form", "start data", "metadata"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "form",
+        "loop form",
+        "start data",
+        "metadata",
+        "typed form",
+        "typed loop form",
+        "typed start data",
+    ],
+)
 def test_submitted_lane_owners_never_name_task_owners(
     session: Session, source: str
 ) -> None:
+    typed = source.startswith("typed")
     alice, requester, _ = _requester_and_boss(session)
     definition = _import(
         session,
         alice,
-        _chain(*_REQUEST_THEN_APPROVE, loop=source == "loop form"),
+        _chain(*_REQUEST_THEN_APPROVE, loop="loop" in source),
         properties_json={"lane_owners": _REQUEST_OWNERS},
     )
     instance = api.execute_command(
@@ -680,7 +700,11 @@ def test_submitted_lane_owners_never_name_task_owners(
             tenant_id=TENANT_A,
             bpmn_process_definition_id=definition.id,
             process_initiator_id=alice.id,
-            submission_metadata=_SELF_APPROVAL if source == "start data" else None,
+            **{
+                "start_data" if typed else "submission_metadata": (
+                    _submission(typed) if source.endswith("start data") else None
+                )
+            },
         ),
     )
     request = next(item for item in instance.work_items if not item.completed)
@@ -697,8 +721,8 @@ def test_submitted_lane_owners_never_name_task_owners(
             ),
         )
 
-    payload = _SELF_APPROVAL if source.endswith("form") else None
-    approval = _complete(session, request, requester, payload)
+    payload = _submission(typed) if source.endswith("form") else None
+    approval = _complete(session, request, requester, payload, typed=typed)
 
     assert _owners(session, approval) == {("boss", "lane_owner")}
     with pytest.raises(api.AuthorizationError):

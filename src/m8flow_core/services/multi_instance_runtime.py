@@ -23,8 +23,9 @@ from SpiffWorkflow.spiff.specs.defaults import (
     ParallelMultiInstanceTask,
     SequentialMultiInstanceTask,
 )
-from SpiffWorkflow.util.deep_merge import DeepMerge
 from SpiffWorkflow.util.task import TaskState
+
+from m8flow_core.services.value_version_runtime import merge_data
 
 # BPMN 2.0 multi-instance runtime values. loopCounter is zero-based, as in Camunda 7.
 COUNTERS = (
@@ -82,9 +83,10 @@ class _IterationScope(MultiInstanceTask):
                 for ref in (self.input_item, self.output_item)
                 if ref is not None
             }
-            DeepMerge.merge(
+            merge_data(
                 my_task.data,
                 {key: value for key, value in child.data.items() if key not in local},
+                my_task.workflow.top_workflow.data,
             )
         else:
             output = self.data_output.get(my_task)

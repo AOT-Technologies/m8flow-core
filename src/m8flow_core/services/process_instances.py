@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
@@ -231,6 +231,10 @@ def get_process_instance_events(
     return list(session.scalars(stmt).all())
 
 
+def as_utc(value: datetime) -> datetime:
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
 def upsert_process_instance_metadata(
     session: Session,
     *,
@@ -244,6 +248,7 @@ def upsert_process_instance_metadata(
     _load_process_instance(
         session, tenant_id=tenant_id, process_instance_id=process_instance_id
     )
+    updated_at = as_utc(updated_at)
     metadata = session.scalar(
         select(ProcessInstanceMetadataModel).where(
             ProcessInstanceMetadataModel.m8f_tenant_id == tenant_id,
@@ -262,6 +267,10 @@ def upsert_process_instance_metadata(
         )
         session.add(metadata)
     else:
+        # Each write is a new version, told apart by its time. MySQL keeps whole
+        # seconds, so a version is at least one second after the previous one.
+        previous = as_utc(metadata.updated_at)
+        updated_at = max(updated_at, previous + timedelta(seconds=1))
         metadata.value = value
         metadata.updated_at = updated_at
         if created_at is not None:

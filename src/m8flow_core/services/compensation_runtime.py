@@ -571,7 +571,8 @@ class CompensationCoordinator:
             raise
         return True
 
-    def retry(self, metadata: dict[str, Any] | None = None) -> bool:
+    def retry(self, unapplied: Callable[[Mapping[str, Any]], dict[str, Any]]) -> bool:
+        """Restart failed handlers with the stored values each one lacks."""
         failed = [
             record
             for record in self.state["records"].values()
@@ -580,7 +581,7 @@ class CompensationCoordinator:
         for record in failed:
             handler = self.handlers[record["source_task_guid"]]
             for task in handler.get_tasks(state=TaskState.ERROR):
-                task.data.update(metadata or {})
+                task.data.update(unapplied(task.data))
                 refresh_data_store_task(task)
                 task._set_state(TaskState.READY)
             record.update(
