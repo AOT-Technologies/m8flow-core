@@ -845,7 +845,9 @@ A `WorkItemModel` holds the claim state of one human task: `id`,
 `process_instance_id`, `task_guid`, `lane_assignment_id`, `actual_owner_id`,
 `completed_by_user_id`, `task_status`, and `completed`. It reads display
 details from the underlying task through properties, such as `task_name`,
-`task_title`, and `lane_name`.
+`task_title`, and `lane_name`. When the lane lists several groups,
+`lane_assignment_id` is the first available listed group, falling back to an
+existing whole-name group if necessary.
 [About the workflow data model](../explanation/workflow-data-model.md)
 explains the split.
 
@@ -1026,8 +1028,24 @@ the workflow runtime:
 |---|---|
 | `advance_process_instance_workflow(session, *, tenant_id, process_instance_id, completed_task_guid, completed_at=None, task_payload=None)` | Restores an initialized workflow, records `task_payload` (inside a multi-instance iteration, applies it to that iteration only), completes the given runtime task GUID, advances the process, and saves the new state |
 | `validate_compensation_bpmn(source_bpmn_xml)` | Checks compensation bindings, embedded compensation event subprocesses, and Transaction Cancel Event placement in BPMN XML (`str` or `bytes`). Raises `ValidationError` for unsupported forms. Imports also check executable specs and optional DMN. |
-| `resolve_lane_assignment_id(lane_name, tenant_id=None)` | Converts a lane name into the stable positive integer that m8flow uses as a lane group ID. With `tenant_id`, the group is qualified as `<tenant_id>:<lane_name>`, so equal lane names in different tenants never share a group. |
-| `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant whose lane group they currently belong to and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |
+| `resolve_lane_assignment_id(lane_name, tenant_id=None)` | Returns the stable positive integer ID for one group name, including any literal commas. Trims outer whitespace and ignores case. With `tenant_id`, the hash input is `<tenant_id>:<lane_name>`. For a comma-separated lane, call the helper separately for each listed group. The whole-name result also identifies a literal comma-name group. The persisted work item's `lane_assignment_id` is selected at runtime and can differ from the helper result, including when an existing legacy group supplies its ID. |
+| `assign_pending_tasks_for_user(session, *, tenant_id, user_id)` | Adds the user, labelled `lane_assignment`, as a potential owner of every incomplete work item in the tenant where they currently belong to a group listed in the lane or an existing group with the whole lane name and that they don't already own, for example after you sync directory membership. Returns only the newly assigned work items, ordered by ID, or `[]` when there is nothing to add. It doesn't claim, change task status, consult `lane_owners`, or touch work items without a lane group. Raises `NotFoundError` if the user doesn't exist and `AuthorizationError` if the user isn't in the tenant; nothing is written in either case. |
+
+Lane group lookups, pending-task reconciliation, and in-group reassignment
+require tenant-scoped groups. An identifier is tenant-qualified only when the
+part before its first `:` is a tenant ID or slug, so lane names such as
+`Billing: West` keep their legacy group. A legacy unqualified group is
+eligible only when it has members and exactly one registered tenant contains
+all of them; a skipped legacy group is logged as a warning. Hosts can sync
+ambiguous or empty legacy groups using tenant-qualified IDs. Each operation
+loads the registered tenants and legacy group members once, whatever the
+number of groups.
+
+A comma-separated part of a lane name that has no group with tenant members
+resolves to the tenant users with that username, email or service ID. Those
+users are potential owners of that task, labelled `lane_owner`, like users
+named in `lane_owners`; they join no group. A part that matches neither is
+logged as a warning.
 
 ## Enums
 
@@ -1085,9 +1103,11 @@ It has three values:
 
 - `process_initiator`: the user started the instance, and the task has no
   lane or is in one of the definition's `initiator_lanes`.
-- `lane_owner`: the user is named for the task's lane in `lane_owners`.
-- `lane_assignment`: the user is a member of the task's lane group and isn't
-  a named lane owner.
+- `lane_owner`: the user is named for the task's lane in `lane_owners`, or
+  is named in the lane itself, such as `bob` in `Approvers, bob`.
+- `lane_assignment`: the user is a member of one of the task's lane groups
+  and isn't a named lane owner. A lane name can list several groups,
+  comma-separated, such as `Approvers, Finance`.
 
 Assigning `WorkItemUserModel.added_by` accepts one of these values, a
 `WorkItemUserAddedBy` member, or `None` ("origin not recorded"); anything else

@@ -12,9 +12,14 @@ its own ``WorkItemUserAddedBy`` label:
   definition's ``properties_json["initiator_lanes"]``;
 * users named for the lane in ``lane_owners`` (task data first, else the
   definition);
-* members of the tenant's lane group.
+* members of the tenant's lane groups.
 
-Lane names are compared after trimming outer whitespace and ignoring case.
+Lane names are compared after trimming outer whitespace and ignoring case. A
+lane name can list several groups or users separated by commas, such as
+``Approvers, Finance, bob``; members of every listed group, every listed
+user, and members of any existing whole-name group are potential owners. A
+listed name is a group when that group has tenant members, else a tenant user
+with that username, email or service ID, else an (empty) group.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ from sqlalchemy.orm import Session
 from m8flow_core.errors import NotFoundError, ValidationError
 from m8flow_core.models.group import GroupModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
@@ -41,6 +47,7 @@ from m8flow_core.models.work_item_user import (
 from m8flow_core.services.tenant_users import (
     tenant_identifiers_for,
     user_belongs_to_tenant,
+    user_tenant_identifiers,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,12 +60,15 @@ def resolve_lane_assignment_id(
     lane_name: str,
     tenant_id: str | None = None,
 ) -> int:
-    """Return a stable identifier for a tenant-qualified lane group.
+    """Return a stable identifier for one group name, including literal commas.
 
     ``tenant_id`` is optional for compatibility with callers that only need a
     deterministic legacy identifier.  Workflow runtime paths always provide
     it so identically named lanes in different tenants cannot share a group.
     The corresponding group identifier is ``{tenant_id}:{lane_name}``.
+    To identify listed groups in a comma-separated lane, call this for each
+    individual group name. A work item's primary group is selected at runtime
+    and may also use an existing legacy group ID.
     """
     normalized_lane = lane_name.strip().lower()
     normalized_tenant = tenant_id.strip().lower() if tenant_id else None
@@ -80,6 +90,15 @@ def normalize_lane_name(lane_name: object) -> str | None:
     if not trimmed:
         return None
     return trimmed.lower()
+
+
+def lane_group_names(lane: str) -> list[str]:
+    """Split a lane name into its comma-separated group names.
+
+    Parts are trimmed; empty parts and duplicates are dropped, order is kept.
+    """
+    parts = (part.strip() for part in lane.split(","))
+    return list(dict.fromkeys(part for part in parts if part))
 
 
 # ---------------------------------------------------------------------------
@@ -183,13 +202,107 @@ def lane_group_identifier(lane: str, tenant_id: str) -> str:
     return f"{tenant_id.strip().lower()}:{lane.strip().lower()}"
 
 
+@dataclass
+class LaneGroupScope:
+    """Decide, once per operation, which groups belong to one tenant.
+
+    A group applies when its identifier is qualified with the tenant, or when
+    it is an unqualified legacy group whose members all belong to exactly
+    this one registered tenant. Registered tenants are loaded once, and the
+    members of every undecided legacy group are loaded in a single query.
+    """
+
+    session: Session
+    tenant_id: str
+    _tenants: list[set[str]] | None = None
+    _applies: dict[int, bool] = field(default_factory=dict)
+    _warned: set[int] = field(default_factory=set)
+
+    def applicable(self, groups: Iterable[GroupModel]) -> list[GroupModel]:
+        """Return the given groups that belong to the tenant, in order."""
+        groups = list(groups)
+        tenant = self.tenant_id.strip().lower()
+        legacy: list[int] = []
+        for group in groups:
+            if group.id in self._applies:
+                continue
+            identifier = normalize_lane_name(group.identifier)
+            if identifier is None:
+                self._applies[group.id] = False
+                continue
+            # Only a known tenant prefix qualifies an identifier; a lane name
+            # such as ``Billing: West`` is still an unqualified legacy name.
+            prefix, separator, _ = identifier.partition(":")
+            if separator and (prefix == tenant or prefix in self._tenant_prefixes()):
+                self._applies[group.id] = prefix == tenant
+            else:
+                legacy.append(group.id)
+        if legacy:
+            self._decide_legacy(legacy)
+        return [group for group in groups if self._applies[group.id]]
+
+    def warn_skipped(self, groups: Iterable[GroupModel], lane: str) -> None:
+        skipped = [group.id for group in groups if group.id not in self._warned]
+        if not skipped:
+            return
+        self._warned.update(skipped)
+        logger.warning(
+            "Legacy lane group(s) %s named %r are skipped for tenant %s because "
+            "their members do not all belong to this one tenant; the tenant "
+            "group %r is used instead",
+            skipped,
+            lane,
+            self.tenant_id,
+            lane_group_identifier(lane, self.tenant_id),
+        )
+
+    def _registered_tenants(self) -> list[set[str]]:
+        if self._tenants is None:
+            self._tenants = [
+                {tenant.id, tenant.slug}
+                for tenant in self.session.scalars(select(M8flowTenantModel))
+            ]
+        return self._tenants
+
+    def _tenant_prefixes(self) -> set[str]:
+        return {
+            key.strip().lower()
+            for keys in self._registered_tenants()
+            for key in keys
+            if isinstance(key, str)
+        }
+
+    def _decide_legacy(self, group_ids: list[int]) -> None:
+        members: dict[int, list[set[str]]] = {group_id: [] for group_id in group_ids}
+        rows = self.session.execute(
+            select(UserGroupAssignmentModel.group_id, UserModel)
+            .join(UserModel, UserModel.id == UserGroupAssignmentModel.user_id)
+            .where(UserGroupAssignmentModel.group_id.in_(group_ids))
+        ).all()
+        for group_id, user in rows:
+            members[group_id].append(user_tenant_identifiers(user))
+        # Shared users alone cannot establish ownership: every member must
+        # belong to the tenant, and no other registered tenant may match.
+        for group_id, identifiers in members.items():
+            matching = [
+                keys
+                for keys in self._registered_tenants()
+                if identifiers and all(ids & keys for ids in identifiers)
+            ]
+            self._applies[group_id] = (
+                len(matching) == 1 and self.tenant_id in matching[0]
+            )
+
+
 def find_or_create_lane_group(
     session: Session,
     *,
     tenant_id: str,
     lane: str,
+    create_if_missing: bool = True,
+    scope: LaneGroupScope | None = None,
 ) -> GroupModel | None:
-    """Return the tenant's group for ``lane``, creating it when missing.
+    """Return the tenant's group for ``lane``, optionally creating it.
 
     Returns ``None`` when the group stored at the computed ID belongs to a
     different tenant or lane; such a group is never used.
@@ -217,19 +330,125 @@ def find_or_create_lane_group(
         )
         return None
 
-    legacy_group = session.scalars(
+    legacy_groups = session.scalars(
         select(GroupModel)
-        .where(func.lower(func.trim(GroupModel.identifier)) == lane)
+        .where(func.lower(func.trim(GroupModel.identifier)) == lane.strip().lower())
         .order_by(GroupModel.id)
-        .limit(1)
-    ).first()
-    if legacy_group is not None:
-        return legacy_group
+    ).all()
+    if legacy_groups:
+        scope = scope or LaneGroupScope(session, tenant_id)
+        applicable = scope.applicable(legacy_groups)
+        if applicable:
+            return applicable[0]
+        scope.warn_skipped(legacy_groups, lane.strip())
+
+    if not create_if_missing:
+        return None
 
     group = GroupModel(id=group_id, name=canonical, identifier=canonical)
     session.add(group)
     session.flush()
     return group
+
+
+def lane_groups(
+    session: Session,
+    *,
+    tenant_id: str,
+    lane: str,
+    scope: LaneGroupScope | None = None,
+) -> list[GroupModel]:
+    """Return the lane's groups: listed groups, then any whole-name group.
+
+    A listed name that resolves to a tenant user rather than a group with
+    members contributes no group.
+    """
+    groups, _ = _resolve_lane(
+        session,
+        tenant_id=tenant_id,
+        lane=lane,
+        scope=scope or LaneGroupScope(session, tenant_id),
+        resolver=_OwnerResolver(
+            session=session,
+            tenant_id=tenant_id,
+            tenant_identifiers=tenant_identifiers_for(session, tenant_id),
+        ),
+        warn_unmatched=False,
+    )
+    return groups
+
+
+def _resolve_lane(
+    session: Session,
+    *,
+    tenant_id: str,
+    lane: str,
+    scope: LaneGroupScope,
+    resolver: _OwnerResolver,
+    warn_unmatched: bool,
+) -> tuple[list[GroupModel], list[UserModel]]:
+    """Resolve each listed name to a group or to tenant users.
+
+    A group with tenant members wins. Otherwise a tenant user with that
+    username, email or service ID is a named user. Otherwise the name keeps
+    its (possibly new, empty) group so members who join later are found.
+    """
+    groups: list[GroupModel] = []
+    users: dict[int, UserModel] = {}
+    for name in lane_group_names(lane):
+        group = find_or_create_lane_group(
+            session,
+            tenant_id=tenant_id,
+            lane=name,
+            create_if_missing=False,
+            scope=scope,
+        )
+        if group is None or not _tenant_group_members(
+            session, group=group, tenant_identifiers=resolver.tenant_identifiers
+        ):
+            matched = resolver.users_for(name)
+            if matched:
+                users.update((user.id, user) for user in matched)
+                continue
+            if warn_unmatched:
+                logger.warning(
+                    "Lane %r lists %r, which matches no group member or user in "
+                    "tenant %s",
+                    lane,
+                    name,
+                    tenant_id,
+                )
+            if group is None:
+                group = find_or_create_lane_group(
+                    session, tenant_id=tenant_id, lane=name, scope=scope
+                )
+        if group is not None and group not in groups:
+            groups.append(group)
+    if "," in lane:
+        whole = find_or_create_lane_group(
+            session,
+            tenant_id=tenant_id,
+            lane=lane,
+            create_if_missing=False,
+            scope=scope,
+        )
+        if whole is not None and whole not in groups:
+            groups.append(whole)
+    return groups, list(users.values())
+
+
+def _group_members(session: Session, group: GroupModel) -> list[UserModel]:
+    return list(
+        session.scalars(
+            select(UserModel)
+            .join(
+                UserGroupAssignmentModel,
+                UserGroupAssignmentModel.user_id == UserModel.id,
+            )
+            .where(UserGroupAssignmentModel.group_id == group.id)
+            .order_by(UserModel.id)
+        ).all()
+    )
 
 
 def _tenant_group_members(
@@ -238,17 +457,10 @@ def _tenant_group_members(
     group: GroupModel,
     tenant_identifiers: set[str],
 ) -> list[UserModel]:
-    members = session.scalars(
-        select(UserModel)
-        .join(
-            UserGroupAssignmentModel,
-            UserGroupAssignmentModel.user_id == UserModel.id,
-        )
-        .where(UserGroupAssignmentModel.group_id == group.id)
-        .order_by(UserModel.id)
-    ).all()
     return [
-        user for user in members if user_belongs_to_tenant(user, tenant_identifiers)
+        user
+        for user in _group_members(session, group)
+        if user_belongs_to_tenant(user, tenant_identifiers)
     ]
 
 
@@ -357,9 +569,21 @@ def assign_work_item_potential_owners(
         for user in resolver.lane_owners(lane, identifiers.get(lane, [])):
             owners[user.id] = WorkItemUserAddedBy.lane_owner
 
-        group = find_or_create_lane_group(session, tenant_id=tenant_id, lane=lane)
-        if group is not None:
-            work_item.lane_assignment_id = group.id
+        # Users named in the lane itself, such as ``bob`` in ``Approvers, bob``,
+        # are named owners of this task in the same way.
+        groups, lane_users = _resolve_lane(
+            session,
+            tenant_id=tenant_id,
+            lane=str(lane_name).strip(),
+            scope=LaneGroupScope(session, tenant_id),
+            resolver=resolver,
+            warn_unmatched=True,
+        )
+        for user in lane_users:
+            owners.setdefault(user.id, WorkItemUserAddedBy.lane_owner)
+        if groups:
+            work_item.lane_assignment_id = groups[0].id
+        for group in groups:
             for member in _tenant_group_members(
                 session,
                 group=group,

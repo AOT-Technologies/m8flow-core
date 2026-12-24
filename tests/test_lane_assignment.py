@@ -8,9 +8,10 @@ from __future__ import annotations
 import logging
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
@@ -21,8 +22,13 @@ from m8flow_core.models.user import UserModel
 from m8flow_core.models.user_group_assignment import UserGroupAssignmentModel
 from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.models.work_item_user import WorkItemUserAddedBy, WorkItemUserModel
+from m8flow_core.services import tasks as task_services
 from m8flow_core.services.authorization import ROLE_ADMIN, ROLE_USER, ensure_v1_role
-from m8flow_core.services.lane_assignment import lane_group_identifier
+from m8flow_core.services.lane_assignment import (
+    LaneGroupScope,
+    lane_group_identifier,
+    lane_group_names,
+)
 
 TENANT_A = "tenant-lanes-a"
 TENANT_B = "tenant-lanes-b"
@@ -533,8 +539,8 @@ def test_unknown_and_foreign_owners_are_skipped_with_warning(
 # -- Scenarios 11 and 12: tenant boundaries -----------------------------------
 
 
-def test_legacy_unqualified_group_only_assigns_tenant_members(
-    session: Session,
+def test_legacy_unqualified_group_with_mixed_tenant_members_is_not_reused(
+    session: Session, caplog: pytest.LogCaptureFixture
 ) -> None:
     alice = _user(session, "alice", admin=True)
     anna = _user(session, "anna")
@@ -544,11 +550,74 @@ def test_legacy_unqualified_group_only_assigns_tenant_members(
     session.flush()
     _join(session, legacy, anna, bert)
 
-    work_item = _run(session, _bpmn("Finance"), None, alice)
+    with caplog.at_level(
+        logging.WARNING, logger="m8flow_core.services.lane_assignment"
+    ):
+        work_item = _run(session, _bpmn("Finance"), None, alice)
 
-    assert _owners(session, work_item) == {("anna", "lane_assignment")}
-    assert work_item.lane_assignment_id == legacy.id
+    assert _owners(session, work_item) == set()
+    assert work_item.lane_assignment_id == api.resolve_lane_assignment_id(
+        "Finance", TENANT_A
+    )
     assert legacy.identifier == " Finance "
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        f"[{legacy.id}]" in message and "skipped" in message for message in messages
+    )
+
+
+@pytest.mark.parametrize("group_name", ["Approvers", "Finance", "Approvers, Finance"])
+@pytest.mark.parametrize("has_exclusive_member", [False, True])
+def test_legacy_comma_lane_group_cannot_leak_shared_user_across_tenants(
+    session: Session, group_name: str, has_exclusive_member: bool
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    bea = _user(session, "bea", tenant_id=TENANT_B, admin=True)
+    shared = _user(session, "shared", tenant_id=TENANT_B)
+    shared.external_org_id = TENANT_A
+    ensure_v1_role(
+        session, tenant_id=TENANT_A, role_name=ROLE_USER, user_ids=[shared.id]
+    )
+    legacy = GroupModel(name=group_name, identifier=group_name)
+    session.add(legacy)
+    session.flush()
+    _join(session, legacy, shared)
+    if has_exclusive_member:
+        _join(session, legacy, bea)
+
+    lane = "Approvers, Finance"
+    item_a = _run(session, _bpmn(lane), None, alice)
+    assert _owners(session, item_a) == set()
+    assert item_a.lane_assignment_id == api.resolve_lane_assignment_id(
+        "Approvers", TENANT_A
+    )
+
+    # Previously persisted tasks can still reference an unqualified group.
+    item_a.lane_assignment_id = legacy.id
+    session.flush()
+    assert (
+        api.assign_pending_tasks_for_user(
+            session, tenant_id=TENANT_A, user_id=shared.id
+        )
+        == []
+    )
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.ReassignTaskCommand(TENANT_A, item_a.id, alice.id, shared.id)
+        )
+    assert _owners(session, item_a) == set()
+    assert item_a.actual_owner_id is None
+
+    definition_b = _import(
+        session,
+        bea,
+        _bpmn(lane),
+        properties_json=None,
+        tenant_id=TENANT_B,
+    )
+    item_b = _start(session, definition_b, bea, tenant_id=TENANT_B)
+    expected = {("shared", "lane_assignment"), ("bea", "lane_assignment")}
+    assert _owners(session, item_b) == (expected if has_exclusive_member else set())
 
 
 def test_same_lane_in_two_tenants_uses_separate_groups(session: Session) -> None:
@@ -862,6 +931,413 @@ def test_assign_pending_tasks_for_user_fills_empty_lane(session: Session) -> Non
         api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=bert.id)
     with pytest.raises(api.NotFoundError):
         api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=99999)
+
+
+# -- Lanes that list several groups --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("lane", "expected"),
+    [
+        ("approvers", ["approvers"]),
+        ("approvers, finance", ["approvers", "finance"]),
+        (" approvers ,finance,, approvers ", ["approvers", "finance"]),
+        (",", []),
+    ],
+)
+def test_lane_group_names_splits_on_commas(lane: str, expected: list[str]) -> None:
+    assert lane_group_names(lane) == expected
+
+
+@pytest.mark.parametrize("lane", ["Approvers, Finance", " approvers ,FINANCE,"])
+def test_lane_listing_several_groups_assigns_members_of_each(
+    session: Session, lane: str
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    ann = _user(session, "ann")
+    fred = _user(session, "fred")
+    _user(session, "olga")
+    approvers = _lane_group(session, "Approvers")
+    _join(session, approvers, ann)
+    _join(session, _lane_group(session, "Finance"), fred)
+
+    work_item = _run(session, _bpmn(lane), None, alice)
+
+    assert _owners(session, work_item) == {
+        ("ann", "lane_assignment"),
+        ("fred", "lane_assignment"),
+    }
+    assert work_item.lane_assignment_id == approvers.id
+    assert (
+        session.get(GroupModel, api.resolve_lane_assignment_id(lane, TENANT_A)) is None
+    )
+
+
+def test_named_comma_lane_owner_owns_only_this_task(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    owner = _user(session, "owner", admin=True)
+    other = _user(session, "other", admin=True)
+    lane = "Approvers, Finance"
+    item = _run(
+        session,
+        _bpmn(lane, script='lane_owners = {"Approvers, Finance": ["other"]}'),
+        {"lane_owners": {lane: ["owner"]}},
+        alice,
+    )
+
+    # The script's mapping replaces the definition's, and no one joins a group.
+    assert _owners(session, item) == {("other", "lane_owner")}
+    for group in (lane, "Approvers", "Finance"):
+        assert _group_member_ids(session, group) == set()
+    assert item.lane_assignment_id == api.resolve_lane_assignment_id(
+        "Approvers", TENANT_A
+    )
+
+    # Reassigning to the named owner needs no cross-group grant; to the
+    # definition's owner, who is no longer named, it does.
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.ReassignTaskCommand(TENANT_A, item.id, alice.id, owner.id)
+        )
+    api.execute_command(
+        session, api.ReassignTaskCommand(TENANT_A, item.id, alice.id, other.id)
+    )
+    assert item.actual_owner_id == other.id
+
+
+def test_existing_whole_comma_group_members_are_assigned(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    kim = _user(session, "kim")
+    _join(session, _lane_group(session, "Legal, Risk"), kim)
+
+    item = _run(session, _bpmn("Legal, Risk"), None, alice)
+
+    assert _owners(session, item) == {("kim", "lane_assignment")}
+    assert item.lane_assignment_id == api.resolve_lane_assignment_id("Legal", TENANT_A)
+
+
+@pytest.mark.parametrize("group_name", ["Approvers", "Finance", "Approvers, Finance"])
+@pytest.mark.parametrize("runtime_lane", [False, True])
+def test_late_joiner_of_any_listed_group_is_assigned(
+    session: Session,
+    group_name: str,
+    runtime_lane: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    kim = _user(session, "kim")
+    work_item = _run(session, _bpmn("Approvers, Finance"), None, alice)
+    unrelated = _run(
+        session, _bpmn("Legal", process_id="Process_unrelated"), None, alice
+    )
+    unrelated_comma = _run(
+        session, _bpmn("Legal, Risk", process_id="Process_unrelated_comma"), None, alice
+    )
+    assert _owners(session, work_item) == set()
+    if runtime_lane:
+        task = work_item.task_model
+        assert task is not None
+        task.properties_json = {
+            key: value for key, value in task.properties_json.items() if key != "lane"
+        }
+        task.runtime_info = {**(task.runtime_info or {}), "lane": "Approvers, Finance"}
+        session.flush()
+
+    _join(session, _lane_group(session, group_name), kim)
+    checked_items: list[int] = []
+    original_lane_group_ids = task_services._lane_group_ids
+
+    def record_group_lookup(
+        session: Session,
+        item: WorkItemModel,
+        groups_by_lane: dict[str, set[int]] | None = None,
+        scope: LaneGroupScope | None = None,
+    ) -> set[int]:
+        checked_items.append(item.id)
+        return original_lane_group_ids(session, item, groups_by_lane, scope)
+
+    monkeypatch.setattr(task_services, "_lane_group_ids", record_group_lookup)
+    assigned = api.assign_pending_tasks_for_user(
+        session, tenant_id=TENANT_A, user_id=kim.id
+    )
+
+    assert [item.id for item in assigned] == [work_item.id]
+    assert _owners(session, work_item) == {("kim", "lane_assignment")}
+    assert _owners(session, unrelated) == set()
+    assert _owners(session, unrelated_comma) == set()
+    assert unrelated.id not in checked_items
+    assert (
+        api.assign_pending_tasks_for_user(session, tenant_id=TENANT_A, user_id=kim.id)
+        == []
+    )
+
+
+def test_pending_assignment_reuses_group_lookups_for_identical_lanes(
+    session: Session,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    kim = _user(session, "kim")
+    definition = _import(
+        session, alice, _bpmn("Approvers, Finance"), properties_json=None
+    )
+    first_items = [_start(session, definition, alice) for _ in range(2)]
+    finance = _lane_group(session, "Finance")
+    _join(session, finance, kim)
+
+    def reconcile(items: list[WorkItemModel]) -> int:
+        selects: list[str] = []
+
+        def track_selects(conn, cursor, statement, parameters, context, many):
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement)
+
+        connection = session.connection()
+        event.listen(connection, "before_cursor_execute", track_selects)
+        try:
+            assigned = api.assign_pending_tasks_for_user(
+                session, tenant_id=TENANT_A, user_id=kim.id
+            )
+        finally:
+            event.remove(connection, "before_cursor_execute", track_selects)
+        assert [item.id for item in assigned] == [item.id for item in items]
+        return len(selects)
+
+    first_count = reconcile(first_items)
+    _leave(session, finance, kim)
+    more_items = [_start(session, definition, alice) for _ in range(12)]
+    _join(session, finance, kim)
+
+    assert reconcile(more_items) == first_count
+
+
+def test_reassign_within_any_listed_group_needs_no_cross_group_grant(
+    session: Session,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    fred = _user(session, "fred")
+    olga = _user(session, "olga")
+    ensure_v1_role(
+        session, tenant_id=TENANT_A, role_name=ROLE_USER, user_ids=[fred.id, olga.id]
+    )
+    _join(session, _lane_group(session, "Finance"), fred)
+    work_item = _run(session, _bpmn("Approvers, Finance"), None, alice)
+
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session,
+            api.ReassignTaskCommand(TENANT_A, work_item.id, alice.id, olga.id),
+        )
+    api.execute_command(
+        session, api.ReassignTaskCommand(TENANT_A, work_item.id, alice.id, fred.id)
+    )
+    assert work_item.actual_owner_id == fred.id
+
+
+# -- Users and legacy names in lane names ---------------------------------------
+
+
+def test_lane_name_can_list_a_user(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    ann = _user(session, "ann")
+    bob = _user(session, "bob")
+    olga = _user(session, "olga")
+    ensure_v1_role(
+        session, tenant_id=TENANT_A, role_name=ROLE_USER, user_ids=[bob.id, olga.id]
+    )
+    approvers = _lane_group(session, "Approvers")
+    _join(session, approvers, ann)
+
+    item = _run(session, _bpmn("Approvers, bob"), None, alice)
+
+    assert _owners(session, item) == {
+        ("ann", "lane_assignment"),
+        ("bob", "lane_owner"),
+    }
+    assert item.lane_assignment_id == approvers.id
+    assert (
+        session.get(GroupModel, api.resolve_lane_assignment_id("bob", TENANT_A)) is None
+    )
+    # Like lane_owners, a user named in the lane joins no group.
+    assert _group_member_ids(session, "Approvers, bob") == set()
+    assert _group_member_ids(session, "Approvers") == {ann.id}
+
+    with pytest.raises(api.AuthorizationError):
+        api.execute_command(
+            session, api.ReassignTaskCommand(TENANT_A, item.id, alice.id, olga.id)
+        )
+    api.execute_command(
+        session, api.ReassignTaskCommand(TENANT_A, item.id, alice.id, bob.id)
+    )
+    assert item.actual_owner_id == bob.id
+
+
+def test_single_lane_naming_a_user_assigns_that_user(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    _user(session, "bob", email="bob@example.com")
+    # An empty group left by an earlier run does not hide the user.
+    _lane_group(session, "bob@example.com")
+
+    definition = _import(session, alice, _bpmn("bob@example.com"), properties_json=None)
+    first = _start(session, definition, alice)
+    second = _start(session, definition, alice)
+
+    assert {name for name, _ in _owners(session, first)} == {"bob"}
+    assert {name for name, _ in _owners(session, second)} == {"bob"}
+
+
+def test_group_with_members_wins_over_user_with_the_same_name(
+    session: Session,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    _user(session, "finance")
+    fred = _user(session, "fred")
+    _join(session, _lane_group(session, "Finance"), fred)
+
+    item = _run(session, _bpmn("Approvers, Finance"), None, alice)
+
+    assert _owners(session, item) == {("fred", "lane_assignment")}
+
+
+def test_lane_name_matching_no_group_or_user_is_logged(
+    session: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    ann = _user(session, "ann")
+    _join(session, _lane_group(session, "Approvers"), ann)
+
+    with caplog.at_level(
+        logging.WARNING, logger="m8flow_core.services.lane_assignment"
+    ):
+        item = _run(session, _bpmn("Approvers, ghost"), None, alice)
+
+    assert _owners(session, item) == {("ann", "lane_assignment")}
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("'ghost'" in message and "no group" in message for message in messages)
+    assert not any("'Approvers'" in message for message in messages)
+
+
+def test_colon_lane_name_reuses_its_legacy_group(session: Session) -> None:
+    alice = _user(session, "alice", admin=True)
+    bill = _user(session, "bill")
+    legacy = GroupModel(name="Billing: West", identifier="Billing: West")
+    session.add(legacy)
+    session.flush()
+    _join(session, legacy, bill)
+
+    item = _run(session, _bpmn("Billing: West"), None, alice)
+
+    assert _owners(session, item) == {("bill", "lane_assignment")}
+    assert item.lane_assignment_id == legacy.id
+
+
+def test_tenant_qualified_group_of_another_tenant_is_not_reused(
+    session: Session,
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    bert = _user(session, "bert", tenant_id=TENANT_B)
+    other = _lane_group(session, "Finance", TENANT_B)
+    _join(session, other, bert)
+
+    item = _run(session, _bpmn(f"{TENANT_B}:Finance"), None, alice)
+
+    assert _owners(session, item) == set()
+    assert item.lane_assignment_id != other.id
+
+
+def test_legacy_group_checks_use_a_fixed_number_of_queries(session: Session) -> None:
+    _user(session, "alice", admin=True)
+    kim = _user(session, "kim")
+
+    def count_selects() -> int:
+        selects: list[str] = []
+
+        def track(conn, cursor, statement, parameters, context, many):
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement)
+
+        connection = session.connection()
+        event.listen(connection, "before_cursor_execute", track)
+        try:
+            api.assign_pending_tasks_for_user(
+                session, tenant_id=TENANT_A, user_id=kim.id
+            )
+        finally:
+            event.remove(connection, "before_cursor_execute", track)
+        return len(selects)
+
+    def add_legacy_group(name: str) -> None:
+        group = GroupModel(name=name, identifier=name)
+        session.add(group)
+        session.flush()
+        _join(session, group, kim)
+
+    add_legacy_group("Legacy 0")
+    one_group = count_selects()
+    for index in range(1, 4):
+        add_legacy_group(f"Legacy {index}")
+
+    assert count_selects() == one_group
+
+
+def test_sample_multi_group_lanes_workflow(
+    session: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    alice = _user(session, "alice", admin=True)
+    ann = _user(session, "ann")
+    fred = _user(session, "fred")
+    _user(session, "bob")
+    lena = _user(session, "lena")
+    leo = _user(session, "leo")
+    bill = _user(session, "bill")
+    _join(session, _lane_group(session, "Approvers"), ann)
+    _join(session, _lane_group(session, "Finance"), fred)
+    _join(session, _lane_group(session, "Legal, Risk"), lena)
+    _join(session, _lane_group(session, "Legal"), leo)
+    billing = GroupModel(name="Billing: West", identifier="Billing: West")
+    session.add(billing)
+    session.flush()
+    _join(session, billing, bill)
+    source = (Path(__file__).parent / "fixtures" / "multi_group_lanes.bpmn").read_text(
+        encoding="utf-8"
+    )
+    definition = _import(
+        session,
+        alice,
+        source,
+        properties_json=None,
+        bpmn_identifier="multi_group_lanes",
+    )
+
+    with caplog.at_level(
+        logging.WARNING, logger="m8flow_core.services.lane_assignment"
+    ):
+        process_instance = api.execute_command(
+            session,
+            api.InitializeProcessInstanceFromDefinitionCommand(
+                tenant_id=TENANT_A,
+                bpmn_process_definition_id=definition.id,
+                process_initiator_id=alice.id,
+                started_at=datetime.fromtimestamp(20, UTC),
+            ),
+        )
+
+    owners = {
+        item.lane_name: _owners(session, item)
+        for item in process_instance.work_items
+        if not item.completed
+    }
+    assert owners == {
+        "Approvers, Finance": {
+            ("ann", "lane_assignment"),
+            ("fred", "lane_assignment"),
+        },
+        "Approvers, bob": {("ann", "lane_assignment"), ("bob", "lane_owner")},
+        "Legal, Risk": {("leo", "lane_assignment"), ("lena", "lane_assignment")},
+        "Billing: West": {("bill", "lane_assignment")},
+        "Approvers, ghost": {("ann", "lane_assignment")},
+    }
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("'ghost'" in message for message in messages)
 
 
 # -- Scenario 17: re-materialization ------------------------------------------

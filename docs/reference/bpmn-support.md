@@ -133,6 +133,30 @@ claim it, depend on the task's lane. Lane names are compared after trimming
 outer whitespace, ignoring case. A lane element with no `name`, or a name that
 is empty or only whitespace, counts as no lane.
 
+A lane name can list several groups or users separated by commas, for
+example `Approvers, Finance, bob`. Each part is trimmed and compared ignoring
+case; empty parts and repeats are dropped. Each part resolves in this order:
+
+1. a group with that name that has members in the tenant;
+2. otherwise, tenant users whose username, email or service ID is that name
+   (an email's local part also matches a username, as for `lane_owners`);
+3. otherwise, the group with that name, created empty when missing so that
+   members who join later still get the task. A warning is logged naming the
+   lane and the part that matched no group member or user.
+
+The task goes to the members of every resolved group, every resolved user,
+and any existing group with the whole lane name. `lane_owners` and
+`initiator_lanes` still match the whole lane name.
+
+Groups are scoped to the task's tenant. A group identifier is
+tenant-qualified when the part before its first `:` is a tenant ID or slug;
+any other identifier, such as `Billing: West`, is an unqualified legacy name.
+A legacy unqualified group is eligible only when it has members and exactly
+one registered tenant contains all of them; a skipped legacy group is logged
+as a warning and the tenant-qualified group is used instead. Sync directory
+memberships to tenant-qualified groups when legacy membership cannot
+establish a unique tenant.
+
 1. **No lane.** The user who started the instance is the only potential
    owner, labelled `process_initiator`.
 2. **Initiator lane.** A lane listed in
@@ -140,7 +164,8 @@ is empty or only whitespace, counts as no lane.
    only, labelled `process_initiator`. `lane_owners` and the lane group are not
    consulted. A lane is never an initiator lane because of its name.
 3. **Named lane owners.** For any other lane, the users listed for it in
-   `lane_owners` are potential owners, labelled `lane_owner`. The mapping
+   `lane_owners`, and the users named in the lane itself, are potential
+   owners, labelled `lane_owner`. The mapping
    comes from `properties_json["lane_owners"]`, unless the task's data has a
    `lane_owners` mapping (for example, set by an earlier script task), which
    replaces all of it: a lane that mapping leaves out has no named owners.
@@ -148,16 +173,19 @@ is empty or only whitespace, counts as no lane.
    metadata is ignored, so people can't choose who works on later tasks.
    Identifiers that match no user in the tenant are skipped with a logged
    warning.
-4. **Named owners don't join the lane group.** Being named makes a user an
-   owner of that task only, not of other tasks in the lane. A script's
-   `lane_owners` stays in the process data, so later tasks of the same
-   instance use it too. To go back to the definition's owners, set
-   `lane_owners = None` in a later script. Setting `lane_owners = {}` instead
-   removes every named owner, including the definition's, so later tasks go to
-   the lane group only.
-5. **Lane group members.** Each tenant has one group per lane. Every other
-   tenant member of the lane group is a potential owner, labelled
-   `lane_assignment`.
+4. **Named owners don't join the lane group.** Being named, in `lane_owners`
+   or in the lane name, makes a user an owner of that task only, not of other
+   tasks in the lane. Reassigning to a named owner, or takeover by one, needs
+   no cross-group permission. A script's `lane_owners` stays in the process
+   data, so later tasks of the same instance use it too. To go back to the
+   definition's owners, set `lane_owners = None` in a later script. Setting
+   `lane_owners = {}` instead removes every named owner from `lane_owners`,
+   including the definition's, so later tasks go to the lane's groups and the
+   users named in the lane only.
+5. **Lane group members.** Every other tenant member of the lane's groups is
+   a potential owner, labelled `lane_assignment`. The work item's
+   `lane_assignment_id` is the first available listed group, or the existing
+   whole-name group when no listed group is available.
 6. **One row per user.** A user appears once per work item. A named owner who
    is also a group member is labelled `lane_owner`.
 7. **No owners.** A work item with no potential owners waits as `READY` until
