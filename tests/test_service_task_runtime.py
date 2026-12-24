@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import event, select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from m8flow_core import api
@@ -1818,15 +1818,13 @@ def test_concurrent_manual_retries_are_serialized_and_limited(
         try:
             with api.service_task_registry_scope(registry):
                 try:
-                    result = api.execute_command(
+                    result = api.retry_failed_task(
                         worker_session,
-                        api.RetryFailedTaskCommand(
-                            tenant_id=tenant.id,
-                            process_instance_id=process_instance.id,
-                            task_run_id=str(failed_task.id),
-                            user_id=user.id,
-                            commit_attempt=commit_attempt,
-                        ),
+                        tenant_id=tenant.id,
+                        process_instance_id=process_instance.id,
+                        task_run_id=str(failed_task.id),
+                        user_id=user.id,
+                        commit_attempt=commit_attempt,
                     )
                     worker_session.commit()
                     return str(result.status)
@@ -1859,6 +1857,33 @@ def test_concurrent_manual_retries_are_serialized_and_limited(
     assert second_result == api.TaskRetryLimitExceededError.__name__
     assert maximum_active_calls == 1
     assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("session_factory_begin", [False, True])
+def test_commit_attempt_rejects_managed_transaction_context_before_committing(
+    engine, session_factory_begin: bool
+) -> None:
+    from m8flow_core.db import build_session_factory
+
+    def assert_rejected(managed_session: Session) -> None:
+        with pytest.raises(api.ValidationError, match="transaction context manager"):
+            api.retry_failed_task(
+                managed_session,
+                tenant_id="retry-context-manager-test",
+                process_instance_id=1,
+                task_run_id="00000000-0000-0000-0000-000000000001",
+                user_id=1,
+                commit_attempt=True,
+            )
+        assert managed_session.execute(text("SELECT 1")).scalar_one() == 1
+
+    if session_factory_begin:
+        with build_session_factory(engine).begin() as managed_session:
+            assert_rejected(managed_session)
+    else:
+        with Session(bind=engine) as managed_session:
+            with managed_session.begin():
+                assert_rejected(managed_session)
 
 
 @pytest.mark.parametrize(("retry_limit", "allowed_attempts"), [("0", 0), (None, 3)])
@@ -2409,6 +2434,59 @@ def test_failed_script_task_retry_can_succeed_and_advance_process(
         process_instance_id=process_instance.id,
         user_id=user.id,
     )
+
+    from m8flow_core.services import task_retries
+
+    original_lock_process_instance = task_retries._lock_process_instance
+    lock_calls = 0
+
+    def fail_second_instance_lock(*args: Any, **kwargs: Any):
+        nonlocal lock_calls
+        lock_calls += 1
+        if lock_calls == 2:
+            raise OperationalError(
+                "UPDATE process_instance", {}, RuntimeError("lock timeout")
+            )
+        return original_lock_process_instance(*args, **kwargs)
+
+    monkeypatch.setattr(
+        task_retries, "_lock_process_instance", fail_second_instance_lock
+    )
+    with pytest.raises(OperationalError, match="lock timeout"):
+        api.execute_command(
+            session,
+            api.RetryFailedTaskCommand(
+                tenant_id=tenant.id,
+                process_instance_id=process_instance.id,
+                task_run_id=str(failed_task.id),
+                user_id=user.id,
+                commit_attempt=True,
+            ),
+        )
+    assert calls == 1
+    assert (
+        session.scalar(
+            select(TaskRetryAttemptModel.id).where(
+                TaskRetryAttemptModel.m8f_tenant_id == tenant.id,
+                TaskRetryAttemptModel.process_instance_id == process_instance.id,
+            )
+        )
+        is None
+    )
+    events_before_retry = api.execute_query(
+        session,
+        api.GetProcessInstanceEventsQuery(
+            tenant_id=tenant.id, process_instance_id=process_instance.id
+        ),
+    )
+    assert not any(
+        event.event_type == api.ProcessLifecycleEventType.process_instance_retried.value
+        for event in events_before_retry
+    )
+    monkeypatch.setattr(
+        task_retries, "_lock_process_instance", original_lock_process_instance
+    )
+
     retried = api.execute_command(
         session,
         api.RetryFailedTaskCommand(

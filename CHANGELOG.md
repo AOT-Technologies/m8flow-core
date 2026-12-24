@@ -50,7 +50,9 @@ and what each version part means.
   `retry_failed_task`. It commits the attempt and its lifecycle event before the
   task runs, so a rollback or crash after an external call cannot restore the
   used retry allowance. The default still leaves every write in the caller's
-  transaction.
+  transaction. The option rejects SQLAlchemy transaction context-manager
+  blocks before committing, so callers do not leave a closed managed
+  transaction with a stranded attempt.
 
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process

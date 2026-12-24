@@ -684,6 +684,9 @@ Spiff task-run UUID from the matching `task_failed` process event as
 `task_run_id`; a BPMN task ID alone is ambiguous for loop and multi-instance
 executions.
 
+`RetryFailedTaskCommand` and the `api.retry_failed_task` wrapper accept the
+following fields:
+
 | Field | Type | Required |
 |---|---|---|
 | `tenant_id` | `str` | Yes |
@@ -714,6 +717,9 @@ consume allowance and record `process_instance_retried` even if the runtime
 restore or task execution fails. A missing, malformed, unsupported, or
 task-mismatched checkpoint is rejected before an attempt is reserved. The
 caller owns the transaction and must commit to retain attempt history.
+If the post-commit lock or eligibility recheck fails before the reserved
+attempt runner is entered, core removes the attempt and its event; this does
+not consume the retry allowance.
 
 Set `commit_attempt=True` when the task can call an external system. The command
 then commits the attempt and its `process_instance_retried` event before the task
@@ -722,14 +728,20 @@ the only command option that commits the caller's `Session`:
 
 - Any other pending work in that session is committed with the attempt.
 - The retry result stays in the caller's transaction, which must still commit.
-- If the command raises an unexpected error after that commit, it rolls back the
-  session, commits the attempt as `failed`, and raises the original error. If the
-  process stops, or the caller rolls back a returned result, the attempt stays
-  `running` and still counts against the limit.
+- If the command raises an unexpected error after the attempt runner starts, it
+  rolls back the session, commits the attempt as `failed`, and raises the
+  original error. An error during the lock or eligibility recheck before the
+  runner starts removes the attempt and event. If the process stops, or the
+  caller rolls back a returned result, the attempt stays `running` and still
+  counts against the limit.
 - If the instance changes before the task starts, so that the retry is no longer
   allowed, the attempt and event are removed and the typed rejection is raised.
 - A `Connection`, a `Session` bound to one, or a session inside a savepoint
   raises `ValidationError`, because core cannot commit durably there.
+- A session inside `with session.begin():` or `with session_factory.begin():`
+  also raises `ValidationError`. Core must commit the reservation itself before
+  running the task, and SQLAlchemy prohibits further session work after a
+  commit inside those blocks.
 
 Hosts that display retry availability should use `GetTaskRetryAvailabilityQuery`.
 It checks the current workflow snapshot, including whether exactly one task run

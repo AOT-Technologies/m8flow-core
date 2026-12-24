@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -15,7 +16,7 @@ from uuid import UUID
 
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -41,7 +42,10 @@ from m8flow_core.models.process_instance import (
     ProcessInstanceModel,
     ProcessInstanceStatus,
 )
-from m8flow_core.models.process_instance_event import ProcessLifecycleEventType
+from m8flow_core.models.process_instance_event import (
+    ProcessInstanceEventModel,
+    ProcessLifecycleEventType,
+)
 from m8flow_core.models.task import TaskModel
 from m8flow_core.models.task_retry_attempt import TaskRetryAttemptModel
 from m8flow_core.services.authorization import (
@@ -62,6 +66,8 @@ from m8flow_core.services.process_instances import (
 )
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_engine import _restore_workflow
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,6 +508,8 @@ def retry_failed_task(
 
     session.commit()
     attempt_id = attempt.id
+    event_id = event.id
+    attempt_execution_started = False
     try:
         # The commit released the instance lock, so another command may have
         # changed the instance. Check again before anything runs.
@@ -517,6 +525,7 @@ def retry_failed_task(
             task_run_id=task_run_id,
             reserved_attempt_number=attempt.attempt_number,
         )
+        attempt_execution_started = True
         return _run_reserved_attempt(
             session,
             process_instance=process_instance,
@@ -527,28 +536,41 @@ def retry_failed_task(
         )
     except _RetryNotAvailableError as unavailable:
         # Nothing ran, so withdraw the attempt and its event.
-        session.delete(attempt)
-        session.delete(event)
-        session.commit()
-        raise unavailable.error from None
-    except Exception as exc:
-        _commit_failed_attempt(
+        _withdraw_attempt_before_task_execution(
             session,
             tenant_id=tenant_id,
             attempt_id=attempt_id,
-            failure=exc,
-            finished_at=timestamp,
+            event_id=event_id,
         )
+        raise unavailable.error from None
+    except Exception as exc:
+        if attempt_execution_started:
+            _commit_failed_attempt(
+                session,
+                tenant_id=tenant_id,
+                attempt_id=attempt_id,
+                failure=exc,
+                finished_at=timestamp,
+            )
+        else:
+            _withdraw_attempt_before_task_execution(
+                session,
+                tenant_id=tenant_id,
+                attempt_id=attempt_id,
+                event_id=event_id,
+            )
         raise
 
 
 def _require_committable_session(session: Session) -> None:
-    if session.in_nested_transaction() or isinstance(
-        session.get_bind(ProcessInstanceModel), Connection
+    if (
+        session.in_nested_transaction()
+        or isinstance(session.get_bind(ProcessInstanceModel), Connection)
+        or getattr(session, "_trans_context_manager", None) is not None
     ):
         raise ValidationError(
             "commit_attempt requires a Session that is bound to an Engine and is "
-            "not inside a savepoint"
+            "not inside a savepoint or transaction context manager"
         )
 
 
@@ -604,6 +626,30 @@ def _commit_failed_attempt(
     except SQLAlchemyError:
         # The caller needs the original error. The attempt stays counted.
         session.rollback()
+
+
+def _withdraw_attempt_before_task_execution(
+    session: Session, *, tenant_id: str, attempt_id: int, event_id: int
+) -> None:
+    """Remove a committed reservation when task execution never began."""
+    session.rollback()
+    try:
+        session.execute(
+            delete(ProcessInstanceEventModel).where(
+                ProcessInstanceEventModel.m8f_tenant_id == tenant_id,
+                ProcessInstanceEventModel.id == event_id,
+            )
+        )
+        session.execute(
+            delete(TaskRetryAttemptModel).where(
+                TaskRetryAttemptModel.m8f_tenant_id == tenant_id,
+                TaskRetryAttemptModel.id == attempt_id,
+            )
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+        logger.exception("Could not withdraw a task retry attempt that did not start")
 
 
 def _run_reserved_attempt(

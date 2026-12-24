@@ -89,8 +89,10 @@ process use the retry limits from that process's BPMN; task IDs in parent and
 child processes have independent limits. Rejected requests do not consume an
 attempt. A missing, malformed, unsupported, or task-mismatched checkpoint is
 rejected before reservation. Once core accepts a request, it reserves an
-attempt before the runtime restore and task execution, including when that
-work fails before the task is re-run.
+attempt before the runtime restore and task execution. If a lock or eligibility
+recheck fails before the reserved attempt runner is entered, core withdraws the
+attempt and its event without consuming the allowance. Once the runner starts,
+restore and execution failures consume the attempt.
 Each accepted attempt also records the `process_instance_retried` lifecycle
 event; a failed retry is followed by the task and process failure events.
 
@@ -129,8 +131,10 @@ session.commit()
 
 This also commits any other pending work in the session, so dispatch the command
 before unrelated changes. Commit the returned result as usual. Use a `Session`
-that is bound to an engine and is not inside a savepoint; core raises
-`ValidationError` otherwise. If you set transaction-local database settings, such
+that is bound to an engine, not inside a savepoint, and not inside a
+`with session.begin()` or `with session_factory.begin()` block; core raises
+`ValidationError` otherwise. Those context managers cannot continue after core
+commits the reservation. If you set transaction-local database settings, such
 as a row-level security tenant, apply them in an `after_begin` listener so they
 are set again after the commit.
 
