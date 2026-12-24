@@ -172,8 +172,9 @@ def test_boundary_does_not_catch_an_error_from_another_boundary_path():
     """The timer path runs beside the review; it is not inside it."""
     timer = (
         '<bpmn:boundaryEvent id="T" attachedToRef="Work" cancelActivity="false">'
-        "<bpmn:timerEventDefinition><bpmn:timeDuration>&quot;PT0S&quot;"
-        "</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>"
+        "<bpmn:timerEventDefinition><bpmn:timeDate>"
+        "&quot;2020-01-01T00:00:00+00:00&quot;"
+        "</bpmn:timeDate></bpmn:timerEventDefinition></bpmn:boundaryEvent>"
         f"{SCRIPT_ERROR}{_flow('t1', 'T', 'Boom')}"
     )
     xml = _process(
