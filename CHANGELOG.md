@@ -63,7 +63,8 @@ and what each version part means.
   an interrupted start once. A marker with no saved workflow state is surfaced
   for host recovery and is not executed again automatically. A host transaction
   rollback clears the marker when no workflow state was committed, allowing a
-  retry to run the start again.
+  retry to run the start again. For keyed starts on a caller-owned `Connection`,
+  rolling back a failed start also removes its instance and error record.
 - Added a tenant-qualified task `fallback_group_id`, a host-managed
   `UserModel.is_service_account` flag, and `GetPendingTasksQuery.unassigned_only`
   for tasks with no eligible human owner. Service accounts are filtered from

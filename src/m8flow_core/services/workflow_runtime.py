@@ -308,7 +308,10 @@ def initialize_process_instance_workflow(
             process_instance=process_instance,
             workflow=workflow,
             occurred_at=occurred_at,
-            autonomous_failure_state_persistence=True,
+            autonomous_failure_state_persistence=not (
+                isinstance(session.get_bind(), Connection)
+                and process_instance.start_key is not None
+            ),
         )
     except WorkflowTaskException as exc:
         _transition_failed_workflow_task_if_needed(
@@ -1542,7 +1545,7 @@ def _prepare_process_instance_baseline_in_independent_session(
     if (
         engine is None
         or process_definition.id is None
-        or isinstance(session.get_bind(), Connection)
+        or (isinstance(session.get_bind(), Connection) and start_key is not None)
     ):
         return None
     # SQLite in-memory engines may hand multiple Sessions the same DBAPI

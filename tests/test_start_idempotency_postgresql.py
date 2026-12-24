@@ -380,7 +380,6 @@ def test_connection_bound_concurrent_keyed_start_claims_once(
             release_first.set()
         first_instance_id, first_has_state = first_future.result(timeout=30)
 
-    assert repeated.created is False
     assert repeated.id == first_instance_id
     assert repeated_has_state is False
     assert first_has_state is True

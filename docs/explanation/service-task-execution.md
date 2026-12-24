@@ -125,6 +125,12 @@ again, the instance goes back to `error` with a new `task_failed` and
 `RetryProcessInstanceCommand` or schedule one with
 `ScheduleProcessInstanceRetryCommand`.
 
+For a keyed start invoked with a caller-owned SQLAlchemy `Connection`, the
+process instance and its failure state remain in the caller's transaction. If
+the host rolls back after a service-task or script-task failure, the instance
+and error record are lost. Commit the transaction after catching the error if
+the failed state should be retained.
+
 ### The exception: after a task is completed
 
 Automatic tasks that run after `CompleteTaskCommand` don't get the separate
