@@ -8,9 +8,10 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from defusedxml import ElementTree
+from SpiffWorkflow.bpmn.parser.util import full_tag
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -29,6 +30,10 @@ from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.services.authorization import (
     PROCESS_DEFINITION_IMPORT_COMMAND,
     require_command_authorization,
+)
+from m8flow_core.services.call_activity_mappings import (
+    MappedCallActivity,
+    MappedCallActivityParser,
 )
 from m8flow_core.services.collaborations import (
     collaboration_parser_source,
@@ -460,6 +465,33 @@ def _ensure_bpmn_version_snapshot(
         session.flush()
 
 
+class _ImportCallActivityParser(MappedCallActivityParser):
+    """Parse a call activity whose called process is in another definition.
+
+    Import has no call-activity resolver, so a child defined elsewhere can't be
+    found. The child is checked when it is resolved at run time; a child in the
+    same document still has its mappings checked here.
+    """
+
+    def create_task(self) -> MappedCallActivity:
+        if self.process_parser.parser.get_process_parser(
+            self.node.get("calledElement")
+        ):
+            return super().create_task()
+        return cast(
+            MappedCallActivity, super(MappedCallActivityParser, self).create_task()
+        )
+
+
+class _ImportValidationParser(_RuntimeSpiffBpmnParser):
+    """Validation parser for the full parse that decision sources require."""
+
+    OVERRIDE_PARSER_CLASSES = {
+        **_RuntimeSpiffBpmnParser.OVERRIDE_PARSER_CLASSES,
+        full_tag("callActivity"): (_ImportCallActivityParser, MappedCallActivity),
+    }
+
+
 def _validate_bpmn_source(
     *,
     bpmn_xml: bytes,
@@ -472,7 +504,10 @@ def _validate_bpmn_source(
     Catches malformed XML, missing executable processes, and DMN parse errors at
     import time, instead of letting them surface during workflow execution.
     """
-    parser = _RuntimeSpiffBpmnParser(
+    parser_class = (
+        _RuntimeSpiffBpmnParser if decision_sources is None else _ImportValidationParser
+    )
+    parser = parser_class(
         validator=None,
         use_noop_dmn_engine=dmn_xml_text is None and decision_sources is None,
         manage_external_messages=participant_ids is None,

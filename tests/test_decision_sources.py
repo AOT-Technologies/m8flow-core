@@ -857,6 +857,36 @@ def test_import_rejects_sources_missing_a_called_decision(session: Session) -> N
         )
 
 
+def test_parent_with_a_call_activity_imports_with_sources(session: Session) -> None:
+    """The called process lives in another definition, so import can't resolve
+    it; checking the parent's own decisions must not require it."""
+    tenant, user = _seed(session)
+    definition = _import(
+        session,
+        tenant,
+        user,
+        _parent_bpmn(),
+        decision_sources={
+            "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+        },
+    )
+    assert definition.id is not None
+
+
+def test_call_activity_import_still_checks_the_parent_decisions(
+    session: Session,
+) -> None:
+    tenant, user = _seed(session)
+    with pytest.raises(api.DecisionResolutionError, match="dmn2_discount"):
+        _import(
+            session,
+            tenant,
+            user,
+            _parent_bpmn(),
+            decision_sources={"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)},
+        )
+
+
 def test_resolver_errors_are_reported_as_decision_errors(session: Session) -> None:
     tenant, user = _seed(session)
     definition = _import(session, tenant, user, order_bpmn())
