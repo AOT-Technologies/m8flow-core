@@ -320,7 +320,8 @@ def test_invoice_approval_workflow_poc_end_to_end(session: Session) -> None:
     assert terminated_process_instance.status == "terminated"
     assert terminated_process_instance.ended_at.timestamp() == 160
     assert terminated_process_instance.tasks[0].state == "COMPLETED"
-    assert terminated_process_instance.tasks[0].ended_at.timestamp() == 160
+    # Terminating later does not change when the finished task ended.
+    assert terminated_process_instance.tasks[0].ended_at.timestamp() == 150
     assert terminated_process_instance.tasks[0].future_task is not None
     assert terminated_process_instance.tasks[0].future_task.completed is True
     assert (

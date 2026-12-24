@@ -181,7 +181,7 @@ def reassign_task(
     if comment is not None and (not isinstance(comment, str) or len(comment) > 2000):
         raise ValidationError("Reassignment comment must be at most 2000 characters")
     ensure_user_belongs_to_tenant(session, tenant_id=tenant_id, user_id=assignee_id)
-    in_group = _is_lane_member(session, item, assignee_id)
+    in_group = _is_eligible_assignee(session, item, assignee_id)
     if (
         delegated
         and not broad_reassign
@@ -225,7 +225,7 @@ def take_over_task(
         user_id,
         user_id,
         TaskEventType.task_taken_over,
-        outside_lane=not _is_lane_member(session, item, user_id),
+        outside_lane=not _is_eligible_assignee(session, item, user_id),
     )
 
 
@@ -238,7 +238,7 @@ def _authorize_assignee(
     ensure_user_belongs_to_tenant(
         session, tenant_id=item.m8f_tenant_id, user_id=assignee_id
     )
-    if not _is_lane_member(session, item, assignee_id):
+    if not _is_eligible_assignee(session, item, assignee_id):
         _authorize_task(session, item, actor_id, TASK_CROSS_GROUP_COMMAND)
 
 
@@ -252,6 +252,27 @@ def _is_lane_member(session: Session, item: WorkItemModel, user_id: int) -> bool
                 )
             )
         )
+    )
+
+
+def _is_named_lane_owner(session: Session, item: WorkItemModel, user_id: int) -> bool:
+    """A named lane owner is eligible for this task without being in the group."""
+    return bool(
+        session.scalar(
+            select(
+                exists().where(
+                    WorkItemUserModel.work_item_id == item.id,
+                    WorkItemUserModel.user_id == user_id,
+                    WorkItemUserModel.added_by == WorkItemUserAddedBy.lane_owner,
+                )
+            )
+        )
+    )
+
+
+def _is_eligible_assignee(session: Session, item: WorkItemModel, user_id: int) -> bool:
+    return _is_lane_member(session, item, user_id) or _is_named_lane_owner(
+        session, item, user_id
     )
 
 
@@ -287,6 +308,12 @@ def _authorize_task(
 def _compare_and_update(
     session: Session, item: WorkItemModel, **values: object
 ) -> None:
+    from m8flow_core.services.signal_registry import lock_process_instance
+
+    if item.process_instance is not None:
+        # Every task write also updates the instance. Lock it before the task,
+        # as cancel and terminate do, or the two can deadlock.
+        lock_process_instance(session, item.process_instance)
     result = session.execute(
         update(WorkItemModel)
         .where(
@@ -536,7 +563,8 @@ def task_candidate_condition(user_id: int) -> ColumnElement[bool]:
         WorkItemUserModel.m8f_tenant_id == WorkItemModel.m8f_tenant_id,
         WorkItemUserModel.user_id == user_id,
     )
-    # Standalone embedders may persist direct, legacy assignments on lane tasks.
+    # Standalone embedders may persist direct, legacy assignments on lane tasks,
+    # and named lane owners own a task without joining its group.
     # Directory-managed tenants use authoritative lane membership.
     standalone_direct = exists().where(
         WorkItemUserModel.work_item_id == WorkItemModel.id,
@@ -544,12 +572,7 @@ def task_candidate_condition(user_id: int) -> ColumnElement[bool]:
         WorkItemUserModel.user_id == user_id,
         or_(
             WorkItemUserModel.added_by.is_(None),
-            WorkItemUserModel.added_by.not_in(
-                (
-                    WorkItemUserAddedBy.lane_owner,
-                    WorkItemUserAddedBy.lane_assignment,
-                )
-            ),
+            WorkItemUserModel.added_by != WorkItemUserAddedBy.lane_assignment,
         ),
     ) & ~exists().where(
         M8flowTenantModel.id == WorkItemModel.m8f_tenant_id,

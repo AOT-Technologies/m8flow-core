@@ -12,6 +12,9 @@ if TYPE_CHECKING:
     from m8flow_core.services.lane_assignment import (
         resolve_lane_assignment_id,
     )
+    from m8flow_core.services.process_instance_cancellation import (
+        cancel_process_instance,
+    )
     from m8flow_core.services.process_instance_reactivation import (
         resume_process_instance,
         retry_process_instance,
@@ -66,6 +69,7 @@ __all__ = [
     "retry_process_instance",
     "suspend_process_instance",
     "terminate_process_instance",
+    "cancel_process_instance",
     "upsert_process_instance_metadata",
 ]
 
@@ -91,6 +95,7 @@ _EXPORT_MODULES = {
     "run_due_scheduler_jobs": "m8flow_core.services.scheduler_runtime",
     "suspend_process_instance": "m8flow_core.services.process_instances",
     "terminate_process_instance": ("m8flow_core.services.process_instance_termination"),
+    "cancel_process_instance": ("m8flow_core.services.process_instance_cancellation"),
     "upsert_process_instance_metadata": ("m8flow_core.services.process_instances"),
 }
 

@@ -26,8 +26,10 @@ A definition must meet the following rules:
   `source_dmn_xml`.
 - Collaborations with one participant and its lane set are supported.
 - A cross-pool collaboration requires at least two executable participants.
-  A single executable process can also use black-box pools to model external
-  senders when its message catches declare BPMN correlation keys.
+  A file with one executable pool next to black-box or non-executable pools
+  imports as a single-process definition. The message events, Receive Tasks and
+  correlation subscriptions of its non-executable pools are ignored. A
+  collaboration with no executable pool is rejected.
 
 ## Supported elements
 
@@ -141,12 +143,21 @@ is empty or only whitespace, counts as no lane.
    `lane_owners` are potential owners, labelled `lane_owner`. The mapping
    comes from `properties_json["lane_owners"]`, unless the task's data has a
    `lane_owners` mapping (for example, set by an earlier script task), which
-   replaces it. Identifiers that match no user in the tenant are skipped with a
-   logged warning.
-4. **Owners join the lane group.** Each tenant has one group per lane. Named
-   lane owners are added to it, at import and when a task runs.
-5. **Lane group members.** Every other tenant member of the lane group is a
-   potential owner, labelled `lane_assignment`.
+   replaces all of it: a lane that mapping leaves out has no named owners.
+   A `lane_owners` value submitted with a form, start data, facts, or process
+   metadata is ignored, so people can't choose who works on later tasks.
+   Identifiers that match no user in the tenant are skipped with a logged
+   warning.
+4. **Named owners don't join the lane group.** Being named makes a user an
+   owner of that task only, not of other tasks in the lane. A script's
+   `lane_owners` stays in the process data, so later tasks of the same
+   instance use it too. To go back to the definition's owners, set
+   `lane_owners = None` in a later script. Setting `lane_owners = {}` instead
+   removes every named owner, including the definition's, so later tasks go to
+   the lane group only.
+5. **Lane group members.** Each tenant has one group per lane. Every other
+   tenant member of the lane group is a potential owner, labelled
+   `lane_assignment`.
 6. **One row per user.** A user appears once per work item. A named owner who
    is also a group member is labelled `lane_owner`.
 7. **No owners.** A work item with no potential owners waits as `READY` until

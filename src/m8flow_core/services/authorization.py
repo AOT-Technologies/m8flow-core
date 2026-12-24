@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from m8flow_core.application.commands import (
+    CancelProcessInstanceCommand,
     ClaimTaskCommand,
     CompleteTaskCommand,
     CorrelateMessageCommand,
@@ -79,6 +80,7 @@ PROCESS_ERROR_COMMAND = "process.error"
 PROCESS_RETRY_COMMAND = "process.retry"
 TASK_RETRY_COMMAND = "task.retry"
 PROCESS_TERMINATE_COMMAND = "process.terminate"
+PROCESS_CANCEL_COMMAND = "process.cancel"
 
 RESOURCE_TASK = PermissionResourceType.task
 RESOURCE_PROCESS_DEFINITION = PermissionResourceType.process_definition
@@ -256,6 +258,12 @@ COMMAND_AUTHORIZATION_SPECS: dict[type[object], CommandAuthorizationSpec] = {
         resource_type=RESOURCE_PROCESS_INSTANCE,
         actor_field_name="user_id",
     ),
+    CancelProcessInstanceCommand: CommandAuthorizationSpec(
+        command_key=PROCESS_CANCEL_COMMAND,
+        permission=PermissionAction.execute.value,
+        resource_type=RESOURCE_PROCESS_INSTANCE,
+        actor_field_name="user_id",
+    ),
 }
 
 COMMAND_AUTHORIZATION_SPECS_BY_KEY = {
@@ -303,6 +311,7 @@ V1_BASIC_ROLE_COMMAND_KEYS: dict[str, tuple[str, ...]] = {
         PROCESS_RETRY_COMMAND,
         TASK_RETRY_COMMAND,
         PROCESS_TERMINATE_COMMAND,
+        PROCESS_CANCEL_COMMAND,
     ),
 }
 

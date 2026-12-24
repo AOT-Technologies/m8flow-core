@@ -18,10 +18,22 @@ and what each version part means.
 
 ### Changed
 
+- **Behavior change:** Users named in `lane_owners` no longer join the tenant's
+  lane group, at import or when a task runs. They own the tasks they are named
+  for and stop receiving every later task in that lane. Existing group
+  memberships are not removed: prune them from your directory sync, or add
+  users to the lane group yourself if you relied on the enrolment. A named
+  owner who is active in another tenant when the task runs is skipped, and
+  `assign_pending_tasks_for_user` no longer adds them later unless they are in
+  the lane group. The same goes for an owner named in the definition when a
+  script's `lane_owners` leaves out their lane. Reassigning to, or takeover by,
+  a named owner still needs no `task.reassign_cross_group`.
+
 - Task eligibility now follows current lane group membership. Add delegated
   and tenant-wide reassignment grants, explicit outside-lane owner provenance,
   and idempotent automatic release for ineligible owners with audit history.
-  Backfill legacy open claim timestamps.
+  Backfill legacy open claim timestamps. Tenants with directory-managed lanes
+  ignore `lane_owners`; elsewhere a named owner stays eligible for their task.
 
 - `UnclaimTaskCommand` lets a non-owner with tenant-scoped `task.override`
   return another user's claim to the group queue in one step. It records a
@@ -58,6 +70,18 @@ and what each version part means.
   holds. Owners release their tasks before reassignment, supervisors take over
   before completion, and conflicting claims raise `InvalidStateError`.
 
+- Added `CancelProcessInstanceCommand` and `cancel_process_instance` to cancel
+  an active instance with undo (a suspended one must be resumed first): the main flow stops and the
+  compensation handlers of completed work run newest first. Added the
+  `cancelling` (active) and `cancelled` (terminal) statuses, the
+  `process_instance_cancel_requested` and `process_instance_cancelled` events,
+  and the `process.cancel` permission (`PROCESS_CANCEL_COMMAND`), granted to the
+  V1 `admin` role. A failed undo step recovers with `RetryProcessInstanceCommand`
+  and still ends `cancelled`. Terminate refuses a `cancelled` instance and
+  otherwise works as before. No schema change.
+- Added `RetryProcessInstanceCommand.compensation_only` (default `False`). With
+  `True`, the retry runs only when a compensation handler failed, and raises
+  `InvalidStateError` otherwise.
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
   instance, plus `GetTaskRetryAvailabilityQuery` for authorization-aware
@@ -89,6 +113,12 @@ and what each version part means.
 
 ### Fixed
 
+- BPMN files with one executable pool next to black-box or non-executable pools
+  import as single-process definitions again. Before, import required a Receive
+  Task or a correlated message in the executable pool. Message events, Receive
+  Tasks and correlation subscriptions in non-executable processes are no longer
+  validated, and their conditional start events are no longer registered.
+
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.
 
@@ -101,6 +131,23 @@ and what each version part means.
   their called child processes. Legacy Signal End recovery matches the owning
   process scope as well as the event ID, preserving plain End Events in called
   children that reuse the same ID.
+- A timer that fires while its instance is completing a task, being terminated,
+  or being cancelled no longer deadlocks with that command on PostgreSQL. Every
+  command, and every message and signal delivery, now locks the instance's
+  scheduler jobs before the instance, as the scheduler does.
+- Suspend, resume and error now wait for a command that is still ending the
+  same instance, then refuse it. Before, on PostgreSQL, they could overwrite
+  `cancelled` or `terminated` when the workflow had no compensation, signals or
+  messages, which left an active instance with no open tasks.
+- When a human undo task's own script fails, the undo run is now recorded as
+  failed and the instance moves to `error` with a recovery point, so a retry
+  reopens the task. Before, `CompleteTaskCommand` raised `WorkflowTaskException`
+  and recorded nothing; it now raises `CompensationExecutionError`.
+- A task keeps its `ended_at` once it has ended. Before, every later save, and
+  terminating or erroring the instance, moved it to the time of that change.
+- Retrying an errored instance no longer clears `completed_by_user_id`,
+  `actual_owner_id`, and `claimed_at` on work items that were completed or
+  cancelled before the failure.
 
 - Persist retryable Script Task failures that happen while advancing after a
   human task is completed, including the failed workflow state and event.
@@ -323,6 +370,14 @@ and what each version part means.
 
 ### Security
 
+- `lane_owners` submitted from outside a process is now ignored: in a task
+  payload (also inside a multi-instance iteration), start data, facts, or
+  process metadata, including rows stored before the upgrade. Before, anyone
+  completing a task could name the owners of later tasks, so a requester could
+  approve their own request. Definitions and scripts still set `lane_owners`.
+  If your application passed it as data, submit the user under another name and
+  set `lane_owners` in a script. A running instance keeps owners it already
+  took from such data until a script sets `lane_owners` again.
 - Connector proxy calls and the Keycloak provisioning helper no longer follow
   an HTTP redirect to a non-http(s) URL such as `ftp://`. They also no longer
   carry handlers for `ftp:`, `file:`, or `data:` URLs.
