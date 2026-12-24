@@ -717,3 +717,42 @@ def test_new_reassign_permissions_and_explicit_owner(session) -> None:
         ),
     )
     assert not item.owner_assigned_outside_lane
+
+
+def test_override_holder_returns_another_users_claim_to_queue(session) -> None:
+    tenant, group, instance, item, ids = _seed_assignment_queue(session)
+    grant_permission_to_user(
+        session,
+        user_id=ids["ravi"],
+        permission="execute",
+        command=api.TASK_GROUP_REASSIGN_COMMAND,
+        resource_type="tenant",
+        resource_id=tenant.id,
+    )
+    api.execute_command(session, api.ClaimTaskCommand(tenant.id, item.id, ids["asha"]))
+    # Neither a fellow candidate nor a delegated reassigner may release it.
+    for actor in ("ravi", "auditor"):
+        with pytest.raises(api.AuthorizationError):
+            api.execute_command(
+                session, api.UnclaimTaskCommand(tenant.id, item.id, ids[actor])
+            )
+    assert item.actual_owner_id == ids["asha"]
+
+    api.execute_command(
+        session, api.UnclaimTaskCommand(tenant.id, item.id, ids["tenant_admin"])
+    )
+
+    assert item.actual_owner_id is item.claimed_at is None
+    assert item.task_status == "READY"
+    assert item.lane_assignment_id == group.id
+    events = api.get_process_instance_events(
+        session, tenant_id=tenant.id, process_instance_id=instance.id
+    )
+    assert [event.event_type for event in events] == ["task_claimed", "task_unclaimed"]
+    assert events[-1].user_id == ids["tenant_admin"]
+    assert events[-1].assignment == {
+        "work_item_id": item.id,
+        "from_user_id": ids["asha"],
+        "to_user_id": None,
+        "comment": None,
+    }

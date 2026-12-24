@@ -147,7 +147,8 @@ def unclaim_task(
     if item.actual_owner_id is None:
         raise InvalidStateError("Task is already unassigned")
     if item.actual_owner_id != user_id:
-        raise AuthorizationError("Only the current owner can unclaim this task")
+        # Return to queue: a non-owner needs the takeover grant.
+        _authorize_task(session, item, user_id, TASK_OVERRIDE_COMMAND)
     return _assign_task(session, item, user_id, None, TaskEventType.task_unclaimed)
 
 

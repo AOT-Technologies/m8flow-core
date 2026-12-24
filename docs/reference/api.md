@@ -539,9 +539,11 @@ Raises:
 Each command accepts `tenant_id`, `work_item_id`, and the acting `user_id`,
 and returns the updated `WorkItemModel`.
 
-- `UnclaimTaskCommand` requires the current owner and the `task.unclaim`
-  permission on the task. It clears ownership and `claimed_at` and returns the
-  task to `READY` for its original candidates.
+- `UnclaimTaskCommand` requires the `task.unclaim` permission on the task.
+  The current owner can release their own claim. Another user needs
+  tenant-scoped `task.override` to return the claim to the queue in one step.
+  It clears ownership and `claimed_at` and returns the task to `READY` for its
+  original candidates.
 - `ReassignTaskCommand` also accepts `assignee_id` and an optional `comment`
   of at most 2,000 characters. It requires task-scoped `task.reassign`
   and one of these tenant-scoped grants.
