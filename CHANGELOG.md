@@ -68,6 +68,11 @@ and what each version part means.
 - The failed task and the event that caught its error keep the error's code,
   message, time and source task. The error variable of an error end event
   receives `code` and `message` when no `payloadExpression` is set.
+- `CompleteTaskCommand.task_data` and
+  `InitializeProcessInstanceFromDefinitionCommand.start_data` take typed values
+  that enter process data unchanged, at any length. `task_payload` and
+  `submission_metadata` still take text and convert it.
+
 - Typed process and task-local variable indexing for open and completed tasks, with
   tenant/model allowlists and resumable backfill.
 
@@ -144,6 +149,18 @@ and what each version part means.
   longer catches an error from another boundary's path.
 - An error or escalation handler that throws its own event again passes it
   outward instead of starting itself without end.
+
+- Stored metadata no longer overwrites newer process data. Before, every task
+  completion and compensation retry wrote all submitted values back, undoing
+  changes made by scripts and call activity mappings. Event subprocesses started
+  from the old values too. Each stored value now reaches a branch once, and a
+  join, loop or event handler keeps the newest version of a submitted value. An
+  instance started on an earlier version applies its stored values one last
+  time per branch. Submitted text over 255 characters is cut in metadata instead
+  of failing on PostgreSQL.
+
+- Retrying a process gives each failed task the stored values it has not
+  received, even when another branch already has them.
 
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.
