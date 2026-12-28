@@ -22,7 +22,10 @@ from sqlalchemy.orm import Session
 
 from m8flow_core.errors import DecisionResolutionError, NotFoundError, ValidationError
 from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
-from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.models.process_instance import (
+    KEY_RELEASING_STATUSES,
+    ProcessInstanceModel,
+)
 from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.signals import (
     SignalDeliveryModel,
@@ -790,15 +793,7 @@ def lock_process_instance(session: Session, instance: ProcessInstanceModel) -> N
     path that locks an instance and then saves its workflow must use this.
     """
     session.flush()
-    session.scalars(
-        select(SchedulerJobModel.id)
-        .where(
-            SchedulerJobModel.m8f_tenant_id == instance.m8f_tenant_id,
-            SchedulerJobModel.process_instance_id == instance.id,
-        )
-        .order_by(SchedulerJobModel.id)
-        .with_for_update()
-    ).all()
+    _lock_instance_jobs(session, instance)
     session.scalar(
         select(ProcessInstanceModel)
         .where(
@@ -810,6 +805,42 @@ def lock_process_instance(session: Session, instance: ProcessInstanceModel) -> N
     )
     if instance.bpmn_process is not None:
         session.refresh(instance.bpmn_process)
+
+
+def _lock_instance_jobs(session: Session, instance: ProcessInstanceModel) -> None:
+    session.scalars(
+        select(SchedulerJobModel.id)
+        .where(
+            SchedulerJobModel.m8f_tenant_id == instance.m8f_tenant_id,
+            SchedulerJobModel.process_instance_id == instance.id,
+        )
+        .order_by(SchedulerJobModel.id)
+        .with_for_update()
+    ).all()
+
+
+def ended_by_another_transaction(
+    session: Session, instance: ProcessInstanceModel, *, lock_jobs: bool = True
+) -> bool:
+    """Lock the instance and tell whether another transaction ended it.
+
+    An ordinary instance is not locked while its connectors run, so it can be
+    terminated meanwhile. Saving the run then would bring it back, with a
+    business key that a newer instance may hold by now. Nothing is flushed
+    before the check: that would overwrite the status it reads.
+
+    Pass ``lock_jobs=False`` in a session of the runtime's own. The scheduler
+    may hold the instance's job in the session that waits for this one.
+    """
+    with session.no_autoflush:
+        if lock_jobs:
+            _lock_instance_jobs(session, instance)
+        stored = session.scalar(
+            select(ProcessInstanceModel.status)
+            .where(ProcessInstanceModel.id == instance.id)
+            .with_for_update(key_share=True)
+        )
+    return stored in KEY_RELEASING_STATUSES and stored != instance.status
 
 
 def lock_event_instance(

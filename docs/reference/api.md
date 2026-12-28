@@ -355,6 +355,7 @@ It takes the following fields:
 | `call_activity_resolver` | `CallActivityResolver \| None` | No | Resolves external `calledElement` references in the starting tenant |
 | `collaboration_correlation_key` | `str \| None` | No | For a collaboration only. An exact, case-sensitive key of 1 to 255 characters containing at least one non-whitespace character. The library generates a unique key when omitted |
 | `start_data` | `dict[str, Any] \| None` | No | Start values that enter process data unchanged. Must be JSON serializable. Wins over `submission_metadata` for the same key. See [How stored values reach process data](#how-stored-values-reach-process-data) |
+| `business_key` | `str \| None` | No | The caller's own ID for this run, such as an order number. See [Business keys](#business-keys) |
 
 Returns `ProcessInstanceModel`, already advanced to its first wait state or to
 completion.
@@ -377,6 +378,10 @@ Raises:
   isn't JSON serializable.
 - `NotFoundError` if a selected process ID is outside the executable participants.
 - `InvalidStateError` if a collaboration participant has no matching explicit start.
+- `DuplicateBusinessKeyError` if an instance of the same process model already
+  holds the `business_key`. No instance is created and no task runs.
+- `InvalidStateError` if the instance was terminated or cancelled while its
+  first tasks were running. It stays ended.
 - `StartConditionNotMetError` if every start event of the process is conditional
   and the start data meets none of the conditions. An unset variable
   counts as false. No instance is created. A condition that fails to evaluate
@@ -604,6 +609,7 @@ It takes the following fields:
 | `process_version` | `int` | No (default `1`) |
 | `created_at` | `datetime \| None` | No |
 | `updated_at` | `datetime \| None` | No |
+| `business_key` | `str \| None` | No |
 
 Returns `ProcessInstanceModel`.
 
@@ -612,6 +618,48 @@ Raises:
 - `NotFoundError` if the initiator doesn't exist or the BPMN definition or
   process cannot be found in the requested tenant.
 - `AuthorizationError` if the initiator isn't in the tenant.
+- `DuplicateBusinessKeyError` if an instance of the same process model already
+  holds the `business_key`.
+
+### Business keys
+
+A business key is the caller's own ID for one run of a process, such as an
+order number. Pass it as `business_key` when you start the instance and read it
+from `ProcessInstanceModel.business_key`. Without one, nothing changes.
+
+- A key is text of 1 to 255 characters. Spaces around it are removed, and case
+  matters. Anything else raises `ValidationError`. `normalize_business_key(value)`
+  applies the same rules without starting anything.
+- Only one instance per tenant and process model can hold a key, across all
+  versions of the model. The instance holds it until its status is `complete`,
+  `terminated`, or `cancelled`. An instance in `suspended`, `cancelling`, or
+  `error` still holds it, so terminate an errored instance to use its key again.
+- A second start raises `DuplicateBusinessKeyError`. Its
+  `process_instance_id` and `status` name the instance that holds the key. A
+  database index enforces this, so of several starts at the same moment one
+  succeeds. A start can wait briefly for another transaction that is using the
+  same key.
+- The key can't be changed after the instance is created.
+- Most starts save the instance before its first task runs. If your transaction
+  rolls back or your application stops during the start, that instance stays in
+  `not_started` or `error` and holds the key until you terminate it.
+- A collaboration's participants share one process model, so two of them can't
+  hold the same key at once. To link participants, use
+  `collaboration_correlation_key`. A message-started participant doesn't inherit
+  the business key.
+- Keys need PostgreSQL or SQLite. On another database a start with a key raises
+  `ValidationError`.
+
+Script tasks, conditions, and service task parameters read the key as
+`business_key`. For example, `business_key + '-ChargeCard'` gives a payment
+service the same idempotency key each time the task is retried. A called
+process reads the key of its instance. If the process has a variable of its own
+called `business_key`, an instance started with a key reads the key instead, and
+the variable keeps the value it had. A script can't change either one: what it
+assigns to the name is dropped, so give a value that a script computes another
+name. In an instance without a key the name is `None`,
+unless the process sets it. In the condition of a start event it then counts as
+an unset variable, so the condition is false.
 
 ### `ClaimTaskCommand`
 
@@ -791,7 +839,7 @@ matching command permission before it checks the state transition:
 | `SuspendProcessInstanceCommand` | `process.suspend` | Non-terminal → `suspended` | Terminal instances |
 | `ResumeProcessInstanceCommand` | `process.resume` | `suspended` → `running` | Terminal or non-suspended instances |
 | `RetryProcessInstanceCommand` | `process.retry` | `error` → `running` | Instances not in `error` |
-| `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal → `terminated` | `complete`, `error` and `cancelled` instances |
+| `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal or `error` → `terminated` | `complete` and `cancelled` instances |
 | `CancelProcessInstanceCommand` | `process.cancel` | Active → `cancelling` → `cancelled` | `suspended`, `complete`, `error` and `terminated` instances |
 
 `RetryProcessInstanceCommand` reruns failed Service Tasks and resumes failed
@@ -810,6 +858,9 @@ All four also raise:
 - `NotFoundError` if the process instance or user doesn't exist.
 - `AuthorizationError` if the user is outside the tenant or lacks the
   permission.
+
+`RetryProcessInstanceCommand` raises `InvalidStateError` if the instance was
+terminated while the retry was running. The instance stays terminated.
 
 `RetryProcessInstanceCommand` can also raise `ServiceTaskExecutionError` if
 the retry reruns a failed service task and it fails again.
@@ -1280,6 +1331,7 @@ a built-in exception, so you can catch either:
 BpmnCoreError
 |- ValidationError            (also ValueError)
 |  |- InvalidStateError       (also ValueError)
+|  |  `- DuplicateBusinessKeyError (also ValueError)
 |  |- StartConditionNotMetError (also ValueError)
 |  `- CallActivityResolutionError (also ValueError)
 |- AuthorizationError         (also PermissionError)
@@ -1298,6 +1350,7 @@ The following table shows when each error is raised:
 |---|---|---|
 | `ValidationError` | Input is malformed or contradictory, such as an ambiguous `bpmn_process_id`, an invalid `initiator_lanes` value, an invalid event type, an invalid `WorkItemUserModel.added_by` label, or invalid scheduler arguments | Import, initialize, event, and scheduler calls |
 | `InvalidStateError` | The entity's state doesn't allow the operation, such as claiming a completed work item or suspending a terminated instance | Task and lifecycle commands |
+| `DuplicateBusinessKeyError` | An instance of the same process model already holds the business key. Carries `process_model_identifier`, `business_key`, `process_instance_id`, and `status` | Create and initialize from a definition |
 | `AuthorizationError` | The user isn't in the tenant, lacks the command permission, isn't a potential owner, or doesn't own the claim | Any call that takes a `user_id` |
 | `NotFoundError` | The entity doesn't exist in the tenant | Any call that loads a user, work item, instance, or definition |
 | `UnknownTaskRunError` | The supplied task-run ID is unknown or stale, or its checkpoint is missing, malformed, unsupported, or belongs to another task | `RetryFailedTaskCommand` |

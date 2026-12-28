@@ -64,6 +64,7 @@ EXPECTED_PUBLIC_API = frozenset(
         "GetProcessInstanceCompensationsQuery",
         "get_process_instance_compensations",
         "validate_compensation_bpmn",
+        "DuplicateBusinessKeyError",
         "InvalidStateError",
         "NotFoundError",
         "NonRetryableTaskError",
@@ -153,6 +154,7 @@ EXPECTED_PUBLIC_API = frozenset(
         "verified_tenant_members_scope",
         "complete_task",
         "create_process_instance",
+        "normalize_business_key",
         "error_process_instance",
         "get_pending_tasks",
         "get_process_instance",
@@ -286,6 +288,7 @@ def test_error_hierarchy_preserves_builtin_compatibility() -> None:
     assert issubclass(api.ValidationError, api.BpmnCoreError)
     assert issubclass(api.ValidationError, ValueError)
     assert issubclass(api.InvalidStateError, api.ValidationError)
+    assert issubclass(api.DuplicateBusinessKeyError, api.InvalidStateError)
     assert issubclass(api.AuthorizationError, api.BpmnCoreError)
     assert issubclass(api.AuthorizationError, PermissionError)
     assert issubclass(api.NotFoundError, api.BpmnCoreError)

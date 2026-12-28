@@ -59,8 +59,22 @@ and what each version part means.
   a positive `m8flow:manualRetries` allowance and an available task retry; once
   that allowance is disabled or exhausted, terminate the instance.
 
+- **Behavior change:** `TerminateProcessInstanceCommand` accepts an instance in
+  `error`. Before, it raised `InvalidStateError`, so an errored instance that
+  couldn't be retried stayed in `error` for good.
+
 ### Added
 
+- Added an optional `business_key` to `CreateProcessInstanceCommand` and
+  `InitializeProcessInstanceFromDefinitionCommand`, stored on
+  `ProcessInstanceModel.business_key`. While an instance holds a key, starting
+  the same process model with that key raises the new
+  `DuplicateBusinessKeyError`, which names the holding instance. The key is free
+  again once that instance is `complete`, `terminated`, or `cancelled`. Scripts,
+  conditions, and service task parameters read it as `business_key`. Added
+  `normalize_business_key`. Keys need PostgreSQL or SQLite. Adds the
+  `process_instance_business_key` migration; existing instances have no key. See
+  [Business keys](docs/reference/api.md#business-keys).
 - Error event subprocesses catch errors raised by task code: a script's
   `BpmnError` and a connector's coded failure.
 - Connector proxy timeouts have the error code `ConnectorTimeout`, so error
@@ -167,6 +181,11 @@ and what each version part means.
   example from a pretty-printed BPMN file, now finds its decision. Before, it
   failed to start with "No DMN Diagram available" naming a decision that the
   DMN does define.
+- Starting several instances at the same moment on a new database no longer
+  fails with a unique violation on `json_data`.
+- An instance that is terminated or cancelled while a start or a process retry
+  is still running it stays ended, and the start or retry raises
+  `InvalidStateError`. Before, saving the run brought the instance back.
 - Timer Start definitions with external Call Activities now import and schedule
   without resolving child processes. Scheduled timer occurrences accept a
   tenant-aware Call Activity resolver and roll back partial starts on failure.

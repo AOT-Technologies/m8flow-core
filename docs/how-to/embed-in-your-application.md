@@ -137,11 +137,39 @@ returned definition's `collaboration_metadata["executable_process_ids"]`
 lists the participants you can select with `bpmn_process_id`.
 
 For independently started instances that exchange a message, pass the same
-business key as `collaboration_correlation_key` in each start command. A
+`collaboration_correlation_key` in each start command. This isn't the
+[business key](../reference/api.md#business-keys), which only one active
+instance of a process model can hold. A
 message-started participant inherits its sender's key. Run
 `api.run_due_scheduler_jobs` in a worker transaction to deliver committed
 messages. The [Order and Fulfilment example](run-the-examples.md#run-the-sqlite-examples)
 shows both paths.
+
+## Start a process once per order
+
+Pass your own ID as `business_key` so that a repeated or concurrent request
+doesn't start the same work twice:
+
+```python
+try:
+    instance = api.execute_command(
+        session,
+        api.InitializeProcessInstanceFromDefinitionCommand(
+            tenant_id=tenant_id,
+            bpmn_process_definition_id=definition.id,
+            process_initiator_id=requester_user_id,
+            business_key="ORD-1001",
+        ),
+    )
+except api.DuplicateBusinessKeyError as exc:
+    # The order is already being handled by this instance.
+    print(exc.process_instance_id, exc.status)
+```
+
+The key is free again when that instance is complete, terminated, or cancelled.
+An `exc.status` of `not_started` or `error` can mean that the earlier start was
+interrupted or failed. Terminate that instance to start the order again.
+See [Business keys](../reference/api.md#business-keys) for the rules.
 
 ## Pass form values with the task
 

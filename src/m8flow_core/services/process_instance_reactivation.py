@@ -41,6 +41,7 @@ from m8flow_core.services.process_retry_validation import (
 )
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 from m8flow_core.services.workflow_runtime import (
+    _require_not_ended,
     refresh_resumed_instance_runtime,
     retry_errored_service_task_workflow_if_needed,
     sync_open_work_item_potential_owners,
@@ -159,6 +160,7 @@ def retry_process_instance(
         process_instance_id=process_instance.id,
         occurred_at=occurred_at,
     )
+    _require_not_ended(session, process_instance)
     _delete_scheduled_process_retry_job(
         session,
         tenant_id=tenant_id,

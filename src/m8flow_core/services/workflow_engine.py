@@ -7,10 +7,11 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
 from SpiffWorkflow.bpmn.parser.util import full_tag
@@ -47,6 +48,7 @@ from m8flow_core.errors import (
     ServiceTaskExecutionError,
     ValidationError,
 )
+from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.process_instance_metadata import APPLIED_METADATA_PREFIX
 from m8flow_core.services.call_activities import (
     CallActivityContext,
@@ -385,6 +387,32 @@ def _fact_setter(task: object) -> Any:
     return set_fact
 
 
+_MISSING = object()
+# Without a business key the name reads as None. As a builtin it is only a
+# default, so a script's own variable of that name works as any other.
+_KEYLESS_BUILTINS = {**vars(builtins), "business_key": None}
+
+
+@contextmanager
+def _business_key_scope(
+    data: MutableMapping[str, Any], business_key: str
+) -> Iterator[None]:
+    """Let one script read the instance's business key as ``business_key``.
+
+    Spiff's own ``external_context`` fails a script whose data already holds the
+    name, which would break a process with a ``business_key`` variable. That
+    variable is hidden instead and then restored. Assignments are dropped.
+    """
+    own = data.get("business_key", _MISSING)
+    data["business_key"] = business_key
+    try:
+        yield
+    finally:
+        data.pop("business_key", None)
+        if own is not _MISSING:
+            data["business_key"] = own
+
+
 class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
     """Script engine that routes Spiff service tasks through the registry."""
 
@@ -394,11 +422,18 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
         tenant_id: str,
         process_instance_id: int | None,
         process_definition_id: int | None,
+        business_key: str | None = None,
     ) -> None:
         super().__init__(environment=_script_environment())
+        self.business_key = business_key
         self._tenant_id = tenant_id
         self._process_instance_id = process_instance_id
         self._process_definition_id = process_definition_id
+
+    def _key_scope(self, data: Any) -> AbstractContextManager[None]:
+        if self.business_key is None:
+            return nullcontext()
+        return _business_key_scope(data, self.business_key)
 
     def execute(
         self,
@@ -418,14 +453,11 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
             if workflow is not None and workflow.data.get(FIELDS)
             else None
         )
-        result = super().execute(
-            task,
-            script,
-            external_context={
-                **dict(external_context or {}),
-                "set_fact": _fact_setter(task),
-            },
-        )
+        names = {**dict(external_context or {}), "set_fact": _fact_setter(task)}
+        if self.business_key is None:
+            names["__builtins__"] = _KEYLESS_BUILTINS
+        with self._key_scope(task_data):
+            result = super().execute(task, script, external_context=names)
         if previous is not None:
             record_process_changes(task, previous, getattr(task, "data", {}))
         return result
@@ -436,17 +468,16 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
         expression: str,
         external_context: Mapping[str, object] | None = None,
     ) -> object:
-        merged_context: dict[str, object] = {}
+        # Weakest first: a variable of the same name on the workflow or the task
+        # wins over this default.
+        merged_context: dict[str, object] = {"business_key": None}
         workflow_data = getattr(getattr(task, "workflow", None), "data", None)
         if isinstance(workflow_data, Mapping):
             merged_context.update(dict(workflow_data))
         if external_context:
             merged_context.update(dict(external_context))
-        return super().evaluate(
-            task,
-            expression,
-            external_context=merged_context or None,
-        )
+        with self._key_scope(getattr(task, "data", {})):
+            return super().evaluate(task, expression, external_context=merged_context)
 
     def call_service(self, task: object, **kwargs: Any) -> str:
         operation_name = kwargs.get("operation_name")
@@ -624,7 +655,9 @@ def _build_workflow(
     workflow = BpmnWorkflow(
         spec,
         subprocess_specs,
-        script_engine=_service_task_script_engine(service_task_context),
+        script_engine=_service_task_script_engine(
+            service_task_context, data_store_session
+        ),
     )
     from m8flow_core.services.task_variable_search import (
         FIELDS,
@@ -911,7 +944,9 @@ def _restore_workflow(
         data_store_session,
         service_task_context,
     )
-    workflow.script_engine = _service_task_script_engine(service_task_context)
+    workflow.script_engine = _service_task_script_engine(
+        service_task_context, data_store_session
+    )
     if service_task_context is not None:
         from m8flow_core.services.task_variable_search import bind_configuration
 
@@ -954,13 +989,25 @@ def _service_task_execution_context(
 
 def _service_task_script_engine(
     service_task_context: ServiceTaskContext | None,
+    session: Session | None,
 ) -> PythonScriptEngine:
     if service_task_context is None:
         return PythonScriptEngine(environment=_script_environment())
+    instance = (
+        session.get(ProcessInstanceModel, service_task_context.process_instance_id)
+        if session is not None and service_task_context.process_instance_id is not None
+        else None
+    )
     return _RuntimeServiceTaskScriptEngine(
         tenant_id=service_task_context.tenant_id,
         process_instance_id=service_task_context.process_instance_id,
         process_definition_id=service_task_context.process_definition_id,
+        business_key=(
+            instance.business_key
+            if instance is not None
+            and instance.m8f_tenant_id == service_task_context.tenant_id
+            else None
+        ),
     )
 
 

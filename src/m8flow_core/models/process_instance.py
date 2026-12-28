@@ -9,7 +9,16 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, ForeignKeyConstraint, Index, String, and_
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    and_,
+    inspect,
+    text,
+)
 from sqlalchemy.orm import (
     Mapped,
     mapped_column,
@@ -18,6 +27,7 @@ from sqlalchemy.orm import (
     validates,
 )
 
+from m8flow_core.errors import InvalidStateError
 from m8flow_core.models.base import Base
 from m8flow_core.models.bpmn_process import BpmnProcessModel
 from m8flow_core.models.json_data import JsonDataModel
@@ -57,6 +67,18 @@ _ACTIVE_STATUSES: tuple[str, ...] = (
     ProcessInstanceStatus.cancelling.value,
 )
 
+# An instance holds its business key until it reaches one of these. An errored
+# instance can still be retried, so it keeps its key. The migration that creates
+# the unique index repeats this list.
+KEY_RELEASING_STATUSES: tuple[str, ...] = (
+    ProcessInstanceStatus.complete.value,
+    ProcessInstanceStatus.terminated.value,
+    ProcessInstanceStatus.cancelled.value,
+)
+HOLDS_BUSINESS_KEY = text(
+    "business_key IS NOT NULL AND status NOT IN ('complete', 'terminated', 'cancelled')"
+)
+
 
 class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
     __tablename__ = "process_instance"
@@ -78,6 +100,15 @@ class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
             "bpmn_process_definition_id",
             "bpmn_version_id",
             "collaboration_correlation_key",
+        ),
+        Index(
+            "uq_process_instance_active_business_key",
+            "m8f_tenant_id",
+            "process_model_identifier",
+            "business_key",
+            unique=True,
+            postgresql_where=HOLDS_BUSINESS_KEY,
+            sqlite_where=HOLDS_BUSINESS_KEY,
         ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -128,6 +159,7 @@ class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
         index=True,
     )
     collaboration_correlation_key: Mapped[str | None] = mapped_column(String(255))
+    business_key: Mapped[str | None] = mapped_column(String(255))
 
     process_initiator = relationship("UserModel")
     # Keep the original ID-only synchronization; the composite FK validates
@@ -187,6 +219,14 @@ class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
     @validates("status")
     def validate_status(self, key: str, value: Any) -> Any:
         return ProcessInstanceStatus(value).value
+
+    @validates("business_key")
+    def validate_business_key(self, key: str, value: str | None) -> str | None:
+        if inspect(self).has_identity and value != self.business_key:
+            raise InvalidStateError(
+                "A business key cannot be changed after the instance is created"
+            )
+        return value
 
     @property
     def workflow_state_json(self) -> str | None:

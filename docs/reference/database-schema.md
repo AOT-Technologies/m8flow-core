@@ -21,8 +21,10 @@ tenant ownership of an instance's definition and BPMN process. The
 stores accepted manual task retry attempts. `m8f_merge_retry_heads` joins
 these branches. The `task_assignment` revision adds claim timestamps and
 assignment audit details. `merge_task_assignment_retry` joins the assignment
-and retry migration histories. The current head, `task_search_variables`, adds
-the task search configuration and variable index tables. See
+and retry migration histories. The `task_search_variables` revision adds the
+task search configuration and variable index tables. The current head,
+`process_instance_business_key`, adds the business key column and its unique
+index. See
 [Upgrade to 1.0](../how-to/upgrade-to-1.0.md) for existing databases.
 
 Table and column names are part of the compatibility contract, because host
@@ -57,7 +59,7 @@ The library defines the following tables:
 | `permission_assignment` | `PermissionAssignmentModel` | No | A grant of a target to a principal, with a permission and `permit` or `deny` |
 | `bpmn_process_definition` | `BpmnProcessDefinitionModel` | Yes | Imported BPMN and DMN source and properties, such as `lane_owners` and `initiator_lanes` |
 | `process_model_bpmn_version` | `ProcessModelBpmnVersionModel` | Yes | Versions of a process model's BPMN |
-| `process_instance` | `ProcessInstanceModel` | Yes | Process instances: status, initiator, timestamps, `workflow_engine_version`, and nullable `collaboration_correlation_key` |
+| `process_instance` | `ProcessInstanceModel` | Yes | Process instances: status, initiator, timestamps, `workflow_engine_version`, and nullable `collaboration_correlation_key` and `business_key` |
 | `bpmn_process` | `BpmnProcessModel` | Yes | The serialized workflow of a process instance |
 | `task_definition` | `TaskDefinitionModel` | Yes | BPMN task specifications |
 | `task` | `TaskModel` | Yes | Runtime task state, using SpiffWorkflow state names such as `READY` and `COMPLETED` |
@@ -96,6 +98,15 @@ Collaboration definitions store their participant and Message Flow registry in
 The `m8f_collaboration_01` migration adds the nullable, 255-character
 `process_instance.collaboration_correlation_key` and an index over tenant,
 definition, BPMN version, and key. Existing instances have a null key.
+
+## Business keys
+
+The `process_instance_business_key` migration adds the nullable, 255-character
+`process_instance.business_key`. The partial unique index
+`uq_process_instance_active_business_key` covers tenant, process model
+identifier, and key, for rows that have a key and whose status isn't
+`complete`, `terminated`, or `cancelled`. Existing instances have a null key.
+See [Business keys](api.md#business-keys).
 
 ### Correlation expression persistence
 
