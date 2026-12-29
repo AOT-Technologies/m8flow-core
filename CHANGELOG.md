@@ -90,8 +90,10 @@ and what each version part means.
   builds a workflow from the stored definition. `CallActivityDefinition` gains
   an optional `decision_sources` field for called processes; processes can
   share a decision from the same document. `InitializeProcessInstanceWorkflowCommand`
-  gains one too, and without it uses the instance's stored definition like
-  every other start. Missing, conflicting (one id from
+  gains one too. With neither it nor `dmn_xml`, the command uses the instance's
+  stored definition like every other start. A `dmn_xml` passed to it is never
+  replaced by a resolver's sources; passing both, or a `dmn_xml` for a definition
+  imported with sources, fails with `DecisionResolutionError`. Missing, conflicting (one id from
   two different documents), chained (DRD) and non-table decisions fail with
   the new `DecisionResolutionError`, as does a build of a definition imported
   with decision sources when no resolver supplies them. So does an invalid table,

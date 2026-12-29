@@ -224,7 +224,7 @@ def decision_sources_for_definition(
         return None
     resolver = active_decision_source_resolver()
     if resolver is None:
-        _require_no_decision_sources(
+        require_no_decision_sources(
             definition, "no decision source resolver is installed"
         )
         return None
@@ -246,7 +246,7 @@ def decision_sources_for_definition(
     )
     sources = _call_resolver(resolver, context, f"definition {definition.id!r}")
     if sources is None:
-        _require_no_decision_sources(definition, "the resolver returned no sources")
+        require_no_decision_sources(definition, "the resolver returned no sources")
     return sources
 
 
@@ -303,7 +303,8 @@ def _call_resolver(
     return normalize_decision_sources(result)
 
 
-def _require_no_decision_sources(definition: Any, reason: str) -> None:
+def require_no_decision_sources(definition: Any, reason: str) -> None:
+    """Fail if ``definition`` was imported with decision sources."""
     properties = getattr(definition, "properties_json", None) or {}
     required = properties.get(DECISION_SOURCES_PROPERTY_KEY)
     if required:
@@ -324,6 +325,7 @@ __all__ = [
     "decision_source_resolver_scope",
     "decision_sources_for_definition",
     "normalize_decision_sources",
+    "require_no_decision_sources",
     "resolve_import_decision_sources",
     "set_default_decision_source_resolver",
 ]

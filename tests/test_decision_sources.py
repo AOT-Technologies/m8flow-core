@@ -1626,10 +1626,62 @@ def test_workflow_command_asks_the_resolver_for_the_instances_definition(
         return two_file_sources()
 
     with api.decision_source_resolver_scope(resolver):
-        instance = _initialize(session, tenant, instance, bpmn, dmn_xml=RISK_DMN)
+        instance = _initialize(session, tenant, instance, bpmn)
     assert [c.process_definition_id for c in contexts] == [definition.id]
     data = _data(instance)
     assert (data["discount_percent"], data["risk_level"]) == (15, "low")
+
+
+def _never_asked(_context):
+    raise AssertionError("the resolver must not be asked")
+
+
+@pytest.mark.parametrize("resolver", [None, _never_asked], ids=["none", "installed"])
+def test_workflow_command_runs_the_callers_dmn(session: Session, resolver) -> None:
+    tenant, user = _seed(session)
+    bpmn = order_bpmn(decisions=("dmn2_risk",))
+    definition = _import(session, tenant, user, bpmn)
+    instance = _created_instance(session, tenant, user, definition)
+    callers_dmn = RISK_DMN.replace('"low"', '"from-caller"')
+    assert callers_dmn != RISK_DMN
+    with api.decision_source_resolver_scope(resolver):
+        instance = _initialize(session, tenant, instance, bpmn, dmn_xml=callers_dmn)
+    assert _data(instance)["risk_level"] == "from-caller"
+
+
+@pytest.mark.parametrize("resolver", [None, _never_asked], ids=["none", "installed"])
+def test_workflow_command_rejects_a_dmn_for_a_definition_with_sources(
+    session: Session, resolver
+) -> None:
+    tenant, user = _seed(session)
+    bpmn = order_bpmn()
+    definition = _import(
+        session, tenant, user, bpmn, decision_sources=two_file_sources()
+    )
+    instance = _created_instance(session, tenant, user, definition)
+    with (
+        api.decision_source_resolver_scope(resolver),
+        pytest.raises(api.DecisionResolutionError, match="pass decision_sources"),
+    ):
+        _initialize(session, tenant, instance, bpmn, dmn_xml=RISK_DMN)
+    assert instance.workflow_state_json is None
+
+
+def test_workflow_command_rejects_a_dmn_together_with_sources(session: Session) -> None:
+    tenant, user = _seed(session)
+    bpmn = order_bpmn()
+    definition = _import(session, tenant, user, bpmn)
+    instance = _created_instance(session, tenant, user, definition)
+    with pytest.raises(api.DecisionResolutionError, match="not both"):
+        _initialize(
+            session,
+            tenant,
+            instance,
+            bpmn,
+            dmn_xml=RISK_DMN,
+            decision_sources=two_file_sources(),
+        )
+    assert instance.workflow_state_json is None
 
 
 def test_workflow_command_accepts_explicit_sources(session: Session) -> None:
@@ -1641,6 +1693,34 @@ def test_workflow_command_accepts_explicit_sources(session: Session) -> None:
         session, tenant, instance, bpmn, decision_sources=two_file_sources()
     )
     assert _data(instance)["risk_level"] == "low"
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["plain", "with-sources"])
+def test_start_from_definition_prefers_sources_to_its_stored_dmn(
+    session: Session, marked
+) -> None:
+    """A stored DMN isn't a caller's choice, so the resolver still decides."""
+    tenant, user = _seed(session)
+    stored = RISK_DMN.replace('"low"', '"from-stored"')
+    assert stored != RISK_DMN
+    sources = {"dmn2_risk": api.DecisionSource("dmn2_risk", RISK_DMN)}
+    definition = _import(
+        session,
+        tenant,
+        user,
+        order_bpmn(decisions=("dmn2_risk",)),
+        source_dmn_xml=stored,
+        decision_sources=sources if marked else None,
+    )
+    with api.decision_source_resolver_scope(lambda _context: sources):
+        instance = _start(session, tenant, user, definition)
+    assert _data(instance)["risk_level"] == "low"
+    if marked:
+        with pytest.raises(api.DecisionResolutionError, match="no decision source"):
+            _start(session, tenant, user, definition)
+    else:
+        instance = _start(session, tenant, user, definition)
+        assert _data(instance)["risk_level"] == "from-stored"
 
 
 def test_start_from_definition_asks_the_resolver_once(session: Session) -> None:

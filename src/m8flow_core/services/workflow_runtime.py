@@ -45,6 +45,7 @@ from m8flow_core.errors import (
     CompensationExecutionError,
     DataStoreConflictError,
     DataStoreExecutionError,
+    DecisionResolutionError,
     InvalidStateError,
     NotFoundError,
     ServiceTaskExecutionError,
@@ -113,6 +114,7 @@ from m8flow_core.services.decision_parser import add_decision_sources
 from m8flow_core.services.decision_sources import (
     DecisionSource,
     decision_sources_for_definition,
+    require_no_decision_sources,
 )
 from m8flow_core.services.error_escalation_runtime import (
     ERROR_DETAILS_KEY,
@@ -233,7 +235,13 @@ def initialize_process_instance_workflow(
     call_activity_resolver: CallActivityResolver | None = None,
     decision_sources: Mapping[str, DecisionSource] | None = None,
     start_data: Mapping[str, Any] | None = None,
+    dmn_is_stored: bool = False,
 ) -> ProcessInstanceModel:
+    """Build and start an existing instance's workflow.
+
+    ``dmn_is_stored`` says ``dmn_xml`` is the definition's own stored DMN, which
+    its decision sources replace. A DMN the caller chose is never replaced.
+    """
     start_data = json_values("start_data", start_data)
     process_instance = _load_process_instance(
         session,
@@ -249,7 +257,18 @@ def initialize_process_instance_workflow(
         raise InvalidStateError("Cannot initialize a terminal process instance")
     if process_instance.workflow_state_json is not None:
         raise InvalidStateError("Process instance workflow already initialized")
-    if decision_sources is None and definition is not None:
+    if dmn_xml is not None and not dmn_is_stored:
+        # The caller chose this DMN: use it or fail, never drop it for sources.
+        if decision_sources is not None:
+            raise DecisionResolutionError(
+                "Pass either dmn_xml or decision_sources, not both"
+            )
+        if definition is not None:
+            require_no_decision_sources(
+                definition,
+                "the caller passed a single dmn_xml; pass decision_sources instead",
+            )
+    elif decision_sources is None and definition is not None:
         # Same rules as every other start: ask the resolver, and fail instead of
         # running the rules as no-ops when the definition needs sources.
         decision_sources = decision_sources_for_definition(definition)
@@ -420,6 +439,7 @@ def initialize_process_instance_from_definition(
         process_instance_id=process_instance.id,
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
+        dmn_is_stored=True,
         bpmn_process_id=selected_process_id,
         started_at=started_at,
         call_activity_resolver=call_activity_resolver,
