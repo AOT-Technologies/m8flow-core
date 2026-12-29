@@ -94,7 +94,8 @@ and what each version part means.
   every other start. Missing, conflicting (one id from
   two different documents), chained (DRD) and non-table decisions fail with
   the new `DecisionResolutionError`, as does a build of a definition imported
-  with decision sources when no resolver supplies them. An import without
+  with decision sources when no resolver supplies them. So does an invalid table,
+  including one in a subprocess, called process or compensation handler. An import without
   `decision_sources` asks the active resolver, and validates what it returns.
   A single `dmn_xml` document can't replace a decision that a call-activity
   child or parent registered from decision sources; that fails with

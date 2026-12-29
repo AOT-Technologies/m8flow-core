@@ -177,7 +177,10 @@ from m8flow_core.services.workflow_engine import (
 from m8flow_core.services.workflow_engine import (
     _coerce_xml_bytes as _coerce_xml_bytes,
 )
-from m8flow_core.services.workflow_engine import _MetadataBpmnParser
+from m8flow_core.services.workflow_engine import (
+    _MetadataBpmnParser,
+    _unwrap_core_parse_errors,
+)
 from m8flow_core.services.workflow_engine import (
     _restore_workflow as _restore_workflow,
 )
@@ -3677,17 +3680,20 @@ def _collect_timer_start_payloads_for_definition(
             parser.add_dmn_str(_coerce_xml_bytes(process_definition.source_dmn_xml))
         payloads: list[dict[str, Any]] = []
         for process_id in collaboration["executable_process_ids"]:
-            spec = parser.get_spec(process_id)
+            with _unwrap_core_parse_errors():
+                spec = parser.get_spec(process_id)
             if not any(
                 _timer_definition(start.event_definition) is not None
                 for start in spec.bpmn_start_events
             ):
                 continue
+            with _unwrap_core_parse_errors():
+                subprocess_specs = parser.get_subprocess_specs(process_id)
             workflow = BpmnWorkflow(
                 spec,
                 {
                     name: child
-                    for name, child in parser.get_subprocess_specs(process_id).items()
+                    for name, child in subprocess_specs.items()
                     if child is not None
                 },
             )

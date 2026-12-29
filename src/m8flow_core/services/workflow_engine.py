@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from SpiffWorkflow.bpmn.parser.util import full_tag
@@ -306,11 +307,9 @@ def _parse_signal_specs(
         add_decision_sources(parser, decision_sources)
     elif dmn_xml is not None:
         parser.add_dmn_str(_coerce_xml_bytes(dmn_xml), filename="runtime-workflow.dmn")
-    spec = parser.get_spec(selected_process_id)
+    spec, all_specs = _parse_process_specs(parser, selected_process_id)
     subprocess_specs = {
-        name: child
-        for name, child in parser.get_subprocess_specs(selected_process_id).items()
-        if child is not None
+        name: child for name, child in all_specs.items() if child is not None
     }
     adapt_signal_definitions(spec, subprocess_specs)
     adapt_event_gateway_specs(spec, subprocess_specs)
@@ -512,6 +511,34 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
             ) from exc
 
 
+@contextmanager
+def _unwrap_core_parse_errors() -> Iterator[None]:
+    """Raise a core error that Spiff wrapped while parsing as itself.
+
+    Spiff parses embedded subprocesses, called processes and decision tables only
+    when their specs are requested, and wraps any error in its own
+    ``ValidationException``. Request specs inside this, so a core error reaches
+    the caller wherever it happens. Spiff's own errors are kept.
+    """
+    try:
+        yield
+    except SpiffValidationException as exc:
+        cause: BaseException | None = exc.__cause__ or exc.__context__
+        while cause is not None:
+            if isinstance(
+                cause, (CallActivityResolutionError, DecisionResolutionError)
+            ):
+                raise cause from exc
+            cause = cause.__cause__ or cause.__context__
+        raise
+
+
+def _parse_process_specs(parser: Any, process_id: str) -> tuple[Any, dict[str, Any]]:
+    """Parse a process and everything it runs; core errors stay core errors."""
+    with _unwrap_core_parse_errors():
+        return parser.get_spec(process_id), parser.get_subprocess_specs(process_id)
+
+
 def _build_workflow(
     *,
     bpmn_xml: str | bytes,
@@ -569,18 +596,7 @@ def _build_workflow(
         decision_owners,
         DefinitionDecisions("runtime workflow", decision_sources is not None, supplied),
     )
-    try:
-        spec = parser.get_spec(selected_process_id)
-    except SpiffValidationException as exc:
-        cause: BaseException | None = exc.__context__
-        while cause is not None:
-            if isinstance(
-                cause, (CallActivityResolutionError, DecisionResolutionError)
-            ):
-                raise cause from exc
-            cause = cause.__cause__ or cause.__context__
-        raise
-    subprocess_specs = parser.get_subprocess_specs(selected_process_id)
+    spec, subprocess_specs = _parse_process_specs(parser, selected_process_id)
     if not resolve_call_activities:
         subprocess_specs = {
             name: child for name, child in subprocess_specs.items() if child is not None
@@ -589,7 +605,8 @@ def _build_workflow(
     for called_process_id, child_source_xml in called_process_sources.items():
         child_retry_limits = manual_retry_task_limits(child_source_xml)
         retry_limits_by_scope[called_process_id] = child_retry_limits
-        for scope_name in parser.get_subprocess_specs(called_process_id):
+        _, called_specs = _parse_process_specs(parser, called_process_id)
+        for scope_name in called_specs:
             retry_limits_by_scope[scope_name] = child_retry_limits
     if collaboration:
         _bind_collaboration_events(
@@ -636,8 +653,7 @@ def _build_workflow(
         comp = CompensationCoordinator(workflow, _WORKFLOW_SERIALIZER)
         comp.state["bindings"] = parser.compensation_bindings
         for handler_id, process_id in parser.compensation_handlers.items():
-            handler_spec = parser.get_spec(process_id)
-            handler_subs = parser.get_subprocess_specs(process_id)
+            handler_spec, handler_subs = _parse_process_specs(parser, process_id)
             adapt_signal_definitions(handler_spec, handler_subs)
             adapt_event_gateway_specs(handler_spec, handler_subs)
             comp.state["templates"][handler_id] = {

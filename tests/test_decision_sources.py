@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from SpiffWorkflow.bpmn.parser.ValidationException import (
+    ValidationException as SpiffValidationException,
+)
 from SpiffWorkflow.bpmn.serializer.workflow import BpmnWorkflowSerializer
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.serializer.config import SPIFF_CONFIG
@@ -24,11 +29,17 @@ from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.decision_parser import add_decision_sources, add_single_dmn
+from m8flow_core.services.decision_sources import _IMPORT_SOURCES_ATTRIBUTE
+from m8flow_core.services.process_definitions import _validate_bpmn_source
+from m8flow_core.services.signal_registry import validate_signal_source
 from m8flow_core.services.workflow_engine import (
     _WORKFLOW_SERIALIZER,
     _build_workflow,
     _restore_workflow,
     _RuntimeSpiffBpmnParser,
+)
+from m8flow_core.services.workflow_runtime import (
+    _collect_timer_start_payloads_for_definition,
 )
 
 FIXTURES = Path(__file__).with_name("fixtures") / "decisions"
@@ -1006,6 +1017,163 @@ def test_decision_in_a_compensation_handler_is_still_checked() -> None:
         api.DecisionResolutionError, match="No decision source for 'dmn2_unrelated'"
     ):
         _run(root, **_supply("sources"))
+
+
+BROKEN_RISK_DMN = re.sub(
+    r"<(\w+:)?text>.*?</(\w+:)?text>", "", RISK_DMN, flags=re.DOTALL
+)
+
+
+def _compensated_root() -> str:
+    """dmn2_discount, undone by a compensation handler that calls dmn2_risk."""
+    handler = _brt("undo", "dmn2_risk").replace(
+        'id="undo"', 'id="undo" isForCompensation="true"'
+    )
+    return _bpmn(
+        _process("root", ("rule", "dmn2_discount")).replace(
+            "</bpmn:process>",
+            '<bpmn:boundaryEvent id="comp" attachedToRef="root_0" '
+            'cancelActivity="false"><bpmn:compensateEventDefinition/>'
+            f"</bpmn:boundaryEvent>{handler}"
+            '<bpmn:association id="a" sourceRef="comp" targetRef="undo"/>'
+            "</bpmn:process>",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "top",
+        "subprocess",
+        "called",
+        "subprocess-of-called",
+        "grandchild",
+        "same-file-called",
+        "compensation",
+    ],
+)
+@pytest.mark.parametrize("broken", [False, True], ids=["valid", "broken"])
+def test_a_broken_table_is_a_core_error_wherever_it_is(place, broken) -> None:
+    """Spiff parses these at different times; none may leak its own exception."""
+    supply = _supply("sources", BROKEN_RISK_DMN if broken else RISK_DMN)
+    calls_child = _bpmn(_process("root", ("call", "child")))
+    child = _process("child", RULE)
+    root, children, root_supply = {
+        "top": (_bpmn(_process("root", RULE)), {}, supply),
+        "subprocess": (_bpmn(_process("root", RULE, nested=True)), {}, supply),
+        "called": (calls_child, {"child": (_bpmn(child), supply)}, {}),
+        "subprocess-of-called": (
+            calls_child,
+            {"child": (_bpmn(_process("child", RULE, nested=True)), supply)},
+            {},
+        ),
+        "grandchild": (
+            calls_child,
+            {
+                "child": (_bpmn(_process("child", ("call", "grandchild"))), {}),
+                "grandchild": (_bpmn(_process("grandchild", RULE)), supply),
+            },
+            {},
+        ),
+        "same-file-called": (
+            _bpmn(_process("root", ("call", "child")), child),
+            {},
+            supply,
+        ),
+        "compensation": (
+            _compensated_root(),
+            {},
+            {
+                "decision_sources": {
+                    **supply["decision_sources"],
+                    "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN),
+                }
+            },
+        ),
+    }[place]
+    if not broken:
+        assert _run(root, children, **root_supply)
+        return
+    with pytest.raises(
+        api.DecisionResolutionError, match="Decision 'dmn2_risk' is invalid"
+    ):
+        _run(root, children, **root_supply)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_signal_check_reports_a_broken_table_as_a_decision_error(nested: bool) -> None:
+    bpmn = _bpmn(
+        _process("root", RULE, nested=nested),
+        '<bpmn:process id="other"><bpmn:startEvent id="s">'
+        '<bpmn:signalEventDefinition signalRef="sig"/></bpmn:startEvent>'
+        "</bpmn:process>",
+        '<bpmn:signal id="sig" name="sig"/>',
+    )
+    with pytest.raises(
+        api.DecisionResolutionError, match="Decision 'dmn2_risk' is invalid"
+    ):
+        validate_signal_source(
+            bpmn, None, "root", **_supply("sources", BROKEN_RISK_DMN)
+        )
+
+
+@pytest.mark.parametrize("place", ["top", "subprocess", "compensation"])
+def test_import_rejects_a_broken_table_wherever_it_is(session: Session, place) -> None:
+    tenant, user = _seed(session)
+    root = {
+        "top": _bpmn(_process("root", RULE)),
+        "subprocess": _bpmn(_process("root", RULE, nested=True)),
+        "compensation": _compensated_root(),
+    }[place]
+    sources = dict(_supply("sources", BROKEN_RISK_DMN)["decision_sources"])
+    if place == "compensation":
+        sources["dmn2_discount"] = api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+    with pytest.raises(
+        api.DecisionResolutionError, match="Decision 'dmn2_risk' is invalid"
+    ):
+        _import(session, tenant, user, root, decision_sources=sources)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("step", ["import", "timers"])
+def test_participants_report_a_broken_table_as_a_decision_error(step, nested) -> None:
+    sources = _supply("sources", BROKEN_RISK_DMN)["decision_sources"]
+    bpmn = _bpmn(_process("root", RULE, nested=nested)).replace(
+        "/>",
+        "><bpmn:timerEventDefinition><bpmn:timeDate>'2099-01-01T00:00:00+00:00'"
+        "</bpmn:timeDate></bpmn:timerEventDefinition></bpmn:startEvent>",
+        1,
+    )
+    bpmn = bpmn.replace(
+        "<bpmn:process ",
+        '<bpmn:collaboration id="c"><bpmn:participant id="p" processRef="root"/>'
+        "</bpmn:collaboration><bpmn:process ",
+        1,
+    )
+    with pytest.raises(
+        api.DecisionResolutionError, match="Decision 'dmn2_risk' is invalid"
+    ):
+        if step == "import":
+            _validate_bpmn_source(
+                bpmn_xml=bpmn.encode(),
+                dmn_xml_text=None,
+                participant_ids=["root"],
+                decision_sources=sources,
+            )
+        else:
+            definition = SimpleNamespace(
+                source_bpmn_xml=bpmn,
+                source_dmn_xml=None,
+                collaboration_metadata={"executable_process_ids": ["root"]},
+                **{_IMPORT_SOURCES_ATTRIBUTE: sources},
+            )
+            _collect_timer_start_payloads_for_definition(definition)
+
+
+def test_a_broken_single_dmn_keeps_its_existing_error() -> None:
+    with pytest.raises(SpiffValidationException):
+        _run(_bpmn(_process("root", RULE, nested=True)), dmn_xml=BROKEN_RISK_DMN)
 
 
 def test_rule_task_without_a_decision_id_keeps_the_no_op_engine() -> None:

@@ -14,7 +14,7 @@ from defusedxml import ElementTree
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from m8flow_core.errors import ValidationError
+from m8flow_core.errors import DecisionResolutionError, ValidationError
 from m8flow_core.models.bpmn_process_definition import (
     COLLABORATION_PROPERTY_KEY,
     DECISION_SOURCES_PROPERTY_KEY,
@@ -53,7 +53,10 @@ from m8flow_core.services.lane_assignment import (
 from m8flow_core.services.manual_task_retries import manual_retry_limits
 from m8flow_core.services.message_model import BPMN, validate_message_bpmn
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
-from m8flow_core.services.workflow_engine import _MetadataBpmnParser
+from m8flow_core.services.workflow_engine import (
+    _MetadataBpmnParser,
+    _parse_process_specs,
+)
 from m8flow_core.services.workflow_runtime import (
     _collect_timer_start_payloads_for_definition,
     _RuntimeSpiffBpmnParser,
@@ -492,15 +495,19 @@ def _validate_bpmn_source(
                 filename="import-validation.dmn",
             )
         for process_id in participant_ids or ():
-            parser.get_spec(process_id)
+            if decision_sources is None:
+                parser.get_spec(process_id)
+            else:
+                _parse_process_specs(parser, process_id)
         if decision_sources is not None and participant_ids is None:
-            # Decision sources are new: parse every process fully so a broken
-            # decision table fails the import, not the first start. Take the
+            # Decision sources are new: parse every process fully, embedded
+            # subprocesses included, so a broken decision table fails the
+            # import, not the first start. Take the
             # ids first: get_spec registers each embedded subProcess as a
             # process parser, so get_process_ids() grows as specs are parsed.
             declared_process_ids = list(parser.get_process_ids())
             for process_id in declared_process_ids:
-                parser.get_spec(process_id)
+                _parse_process_specs(parser, process_id)
     except ValidationError:
         raise
     except Exception as exc:
@@ -522,8 +529,9 @@ def _validate_bpmn_source(
     if parser.has_compensation:
         try:
             for process_id in [*process_ids, *parser.compensation_handlers.values()]:
-                parser.get_spec(process_id)
-                parser.get_subprocess_specs(process_id)
+                _parse_process_specs(parser, process_id)
+        except DecisionResolutionError:
+            raise
         except Exception as exc:
             raise ValidationError(
                 f"Compensation BPMN specs are not parseable: {exc}"
