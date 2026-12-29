@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import fields
 from datetime import UTC, datetime
+from inspect import Parameter, signature
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,7 @@ EXPECTED_COMMAND_FIELDS = {
         "user_id",
         "completed_at",
         "task_payload",
+        "task_data",
     ],
     CreateProcessInstanceCommand: [
         "tenant_id",
@@ -125,6 +127,7 @@ EXPECTED_COMMAND_FIELDS = {
         "bpmn_process_id",
         "call_activity_resolver",
         "collaboration_correlation_key",
+        "start_data",
     ],
     InitializeProcessInstanceWorkflowCommand: [
         "tenant_id",
@@ -170,6 +173,16 @@ EXPECTED_QUERY_FIELDS = {
     GetProcessInstanceQuery: ["tenant_id", "process_instance_id"],
     ListProcessInstancesQuery: ["tenant_id", "status"],
 }
+
+
+def test_scheduler_resolver_is_an_optional_keyword_argument() -> None:
+    from m8flow_core import api
+
+    parameter = signature(api.run_due_scheduler_jobs).parameters[
+        "call_activity_resolver"
+    ]
+    assert parameter.kind is Parameter.KEYWORD_ONLY
+    assert parameter.default is None
 
 
 def test_public_command_and_query_field_order_is_compatible() -> None:

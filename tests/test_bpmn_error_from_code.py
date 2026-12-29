@@ -203,6 +203,15 @@ def test_script_bpmn_error_is_caught_by_matching_boundary(session: Session) -> N
     _assert_caught(_start(session, _bpmn(_script('raise BpmnError("E1")'), "E1")))
 
 
+def test_error_boundary_ignores_cancel_activity_false(session: Session) -> None:
+    """A caught error must not leave the instance waiting with nothing to resume."""
+    xml = _bpmn(_script('raise BpmnError("E1")'), "E1").replace(
+        '<bpmn:boundaryEvent id="CatchError"',
+        '<bpmn:boundaryEvent id="CatchError" cancelActivity="false"',
+    )
+    _assert_caught(_start(session, xml))
+
+
 def test_boundary_without_error_code_catches_any_bpmn_error(session: Session) -> None:
     _assert_caught(_start(session, _bpmn(_script('raise BpmnError("ANY")'), None)))
 
@@ -376,15 +385,60 @@ _ERROR_EVENT_SUBPROCESS = f"""<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Error event subprocesses need scoped routing (PR #52); once it "
-    "lands, code-raised errors go through _throw_to_nearest_catcher.",
-)
 def test_script_bpmn_error_starts_a_matching_error_event_subprocess(
     session: Session,
 ) -> None:
     _assert_caught(_start(session, _ERROR_EVENT_SUBPROCESS))
+
+
+@pytest.mark.parametrize(
+    "thrower",
+    [
+        pytest.param(
+            '<bpmn:scriptTask id="Fail"><bpmn:script>raise BpmnError("E1")'
+            '</bpmn:script></bpmn:scriptTask><bpmn:endEvent id="ChildEnd" />'
+            '<bpmn:sequenceFlow id="C2" sourceRef="Fail" targetRef="ChildEnd" />',
+            id="script",
+        ),
+        pytest.param(
+            '<bpmn:endEvent id="Fail"><bpmn:errorEventDefinition errorRef="Err_1" />'
+            "</bpmn:endEvent>",
+            id="error-end-event",
+        ),
+    ],
+)
+@pytest.mark.parametrize("catcher", ["boundary", "event-subprocess"])
+def test_error_in_a_called_process_is_caught_in_the_calling_one(
+    session: Session, thrower: str, catcher: str
+) -> None:
+    child = f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions {_NS} id="Child" targetNamespace="urn:m8flow:coded_error">
+  <bpmn:error id="Err_1" errorCode="E1" />
+  <bpmn:process id="child_process" isExecutable="true">
+    <bpmn:startEvent id="ChildStart" />{thrower}
+    <bpmn:sequenceFlow id="C1" sourceRef="ChildStart" targetRef="Fail" />
+  </bpmn:process>
+</bpmn:definitions>
+"""
+    call = (
+        '<bpmn:callActivity id="Work" calledElement="child_process">'
+        "<bpmn:incoming>Flow_1</bpmn:incoming><bpmn:outgoing>Flow_2</bpmn:outgoing>"
+        "</bpmn:callActivity>"
+    )
+    parent = (
+        _bpmn(call, "E1")
+        if catcher == "boundary"
+        else _ERROR_EVENT_SUBPROCESS.replace(_script('raise BpmnError("E1")'), call)
+    )
+    _assert_caught(
+        _start(
+            session,
+            parent,
+            call_activity_resolver=lambda _context: api.CallActivityDefinition(
+                "child_process", child
+            ),
+        )
+    )
 
 
 _LOOKUP_SERVICE_TASK = (

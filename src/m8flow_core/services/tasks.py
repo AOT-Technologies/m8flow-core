@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import Any
 
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import Select, exists, select, update
@@ -51,6 +52,8 @@ from m8flow_core.services.work_items import WorkItemState
 from m8flow_core.services.workflow_runtime import (
     _persist_task_payload,
     advance_process_instance_workflow,
+    json_values,
+    submitted_metadata,
 )
 
 
@@ -344,7 +347,9 @@ def complete_task(
     user_id: int,
     completed_at: datetime | None = None,
     task_payload: Mapping[str, object] | None = None,
+    task_data: Mapping[str, Any] | None = None,
 ) -> WorkItemModel:
+    task_data = json_values("task_data", task_data)
     item = _load_task_for_write(session, tenant_id, work_item_id, user_id)
     _authorize_task(session, item, user_id, TASK_COMPLETE_COMMAND)
     if item.actual_owner_id is None and not _user_is_assigned(
@@ -372,7 +377,7 @@ def complete_task(
             session,
             tenant_id=tenant_id,
             process_instance_id=item.process_instance_id,
-            task_payload=task_payload,
+            metadata=submitted_metadata(task_payload, task_data),
             completed_at=completed_at,
         )
     _compare_and_update(
@@ -413,6 +418,7 @@ def complete_task(
                 completed_task_guid=completed_guid or "",
                 completed_at=completed_at,
                 task_payload=task_payload,
+                task_data=task_data,
             )
             if process_instance.status == ProcessInstanceStatus.complete.value:
                 record_process_instance_event(

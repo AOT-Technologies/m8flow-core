@@ -35,6 +35,7 @@ from m8flow_core.services.data_stores import (
     bind_data_store_specs,
     refresh_data_store_task,
 )
+from m8flow_core.services.error_escalation_runtime import clear_own_error_details
 from m8flow_core.services.manual_task_retries import MANUAL_RETRY_CHECKPOINT_KEY
 
 
@@ -554,6 +555,7 @@ class CompensationCoordinator:
             return False
         task = tasks[0]
         task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+        clear_own_error_details(task)
         bpmn_id = getattr(task.task_spec, "bpmn_id", None)
         checkpoint = (
             checkpoint_factory(task)
@@ -571,7 +573,8 @@ class CompensationCoordinator:
             raise
         return True
 
-    def retry(self, metadata: dict[str, Any] | None = None) -> bool:
+    def retry(self, unapplied: Callable[[Mapping[str, Any]], dict[str, Any]]) -> bool:
+        """Restart failed handlers with the stored values each one lacks."""
         failed = [
             record
             for record in self.state["records"].values()
@@ -580,7 +583,7 @@ class CompensationCoordinator:
         for record in failed:
             handler = self.handlers[record["source_task_guid"]]
             for task in handler.get_tasks(state=TaskState.ERROR):
-                task.data.update(metadata or {})
+                task.data.update(unapplied(task.data))
                 refresh_data_store_task(task)
                 task._set_state(TaskState.READY)
             record.update(

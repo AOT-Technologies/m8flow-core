@@ -86,6 +86,7 @@ class CompleteTaskCommand:
     user_id: int
     completed_at: datetime | None = None
     task_payload: dict[str, str] | None = None
+    task_data: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +143,7 @@ class InitializeProcessInstanceFromDefinitionCommand:
     bpmn_process_id: str | None = None
     call_activity_resolver: CallActivityResolver | None = None
     collaboration_correlation_key: str | None = None
+    start_data: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +209,7 @@ class RetryFailedTaskCommand:
     user_id: int
     retried_at: datetime | None = None
     request_metadata: dict[str, Any] | None = None
+    commit_attempt: bool = False
 
 
 @dataclass(frozen=True, slots=True)

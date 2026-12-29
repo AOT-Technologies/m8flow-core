@@ -46,6 +46,7 @@ from m8flow_core.errors import (
     ServiceTaskExecutionError,
     ValidationError,
 )
+from m8flow_core.models.process_instance_metadata import APPLIED_METADATA_PREFIX
 from m8flow_core.services.call_activities import (
     CallActivityContext,
     CallActivityDefinition,
@@ -55,7 +56,7 @@ from m8flow_core.services.call_activity_mappings import (
     MappedCallActivity,
     MappedCallActivityConverter,
     MappedCallActivityParser,
-    SignalMetadataCallActivityParser,
+    MetadataCallActivityParser,
 )
 from m8flow_core.services.collaboration_events import (
     CollaborationCatchDefinition,
@@ -128,6 +129,10 @@ from m8flow_core.services.signal_runtime import (
     configure_signal_serializer,
     resolve_signal_event_references,
 )
+from m8flow_core.services.value_version_runtime import (
+    adapt_value_version_specs,
+    configure_value_version_serializer,
+)
 
 _WORKFLOW_STATE_SERIALIZER_VERSION = "5"
 
@@ -150,6 +155,7 @@ _WORKFLOW_SERIALIZER = BpmnWorkflowSerializer(
 )
 configure_signal_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_multi_instance_serializer(_WORKFLOW_SERIALIZER.registry)
+configure_value_version_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_event_gateway_serializer(_WORKFLOW_SERIALIZER.registry)
 
 
@@ -237,13 +243,13 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
         return _NoopDMNEngine(decision_ref)
 
 
-class _SignalMetadataBpmnParser(_RuntimeSpiffBpmnParser):
+class _MetadataBpmnParser(_RuntimeSpiffBpmnParser):
     """Parse the available scopes without requiring deployed external calls."""
 
     OVERRIDE_PARSER_CLASSES = {
         **_RuntimeSpiffBpmnParser.OVERRIDE_PARSER_CLASSES,
         full_tag("callActivity"): (
-            SignalMetadataCallActivityParser,
+            MetadataCallActivityParser,
             MappedCallActivity,
         ),
     }
@@ -288,7 +294,7 @@ def _parse_signal_specs(
     decision_sources: Mapping[str, DecisionSource] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Discover signal event specs without constructing an executable workflow."""
-    parser = _SignalMetadataBpmnParser(
+    parser = _MetadataBpmnParser(
         validator=None,
         use_noop_dmn_engine=dmn_xml is None and decision_sources is None,
         manage_external_messages=collaboration is None,
@@ -349,8 +355,8 @@ class BpmnError(Exception):
     """Raised by script code to throw a BPMN error, as Camunda's ``BpmnError``.
 
     Scripts call ``raise BpmnError("CODE")`` or ``raise BpmnError("CODE",
-    "message")``. The nearest error boundary with that code, or with no code,
-    catches it. Without a matching catcher the task fails.
+    "message")``. The nearest error boundary or error event subprocess with that
+    code, or with no code, catches it. Without a matching catcher the task fails.
     """
 
     def __init__(self, code: str, message: str | None = None) -> None:
@@ -517,10 +523,14 @@ def _build_workflow(
     call_activity_context: CallActivityContext | None = None,
     collaboration: Mapping[str, Any] | None = None,
     decision_sources: Mapping[str, DecisionSource] | None = None,
+    resolve_call_activities: bool = True,
 ) -> BpmnWorkflow:
     # With decision sources the stored single DMN is not loaded and every
     # Business Rule Task gets a real engine; without them nothing changes.
-    parser = _RuntimeSpiffBpmnParser(
+    parser_type = (
+        _RuntimeSpiffBpmnParser if resolve_call_activities else _MetadataBpmnParser
+    )
+    parser = parser_type(
         validator=None,
         use_noop_dmn_engine=dmn_xml is None and decision_sources is None,
         manage_external_messages=collaboration is None,
@@ -530,11 +540,15 @@ def _build_workflow(
         parser, source, bpmn_process_id, collaboration
     )
 
-    called_process_sources = _load_called_process_definitions(
-        parser,
-        root_process_id=selected_process_id,
-        resolver=call_activity_resolver,
-        context=call_activity_context,
+    called_process_sources = (
+        _load_called_process_definitions(
+            parser,
+            root_process_id=selected_process_id,
+            resolver=call_activity_resolver,
+            context=call_activity_context,
+        )
+        if resolve_call_activities
+        else {}
     )
     if decision_sources is not None:
         add_decision_sources(parser, decision_sources)
@@ -561,6 +575,10 @@ def _build_workflow(
             cause = cause.__cause__ or cause.__context__
         raise
     subprocess_specs = parser.get_subprocess_specs(selected_process_id)
+    if not resolve_call_activities:
+        subprocess_specs = {
+            name: child for name, child in subprocess_specs.items() if child is not None
+        }
     retry_limits_by_scope: dict[str, dict[str, int]] = {}
     for called_process_id, child_source_xml in called_process_sources.items():
         child_retry_limits = manual_retry_task_limits(child_source_xml)
@@ -603,6 +621,7 @@ def _build_workflow(
     adapt_signal_definitions(spec, subprocess_specs)
     adapt_event_gateway_specs(spec, subprocess_specs)
     adapt_multi_instance_specs(spec, subprocess_specs)
+    adapt_value_version_specs(spec, subprocess_specs)
     install_scoped_error_escalation_throw(workflow)
     workflow._m8f_data_store_binding = (data_store_session, service_task_context)
     workflow._m8f_manual_retry_limits_by_scope = retry_limits_by_scope
@@ -953,4 +972,8 @@ def _service_task_task_data(task: object) -> dict[str, object] | None:
     if isinstance(task_data, Mapping):
         merged_task_data.update(dict(task_data))
 
-    return merged_task_data or None
+    return {
+        key: value
+        for key, value in merged_task_data.items()
+        if not key.startswith(APPLIED_METADATA_PREFIX)
+    } or None

@@ -11,7 +11,9 @@ import json
 import logging
 import math
 from collections.abc import Mapping, MutableMapping, Sequence
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any, NoReturn, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -21,9 +23,6 @@ from SpiffWorkflow.bpmn.specs.control import StartEventSplit
 from SpiffWorkflow.bpmn.specs.event_definitions.conditional import (
     ConditionalEventDefinition,
 )
-from SpiffWorkflow.bpmn.specs.event_definitions.item_aware_event import (
-    ErrorEventDefinition,
-)
 from SpiffWorkflow.bpmn.specs.event_definitions.multiple import MultipleEventDefinition
 from SpiffWorkflow.bpmn.specs.event_definitions.simple import NoneEventDefinition
 from SpiffWorkflow.bpmn.specs.event_definitions.timer import (
@@ -32,14 +31,13 @@ from SpiffWorkflow.bpmn.specs.event_definitions.timer import (
     TimeDateEventDefinition,
     TimerEventDefinition,
 )
-from SpiffWorkflow.bpmn.specs.mixins.events.intermediate_event import BoundaryEvent
 from SpiffWorkflow.bpmn.specs.mixins.events.start_event import StartEvent
 from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 from SpiffWorkflow.task import Task
 from SpiffWorkflow.util.task import TaskFilter, TaskState
-from sqlalchemy import delete, exists, select
+from sqlalchemy import String, delete, exists, select
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session, object_session
 
@@ -67,6 +65,10 @@ from m8flow_core.models.process_instance_event import (
     ProcessInstanceEventModel,
     ProcessLifecycleEventType,
     TaskEventType,
+)
+from m8flow_core.models.process_instance_metadata import (
+    APPLIED_METADATA_PREFIX,
+    ProcessInstanceMetadataModel,
 )
 from m8flow_core.models.process_model_bpmn_version import (
     ProcessModelBpmnVersionModel,
@@ -112,6 +114,12 @@ from m8flow_core.services.decision_sources import (
     DecisionSource,
     decision_sources_for_definition,
 )
+from m8flow_core.services.error_escalation_runtime import (
+    ERROR_DETAILS_KEY,
+    clear_own_error_details,
+    record_error_details,
+    throw_error_from_task_code,
+)
 from m8flow_core.services.event_subprocess_runtime import (
     advance_event_subprocesses,
     pending_timer,
@@ -132,9 +140,9 @@ from m8flow_core.services.message_registry import (
 )
 from m8flow_core.services.multi_instance_runtime import in_iteration
 from m8flow_core.services.process_instances import (
+    as_utc,
     create_process_instance,
     error_process_instance,
-    get_process_instance_metadata,
     record_process_instance_event,
     upsert_process_instance_metadata,
 )
@@ -169,6 +177,7 @@ from m8flow_core.services.workflow_engine import (
 from m8flow_core.services.workflow_engine import (
     _coerce_xml_bytes as _coerce_xml_bytes,
 )
+from m8flow_core.services.workflow_engine import _MetadataBpmnParser
 from m8flow_core.services.workflow_engine import (
     _restore_workflow as _restore_workflow,
 )
@@ -220,7 +229,9 @@ def initialize_process_instance_workflow(
     started_at: datetime | None = None,
     call_activity_resolver: CallActivityResolver | None = None,
     decision_sources: Mapping[str, DecisionSource] | None = None,
+    start_data: Mapping[str, Any] | None = None,
 ) -> ProcessInstanceModel:
+    start_data = json_values("start_data", start_data)
     process_instance = _load_process_instance(
         session,
         tenant_id=tenant_id,
@@ -267,13 +278,12 @@ def initialize_process_instance_workflow(
         workflow=workflow,
         occurred_at=occurred_at,
     )
-    _apply_metadata_to_workflow(
+    _seed_process_data(
+        session,
         workflow,
-        _load_process_instance_metadata_payload(
-            session,
-            tenant_id=tenant_id,
-            process_instance_id=process_instance_id,
-        ),
+        tenant_id=tenant_id,
+        process_instance_id=process_instance_id,
+        start_data=start_data,
     )
     # A conditional-only process starts by hand only from data that meets a
     # condition; otherwise the conditional starts are left to the watcher.
@@ -330,7 +340,12 @@ def initialize_process_instance_from_definition(
     bpmn_process_id: str | None = None,
     call_activity_resolver: CallActivityResolver | None = None,
     collaboration_correlation_key: str | None = None,
+    start_data: Mapping[str, Any] | None = None,
 ) -> ProcessInstanceModel:
+    start_data = json_values("start_data", start_data)
+    stored_start_data = submitted_metadata(submission_metadata, start_data)
+    # Metadata is shortened, so the workflow takes the values themselves.
+    start_data = _submitted_values(submission_metadata, start_data)
     ensure_user_belongs_to_tenant(
         session,
         tenant_id=tenant_id,
@@ -365,7 +380,8 @@ def initialize_process_instance_from_definition(
                 process_initiator_id=process_initiator_id,
                 bpmn_process_id=bpmn_process_id,
                 collaboration_correlation_key=collaboration_correlation_key,
-                submission_metadata=submission_metadata,
+                submission_metadata=stored_start_data,
+                start_data=start_data,
                 summary=summary,
                 process_version=process_version,
                 started_at=started_at,
@@ -380,7 +396,7 @@ def initialize_process_instance_from_definition(
     _require_start_condition(
         _require_source_bpmn_xml(process_definition),
         bpmn_process_id=bpmn_process_id,
-        submission_metadata=submission_metadata,
+        start_data=start_data,
     )
     process_instance, selected_process_id = _prepare_process_instance_from_definition(
         session,
@@ -388,7 +404,7 @@ def initialize_process_instance_from_definition(
         process_definition=process_definition,
         process_model_identifier=process_model_identifier,
         process_initiator_id=process_initiator_id,
-        submission_metadata=submission_metadata,
+        submission_metadata=stored_start_data,
         summary=summary,
         process_version=process_version,
         started_at=started_at,
@@ -404,6 +420,7 @@ def initialize_process_instance_from_definition(
         bpmn_process_id=selected_process_id,
         started_at=started_at,
         call_activity_resolver=call_activity_resolver,
+        start_data=start_data,
     )
 
 
@@ -416,6 +433,7 @@ def _initialize_process_instance_from_timer_start_definition(
     timer_start_task_spec_name: str,
     bpmn_process_id: str | None = None,
     started_at: datetime | None = None,
+    call_activity_resolver: CallActivityResolver | None = None,
 ) -> ProcessInstanceModel:
     ensure_user_belongs_to_tenant(
         session,
@@ -438,6 +456,7 @@ def _initialize_process_instance_from_timer_start_definition(
                 started_at=started_at,
                 start_event_id=timer_start_task_spec_name,
                 timer_start=True,
+                call_activity_resolver=call_activity_resolver,
             )
     process_model_identifier = process_definition.process_model_identifier or str(
         process_definition.id
@@ -469,6 +488,13 @@ def _initialize_process_instance_from_timer_start_definition(
             process_instance_id=process_instance.id,
             process_definition_id=process_definition.id,
         ),
+        call_activity_resolver=call_activity_resolver,
+        call_activity_context=CallActivityContext(
+            tenant_id=tenant_id,
+            called_element="",
+            parent_process_instance_id=process_instance.id,
+            parent_process_definition_id=process_definition.id,
+        ),
     )
     workflow._m8f_timer_start_occurrence_task_spec_name = (  # type: ignore[attr-defined]
         timer_start_task_spec_name
@@ -480,13 +506,11 @@ def _initialize_process_instance_from_timer_start_definition(
         workflow=workflow,
         occurred_at=occurred_at,
     )
-    _apply_metadata_to_workflow(
+    _seed_process_data(
+        session,
         workflow,
-        _load_process_instance_metadata_payload(
-            session,
-            tenant_id=tenant_id,
-            process_instance_id=process_instance.id,
-        ),
+        tenant_id=tenant_id,
+        process_instance_id=process_instance.id,
     )
     _cancel_conditional_starts(workflow, manual=False)
     try:
@@ -593,6 +617,7 @@ def _start_collaboration_participant(
     timer_start: bool = False,
     message_payload: dict[str, Any] | None = None,
     conditional_data: Mapping[str, Any] | None = None,
+    start_data: Mapping[str, Any] | None = None,
 ) -> ProcessInstanceModel:
     tenant_id = process_definition.m8f_tenant_id
     if collaboration_correlation_key is None:
@@ -653,11 +678,12 @@ def _start_collaboration_participant(
         workflow=workflow,
         occurred_at=occurred_at,
     )
-    _apply_metadata_to_workflow(
+    _seed_process_data(
+        session,
         workflow,
-        _load_process_instance_metadata_payload(
-            session, tenant_id=tenant_id, process_instance_id=process_instance.id
-        ),
+        tenant_id=tenant_id,
+        process_instance_id=process_instance.id,
+        start_data=start_data,
     )
     _activate_collaboration_start(
         workflow,
@@ -1064,7 +1090,9 @@ def advance_process_instance_workflow(
     completed_task_guid: str,
     completed_at: datetime | None = None,
     task_payload: Mapping[str, object] | None = None,
+    task_data: Mapping[str, Any] | None = None,
 ) -> ProcessInstanceModel:
+    task_data = json_values("task_data", task_data)
     process_instance = _load_process_instance(
         session,
         tenant_id=tenant_id,
@@ -1091,25 +1119,29 @@ def advance_process_instance_workflow(
         ),
     )
     completed_task = runtime_task(workflow, UUID(completed_task_guid))
+    submitted = _submitted_values(task_payload, task_data)
     if in_iteration(completed_task):
         # A loop iteration's submission stays on that iteration. It leaves only
         # through the loop's output mapping, never as process metadata.
-        completed_task.set_data(**_submitted_values(task_payload or {}))
+        completed_task.set_data(**submitted)
     else:
         _persist_task_payload(
             session,
             tenant_id=tenant_id,
             process_instance_id=process_instance_id,
-            task_payload=task_payload,
+            metadata=submitted_metadata(task_payload, task_data),
             completed_at=occurred_at,
         )
         _apply_metadata_to_task(
             workflow,
             completed_task,
-            _load_process_instance_metadata_payload(
+            _unapplied_metadata(
                 session,
+                workflow,
+                completed_task.data,
                 tenant_id=tenant_id,
                 process_instance_id=process_instance_id,
+                submitted=submitted,
             ),
         )
     searchable = _lock_searchable_instance(session, process_instance)
@@ -1152,7 +1184,7 @@ def advance_process_instance_workflow(
             workflow,
             completed_task,
             {**completed_task_values, **completed_task.data},
-            set(task_payload or {}),
+            set(submitted),
         )
 
     try:
@@ -1516,15 +1548,19 @@ def retry_errored_service_task_workflow_if_needed(
             process_definition_id=process_instance.bpmn_process_definition_id,
         ),
     )
-    metadata = _load_process_instance_metadata_payload(
+    # Each failed task is checked on its own: another branch, or an earlier
+    # retry, may have received a value that this task has not.
+    unapplied = partial(
+        _unapplied_metadata,
         session,
+        workflow,
         tenant_id=tenant_id,
         process_instance_id=process_instance.id,
     )
-    _apply_metadata_to_workflow(workflow, metadata)
+    _apply_metadata_to_workflow(workflow, unapplied(workflow.data))
 
     comp = coordinator(workflow)
-    compensation_retry = comp is not None and comp.retry(metadata)
+    compensation_retry = comp is not None and comp.retry(unapplied)
     managed_messages = has_managed_messages(workflow)
     persistent_data = has_data_stores(workflow)
     failed_tasks = (
@@ -1536,22 +1572,23 @@ def retry_errored_service_task_workflow_if_needed(
     if not failed_task_ids and not compensation_retry:
         return process_instance
 
-    retry_task_data = dict(workflow.data)
-    retry_task_data.update(metadata)
     if coordinator(workflow):
         # Preserve compensation throw occurrences and detached handler trees.
         # A branch reset can otherwise remove a throw that still owns undo work.
         for task_id in failed_task_ids:
             task = runtime_task(workflow, task_id)
-            task.data.update(metadata)
+            task.data.update(unapplied(task.data))
             task._set_state(TaskState.READY)
     elif not compensation_retry:
         for task_id in failed_task_ids:
             # Keep the consumed catch's output and inputs to the failed task.
-            task_data = dict(retry_task_data)
+            failed_data = runtime_task(workflow, task_id).data
+            repair = unapplied(failed_data)
+            # A copy: the reset merges the failed branch's values into it.
+            task_data = deepcopy(dict(workflow.data))
             if managed_messages:
-                task_data.update(runtime_task(workflow, task_id).data)
-                task_data.update(metadata)
+                task_data.update(failed_data)
+            task_data.update(repair)
             if persistent_data:
                 runtime_task(workflow, task_id).internal_data.pop(
                     "m8f_data_store_versions", None
@@ -1560,6 +1597,8 @@ def retry_errored_service_task_workflow_if_needed(
                     "m8f_data_store_outputs_written", None
                 )
             workflow.reset_from_task_id(task_id, data=task_data)
+            # The reset merges the parent's older values over task_data.
+            runtime_task(workflow, task_id).data.update(repair)
             if persistent_data:
                 refresh_data_store_task(runtime_task(workflow, task_id))
 
@@ -1828,10 +1867,16 @@ def _run_workflow_with_service_task_failure_handling(
             workflow, "_m8f_manual_retry_limits_by_scope", {}
         )
         if comp := coordinator(workflow):
-            comp.run(
-                retry_limits=retry_limits,
-                checkpoint_factory=_serialize_task_retry_checkpoint,
-            )
+            try:
+                comp.run(
+                    retry_limits=retry_limits,
+                    checkpoint_factory=_serialize_task_retry_checkpoint,
+                )
+            except Exception as exc:
+                # Import rejects error catchers in these models: this only keeps
+                # the details of the failure.
+                _throw_bpmn_error_from_task_code(workflow, exc)
+                raise
         else:
             _run_all_catching_bpmn_errors(
                 workflow,
@@ -1909,7 +1954,7 @@ def _run_all_catching_bpmn_errors(
     """Run the workflow, handing BPMN errors raised by task code to a catcher.
 
     A script's ``BpmnError`` or a connector's coded ``ServiceTaskExecutionError``
-    goes to the nearest waiting error boundary that matches its code.
+    goes to the nearest error boundary or event subprocess that matches its code.
     Any other failure, or one with no catcher, propagates unchanged.
     """
     original_run_next = workflow.run_next
@@ -1935,6 +1980,7 @@ def _run_all_catching_bpmn_errors(
             # checkpoint from its earlier failure. Drop it before serializing
             # the next pre-run image to prevent recursive snapshot growth.
             task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+            clear_own_error_details(task)
         scoped_limits = (
             retry_limits_by_scope.get(task.workflow.spec.name)
             if task is not None and retry_limits_by_scope is not None
@@ -1984,37 +2030,41 @@ def _run_all_catching_bpmn_errors(
 
 
 def _throw_bpmn_error_from_task_code(workflow: BpmnWorkflow, exc: Exception) -> bool:
-    """Deliver ``exc`` to a matching error catcher; True when one caught it."""
-    # Spiff wraps a script's exception without keeping it, raising the wrapper
-    # while handling it, so the script's own exception is the wrapper's context.
-    cause = exc.__context__ if isinstance(exc, WorkflowTaskException) else exc
-    if isinstance(cause, BpmnError):
-        code, message = cause.code, cause.message
-    elif isinstance(cause, ServiceTaskExecutionError) and cause.error_code:
-        code, message = cause.error_code, str(cause)
-    else:
-        return False
+    """Deliver ``exc`` to a matching error catcher; True when one caught it.
+
+    Uncaught, its details stay on the failed task, whichever run it failed in.
+    """
     failed = _failed_task(workflow, exc)
     if failed is None:
         return False
-    catcher = _nearest_error_catcher(failed, code)
-    if catcher is None:
-        return False
-    failed.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
-    # Spiff marked the task ERROR. Put it back to running so the interrupting
-    # boundary cancels it, as it would any activity it interrupts.
-    failed._set_state(TaskState.STARTED)
-    definition = catcher.task_spec.event_definition
-    catcher.task_spec.catch(
-        catcher, BpmnEvent(definition, payload={"code": code, "message": message})
-    )
-    catcher.task_spec._update(catcher)
-    # The error interrupts now: run the boundary so the activity is cancelled
-    # before any other ready task in it (another loop instance, a parallel
-    # path in a sub-process) gets to run.
-    if catcher.task_spec.cancel_activity and catcher.state == TaskState.READY:
-        catcher.run()
-    return True
+    # Spiff wraps a script's exception without keeping it, raising the wrapper
+    # while handling it, so the script's own exception is the wrapper's context.
+    cause = exc.__context__ if isinstance(exc, WorkflowTaskException) else exc
+    code: str | None = None
+    message: str | None
+    response_body = None
+    is_bpmn_error = False
+    if isinstance(cause, BpmnError):
+        code, message, is_bpmn_error = cause.code, cause.message, True
+    elif isinstance(cause, ServiceTaskExecutionError):
+        code, message = cause.error_code, str(cause)
+        response_body, is_bpmn_error = cause.response_body, bool(code)
+    elif isinstance(exc, WorkflowTaskException):
+        message = str(exc).strip()
+    else:
+        # The text of any other exception may carry internals such as SQL.
+        message = type(exc).__name__
+    if is_bpmn_error and throw_error_from_task_code(
+        failed, code=code, message=message, response_body=response_body
+    ):
+        failed.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
+        return True
+    # An uncaught error end event has recorded its own.
+    if ERROR_DETAILS_KEY not in failed.internal_data:
+        record_error_details(
+            failed, code=code, message=message, response_body=response_body
+        )
+    return False
 
 
 def _failed_task(workflow: BpmnWorkflow, exc: Exception) -> Any:
@@ -2031,37 +2081,6 @@ def _failed_task(workflow: BpmnWorkflow, exc: Exception) -> Any:
         for task in scope.get_tasks(state=TaskState.ERROR)
     }
     return next(iter(errored.values())) if len(errored) == 1 else None
-
-
-def _nearest_error_catcher(failed: Any, code: str) -> Any:
-    """The waiting error boundary closest to ``failed``.
-
-    Walks up from the failed task through its ancestors, and on through the
-    activity hosting each sub-process, so only a boundary attached to the
-    failing activity, or to an activity it runs inside (a sub-process or a
-    multi-instance activity), can catch. A boundary on a parallel sibling is
-    never on that path. Matches on the error code; a catcher with no code
-    catches every error. Error event subprocesses are not covered here.
-    """
-    task = failed
-    while task is not None:
-        # Spiff puts an activity and its boundary events under one split task.
-        for sibling in task.parent.children if task.parent else ():
-            definition = getattr(sibling.task_spec, "event_definition", None)
-            if (
-                isinstance(sibling.task_spec, BoundaryEvent)
-                and sibling.state == TaskState.WAITING
-                and isinstance(definition, ErrorEventDefinition)
-                and definition.code in (None, code)
-            ):
-                return sibling
-        if task.parent is None and task.workflow.parent_task_id is not None:
-            task = task.workflow.top_workflow.get_task_from_id(
-                task.workflow.parent_task_id
-            )
-        else:
-            task = task.parent
-    return None
 
 
 def _persist_workflow_task_failure_state_in_independent_session(
@@ -2348,7 +2367,7 @@ def _require_start_condition(
     bpmn_xml: str | bytes,
     *,
     bpmn_process_id: str | None,
-    submission_metadata: Mapping[str, Any] | None,
+    start_data: Mapping[str, Any],
 ) -> None:
     """Refuse to start a conditional-only process whose conditions are all false.
 
@@ -2381,7 +2400,7 @@ def _require_start_condition(
         conditions.append((definitions[0].findtext(f"{BPMN}condition") or "").strip())
     if not conditions:
         return
-    data = _submitted_values(submission_metadata or {})
+    data = dict(start_data)
     environment = _script_environment()
     holds = False
     # Every condition is evaluated, so a broken one is reported even when
@@ -3648,7 +3667,7 @@ def _collect_timer_start_payloads_for_definition(
     collaboration = process_definition.collaboration_metadata
     decision_sources = decision_sources_for_definition(process_definition)
     if collaboration is not None:
-        parser = _RuntimeSpiffBpmnParser(validator=None)
+        parser = _MetadataBpmnParser(validator=None)
         parser.add_bpmn_str(
             collaboration_parser_source(_coerce_xml_bytes(source_bpmn_xml))
         )
@@ -3666,9 +3685,11 @@ def _collect_timer_start_payloads_for_definition(
                 continue
             workflow = BpmnWorkflow(
                 spec,
-                parser.get_subprocess_specs(
-                    process_id, require_call_activity_specs=False
-                ),
+                {
+                    name: child
+                    for name, child in parser.get_subprocess_specs(process_id).items()
+                    if child is not None
+                },
             )
             _validate_timer_start_events(workflow)
             _prime_collaboration_start_events(workflow)
@@ -3683,6 +3704,7 @@ def _collect_timer_start_payloads_for_definition(
         dmn_xml=process_definition.source_dmn_xml,
         decision_sources=decision_sources,
         bpmn_process_id=None,
+        resolve_call_activities=False,
     )
     # Inspect top-level timer starts without executing any start path. This
     # avoids consuming a plain start or running due-start side effects such as
@@ -4000,18 +4022,16 @@ def _persist_task_payload(
     *,
     tenant_id: str,
     process_instance_id: int,
-    task_payload: Mapping[str, object] | None,
+    metadata: Mapping[str, str],
     completed_at: datetime,
 ) -> None:
-    if not task_payload:
-        return
-    for key, value in task_payload.items():
+    for key, value in metadata.items():
         upsert_process_instance_metadata(
             session,
             tenant_id=tenant_id,
             process_instance_id=process_instance_id,
-            key=str(key),
-            value=str(value),
+            key=key,
+            value=value,
             updated_at=completed_at,
             created_at=completed_at,
         )
@@ -4023,7 +4043,7 @@ def _apply_metadata_to_workflow(
 ) -> None:
     if not metadata:
         return
-    workflow.data.update(metadata)
+    workflow.data.update(deepcopy(dict(metadata)))
     workflow.task_tree.data.update(metadata)
     _forget_search_writes(workflow, metadata)
 
@@ -4035,7 +4055,8 @@ def _apply_metadata_to_task(
 ) -> None:
     if not metadata:
         return
-    workflow.data.update(metadata)
+    # A copy: a script that edits the task's value must not reach other branches.
+    workflow.data.update(deepcopy(dict(metadata)))
     task.set_data(**metadata)
     _forget_search_writes(workflow, metadata)
 
@@ -4048,32 +4069,110 @@ def _forget_search_writes(workflow: BpmnWorkflow, metadata: Mapping[str, Any]) -
         del written[name]
 
 
-def _load_process_instance_metadata_payload(
+def _seed_process_data(
     session: Session,
+    workflow: BpmnWorkflow,
     *,
     tenant_id: str,
     process_instance_id: int,
-) -> dict[str, Any]:
-    rows = get_process_instance_metadata(
+    start_data: Mapping[str, Any] | None = None,
+) -> None:
+    metadata = _unapplied_metadata(
         session,
+        workflow,
+        workflow.task_tree.data,
         tenant_id=tenant_id,
         process_instance_id=process_instance_id,
+        submitted=start_data,
     )
-    return _submitted_values({row.key: row.value for row in rows})
+    _apply_metadata_to_workflow(workflow, metadata)
 
 
-def _submitted_values(values: Mapping[str, object]) -> dict[str, Any]:
-    """Decode submitted values, leaving out ``lane_owners``.
+def _unapplied_metadata(
+    session: Session,
+    workflow: BpmnWorkflow,
+    data: Mapping[str, Any],
+    *,
+    tenant_id: str,
+    process_instance_id: int,
+    submitted: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """``submitted`` and the stored values ``data`` lacks, with their markers.
+
+    A marker travels with the task data, so a stored value reaches each branch
+    once and never overwrites what a later step of that branch wrote. The
+    result still delivers another branch's submission and an operator's upsert.
+    """
+    pending = _submitted_values(None, submitted)
+    # Reload the rows: the database may round the time or drop its offset, and
+    # later transactions see only what it stored. Every upsert flushes, so do not
+    # flush here: that would lock the process row, which a failed retry updates
+    # on a second connection.
+    rows = session.scalars(
+        select(ProcessInstanceMetadataModel)
+        .where(
+            ProcessInstanceMetadataModel.m8f_tenant_id == tenant_id,
+            ProcessInstanceMetadataModel.process_instance_id == process_instance_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    for row in rows:
+        if row.key == LANE_OWNERS_KEY:
+            continue
+        marker = f"{APPLIED_METADATA_PREFIX}{row.key}"
+        version = f"{as_utc(row.updated_at).isoformat()}|{row.value}"
+        stamp = hashlib.sha256(version.encode()).hexdigest()[:16]
+        if row.key not in pending:
+            if data.get(marker) == stamp:
+                continue
+            # The row is shortened text. Process data holds the value itself
+            # when this row came from a submission.
+            if workflow.data.get(marker) == stamp and row.key in workflow.data:
+                pending[row.key] = deepcopy(workflow.data[row.key])
+            else:
+                pending[row.key] = _coerce_metadata_value(row.value)
+        pending[marker] = stamp
+    return pending
+
+
+def submitted_metadata(
+    text: Mapping[str, object] | None, typed: Mapping[str, Any] | None
+) -> dict[str, str]:
+    """Submitted values as metadata text, cut to the column width."""
+    column = cast(String, ProcessInstanceMetadataModel.__table__.c.value.type)
+    values = {str(key): str(value) for key, value in (text or {}).items()}
+    for key, value in (typed or {}).items():
+        # Containers are Python literals, scalars are JSON text.
+        as_is = isinstance(value, (str, dict, list))
+        values[key] = str(value) if as_is else json.dumps(value)
+    return {key: value[: column.length] for key, value in values.items()}
+
+
+def json_values(name: str, values: Mapping[str, Any] | None) -> dict[str, Any]:
+    """A copy of typed input, or ``ValidationError`` if the state cannot hold it."""
+    try:
+        copied = json.loads(json.dumps(dict(values or {}), allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be JSON serializable") from exc
+    return cast(dict[str, Any], copied)
+
+
+def _submitted_values(
+    text: Mapping[str, object] | None, typed: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Submitted values for process data, leaving out ``lane_owners``.
 
     That key decides who may work on later tasks, so only the definition and the
     process's own scripts may set it. It is dropped rather than refused because
     a form can send back every value it was shown.
     """
-    return {
+    values = {
         str(key): _coerce_metadata_value(str(value))
-        for key, value in values.items()
-        if key != LANE_OWNERS_KEY
+        for key, value in (text or {}).items()
     }
+    values.update(typed or {})
+    values.pop(LANE_OWNERS_KEY, None)
+    return values
 
 
 def _coerce_metadata_value(value: str) -> Any:

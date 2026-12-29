@@ -28,6 +28,16 @@ and what each version part means.
   the lane group. The same goes for an owner named in the definition when a
   script's `lane_owners` leaves out their lane. Reassigning to, or takeover by,
   a named owner still needs no `task.reassign_cross_group`.
+- **Behavior change:** An error end event that nothing catches now puts the
+  process instance into error, like any other uncaught error. Before, it ended
+  its path and the instance could still complete. Models that relied on this
+  need a matching error boundary or error event subprocess, or a plain end
+  event. Uncaught escalations are still ignored.
+- **Behavior change:** Connector proxy errors no longer include the response
+  body in their message. It is on `ServiceTaskExecutionError.response_body`.
+- An error always interrupts the activity or scope that catches it, as BPMN 2.0
+  requires: `cancelActivity="false"` on an error boundary and
+  `isInterrupting="false"` on an error start event are ignored.
 
 - **Behavior change:** Overdue recurring cron timers inside a running process
   (intermediate catches, boundary timers, and event-subprocess timer starts)
@@ -50,6 +60,18 @@ and what each version part means.
   that allowance is disabled or exhausted, terminate the instance.
 
 ### Added
+
+- Error event subprocesses catch errors raised by task code: a script's
+  `BpmnError` and a connector's coded failure.
+- Connector proxy timeouts have the error code `ConnectorTimeout`, so error
+  boundaries and error event subprocesses can catch them.
+- The failed task and the event that caught its error keep the error's code,
+  message, time and source task. The error variable of an error end event
+  receives `code` and `message` when no `payloadExpression` is set.
+- `CompleteTaskCommand.task_data` and
+  `InitializeProcessInstanceFromDefinitionCommand.start_data` take typed values
+  that enter process data unchanged, at any length. `task_payload` and
+  `submission_metadata` still take text and convert it.
 
 - Typed process and task-local variable indexing for open and completed tasks, with
   tenant/model allowlists and resumable backfill.
@@ -82,6 +104,14 @@ and what each version part means.
   `source_dmn_xml`. Without decision sources, every definition runs
   exactly as before, including the single `source_dmn_xml` document and the
   no-op engine when a definition has no DMN.
+- Added the opt-in `commit_attempt` option to `RetryFailedTaskCommand` and
+  `retry_failed_task`. It commits the attempt and its lifecycle event before the
+  task runs, so a rollback or crash after an external call cannot restore the
+  used retry allowance. The default still leaves every write in the caller's
+  transaction. The option rejects SQLAlchemy transaction context-manager
+  blocks before committing, so callers do not leave a closed managed
+  transaction with a stranded attempt.
+
 - Added `CancelProcessInstanceCommand` and `cancel_process_instance` to cancel
   an active instance with undo (a suspended one must be resumed first): the main flow stops and the
   compensation handlers of completed work run newest first. Added the
@@ -94,6 +124,7 @@ and what each version part means.
 - Added `RetryProcessInstanceCommand.compensation_only` (default `False`). With
   `True`, the retry runs only when a compensation handler failed, and raises
   `InvalidStateError` otherwise.
+
 - Added `RetryFailedTaskCommand` and `retry_failed_task` for bounded, audited
   retries of one failed Service Task or Script Task run in its existing process
   instance, plus `GetTaskRetryAvailabilityQuery` for authorization-aware
@@ -129,11 +160,32 @@ and what each version part means.
   example from a pretty-printed BPMN file, now finds its decision. Before, it
   failed to start with "No DMN Diagram available" naming a decision that the
   DMN does define.
+- Timer Start definitions with external Call Activities now import and schedule
+  without resolving child processes. Scheduled timer occurrences accept a
+  tenant-aware Call Activity resolver and roll back partial starts on failure.
 - BPMN files with one executable pool next to black-box or non-executable pools
   import as single-process definitions again. Before, import required a Receive
   Task or a correlated message in the executable pool. Message events, Receive
   Tasks and correlation subscriptions in non-executable processes are no longer
   validated, and their conditional start events are no longer registered.
+- BPMN errors go to the nearest matching catcher whoever raises them. An outer
+  boundary no longer beats a nearer event subprocess, a multi-instance
+  sub-process's boundary catches an error end event inside it, and a boundary no
+  longer catches an error from another boundary's path.
+- An error or escalation handler that throws its own event again passes it
+  outward instead of starting itself without end.
+
+- Stored metadata no longer overwrites newer process data. Before, every task
+  completion and compensation retry wrote all submitted values back, undoing
+  changes made by scripts and call activity mappings. Event subprocesses started
+  from the old values too. Each stored value now reaches a branch once, and a
+  join, loop or event handler keeps the newest version of a submitted value. An
+  instance started on an earlier version applies its stored values one last
+  time per branch. Submitted text over 255 characters is cut in metadata instead
+  of failing on PostgreSQL.
+
+- Retrying a process gives each failed task the stored values it has not
+  received, even when another branch already has them.
 
 - Task variable search configuration rejects malformed or DTD-bearing BPMN XML
   with `ValidationError` and preserves existing allowlists and indexed values.
