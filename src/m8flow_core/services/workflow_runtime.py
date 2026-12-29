@@ -45,6 +45,7 @@ from m8flow_core.errors import (
     CompensationExecutionError,
     DataStoreConflictError,
     DataStoreExecutionError,
+    DecisionResolutionError,
     InvalidStateError,
     NotFoundError,
     ServiceTaskExecutionError,
@@ -109,6 +110,12 @@ from m8flow_core.services.compensation_runtime import (
     runtime_tasks,
 )
 from m8flow_core.services.data_stores import has_data_stores, refresh_data_store_task
+from m8flow_core.services.decision_parser import add_decision_sources
+from m8flow_core.services.decision_sources import (
+    DecisionSource,
+    decision_sources_for_definition,
+    require_no_decision_sources,
+)
 from m8flow_core.services.error_escalation_runtime import (
     ERROR_DETAILS_KEY,
     clear_own_error_details,
@@ -172,7 +179,10 @@ from m8flow_core.services.workflow_engine import (
 from m8flow_core.services.workflow_engine import (
     _coerce_xml_bytes as _coerce_xml_bytes,
 )
-from m8flow_core.services.workflow_engine import _MetadataBpmnParser
+from m8flow_core.services.workflow_engine import (
+    _MetadataBpmnParser,
+    _unwrap_core_parse_errors,
+)
 from m8flow_core.services.workflow_engine import (
     _restore_workflow as _restore_workflow,
 )
@@ -223,8 +233,15 @@ def initialize_process_instance_workflow(
     bpmn_process_id: str | None = None,
     started_at: datetime | None = None,
     call_activity_resolver: CallActivityResolver | None = None,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
     start_data: Mapping[str, Any] | None = None,
+    dmn_is_stored: bool = False,
 ) -> ProcessInstanceModel:
+    """Build and start an existing instance's workflow.
+
+    ``dmn_is_stored`` says ``dmn_xml`` is the definition's own stored DMN, which
+    its decision sources replace. A DMN the caller chose is never replaced.
+    """
     start_data = json_values("start_data", start_data)
     process_instance = _load_process_instance(
         session,
@@ -240,11 +257,27 @@ def initialize_process_instance_workflow(
         raise InvalidStateError("Cannot initialize a terminal process instance")
     if process_instance.workflow_state_json is not None:
         raise InvalidStateError("Process instance workflow already initialized")
+    if dmn_xml is not None and not dmn_is_stored:
+        # The caller chose this DMN: use it or fail, never drop it for sources.
+        if decision_sources is not None:
+            raise DecisionResolutionError(
+                "Pass either dmn_xml or decision_sources, not both"
+            )
+        if definition is not None:
+            require_no_decision_sources(
+                definition,
+                "the caller passed a single dmn_xml; pass decision_sources instead",
+            )
+    elif decision_sources is None and definition is not None:
+        # Same rules as every other start: ask the resolver, and fail instead of
+        # running the rules as no-ops when the definition needs sources.
+        decision_sources = decision_sources_for_definition(definition)
 
     occurred_at = _resolve_timestamp(started_at)
     workflow = _build_workflow(
         bpmn_xml=bpmn_xml,
         dmn_xml=dmn_xml,
+        decision_sources=decision_sources,
         bpmn_process_id=bpmn_process_id,
         data_store_session=session,
         service_task_context=_service_task_execution_context(
@@ -406,6 +439,7 @@ def initialize_process_instance_from_definition(
         process_instance_id=process_instance.id,
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
+        dmn_is_stored=True,
         bpmn_process_id=selected_process_id,
         started_at=started_at,
         call_activity_resolver=call_activity_resolver,
@@ -469,6 +503,7 @@ def _initialize_process_instance_from_timer_start_definition(
     workflow = _build_workflow(
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
+        decision_sources=decision_sources_for_definition(process_definition),
         bpmn_process_id=selected_process_id,
         data_store_session=session,
         service_task_context=_service_task_execution_context(
@@ -638,6 +673,7 @@ def _start_collaboration_participant(
     workflow = _build_workflow(
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
+        decision_sources=decision_sources_for_definition(process_definition),
         bpmn_process_id=selected_process_id,
         data_store_session=session,
         service_task_context=_service_task_execution_context(
@@ -1003,6 +1039,7 @@ def _initialize_process_instance_from_conditional_start(
     workflow = _build_workflow(
         bpmn_xml=_require_source_bpmn_xml(process_definition),
         dmn_xml=process_definition.source_dmn_xml,
+        decision_sources=decision_sources_for_definition(process_definition),
         bpmn_process_id=selected_process_id,
         service_task_context=_service_task_execution_context(
             tenant_id=tenant_id,
@@ -3651,26 +3688,32 @@ def _collect_timer_start_payloads_for_definition(
         return []
 
     collaboration = process_definition.collaboration_metadata
+    decision_sources = decision_sources_for_definition(process_definition)
     if collaboration is not None:
         parser = _MetadataBpmnParser(validator=None)
         parser.add_bpmn_str(
             collaboration_parser_source(_coerce_xml_bytes(source_bpmn_xml))
         )
-        if process_definition.source_dmn_xml is not None:
+        if decision_sources is not None:
+            add_decision_sources(parser, decision_sources)
+        elif process_definition.source_dmn_xml is not None:
             parser.add_dmn_str(_coerce_xml_bytes(process_definition.source_dmn_xml))
         payloads: list[dict[str, Any]] = []
         for process_id in collaboration["executable_process_ids"]:
-            spec = parser.get_spec(process_id)
+            with _unwrap_core_parse_errors():
+                spec = parser.get_spec(process_id)
             if not any(
                 _timer_definition(start.event_definition) is not None
                 for start in spec.bpmn_start_events
             ):
                 continue
+            with _unwrap_core_parse_errors():
+                subprocess_specs = parser.get_subprocess_specs(process_id)
             workflow = BpmnWorkflow(
                 spec,
                 {
                     name: child
-                    for name, child in parser.get_subprocess_specs(process_id).items()
+                    for name, child in subprocess_specs.items()
                     if child is not None
                 },
             )
@@ -3685,6 +3728,7 @@ def _collect_timer_start_payloads_for_definition(
     workflow = _build_workflow(
         bpmn_xml=source_bpmn_xml,
         dmn_xml=process_definition.source_dmn_xml,
+        decision_sources=decision_sources,
         bpmn_process_id=None,
         resolve_call_activities=False,
     )

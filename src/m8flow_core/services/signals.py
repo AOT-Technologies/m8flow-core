@@ -26,6 +26,7 @@ from m8flow_core.services.call_activities import (
     CallActivityContext,
     CallActivityResolver,
 )
+from m8flow_core.services.decision_sources import decision_sources_for_definition
 from m8flow_core.services.signal_registry import (
     PARALLEL_START_KEY_PREFIX,
     _ensure_registry,
@@ -396,6 +397,7 @@ def _start_signal_instance(
     workflow = runtime._build_workflow(
         bpmn_xml=source,
         dmn_xml=definition.source_dmn_xml,
+        decision_sources=decision_sources_for_definition(definition),
         bpmn_process_id=process_id,
         data_store_session=session,
         call_activity_resolver=call_activity_resolver,

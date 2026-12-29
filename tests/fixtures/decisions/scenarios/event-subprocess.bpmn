@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" id="Definitions_dmn_event_subprocess" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="dmn_event_subprocess" name="dmn_event_subprocess" isExecutable="true">
+    <bpmn:startEvent id="start" />
+    <bpmn:scriptTask id="set_order" name="Set order">
+      <bpmn:script>amount = 1500
+customer_type = "gold"</bpmn:script>
+    </bpmn:scriptTask>
+    <bpmn:businessRuleTask id="decide_discount" name="dmn2_discount">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_discount</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+    </bpmn:businessRuleTask>
+    <bpmn:subProcess id="work" name="Price order">
+      <bpmn:startEvent id="work_start" />
+      <bpmn:endEvent id="raise"><bpmn:errorEventDefinition errorRef="Error_review" /></bpmn:endEvent>
+      <bpmn:sequenceFlow id="Flow_work_start_raise" sourceRef="work_start" targetRef="raise" />
+    </bpmn:subProcess>
+    <bpmn:endEvent id="end" />
+    <bpmn:subProcess id="on_error" triggeredByEvent="true">
+      <bpmn:startEvent id="err_start"><bpmn:errorEventDefinition errorRef="Error_review" /></bpmn:startEvent>
+    <bpmn:businessRuleTask id="decide_risk" name="dmn2_risk">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_risk</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+    </bpmn:businessRuleTask>
+      <bpmn:endEvent id="err_end" />
+    <bpmn:sequenceFlow id="Flow_err_start_decide_risk" sourceRef="err_start" targetRef="decide_risk" />
+    <bpmn:sequenceFlow id="Flow_decide_risk_err_end" sourceRef="decide_risk" targetRef="err_end" />
+    </bpmn:subProcess>
+    <bpmn:sequenceFlow id="Flow_start_set_order" sourceRef="start" targetRef="set_order" />
+    <bpmn:sequenceFlow id="Flow_set_order_decide_discount" sourceRef="set_order" targetRef="decide_discount" />
+    <bpmn:sequenceFlow id="Flow_decide_discount_work" sourceRef="decide_discount" targetRef="work" />
+    <bpmn:sequenceFlow id="Flow_work_end" sourceRef="work" targetRef="end" />
+  </bpmn:process>
+  <bpmn:error id="Error_review" name="review" errorCode="review" />
+</bpmn:definitions>

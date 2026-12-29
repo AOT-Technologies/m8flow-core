@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:spiffworkflow="http://spiffworkflow.org/bpmn/schema/1.0/core" id="Definitions_dmn_child" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="dmn_child" name="dmn_child" isExecutable="true">
+    <bpmn:startEvent id="start" />
+    <bpmn:businessRuleTask id="decide_risk" name="dmn2_risk">
+      <bpmn:extensionElements>
+        <spiffworkflow:calledDecisionId>dmn2_risk</spiffworkflow:calledDecisionId>
+      </bpmn:extensionElements>
+    </bpmn:businessRuleTask>
+    <bpmn:endEvent id="end" />
+    <bpmn:sequenceFlow id="Flow_start_decide_risk" sourceRef="start" targetRef="decide_risk" />
+    <bpmn:sequenceFlow id="Flow_decide_risk_end" sourceRef="decide_risk" targetRef="end" />
+  </bpmn:process>
+</bpmn:definitions>

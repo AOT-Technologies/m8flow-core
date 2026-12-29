@@ -82,6 +82,35 @@ and what each version part means.
   holds. Owners release their tasks before reassignment, supervisors take over
   before completion, and conflicting claims raise `InvalidStateError`.
 
+- Business Rule Tasks can use decisions from several DMN documents, and from
+  documents that hold several decisions. A host passes `decision_sources`
+  (decision id to `DecisionSource`) to `ImportBpmnProcessDefinitionCommand`, and
+  installs a `DecisionSourceResolver` (`set_default_decision_source_resolver` or
+  `decision_source_resolver_scope`) that supplies the same sources whenever core
+  builds a workflow from the stored definition. `CallActivityDefinition` gains
+  an optional `decision_sources` field for called processes; processes can
+  share a decision from the same document. `InitializeProcessInstanceWorkflowCommand`
+  gains one too. With neither it nor `dmn_xml`, the command uses the instance's
+  stored definition like every other start. A `dmn_xml` passed to it is never
+  replaced by a resolver's sources; passing both, or a `dmn_xml` for a definition
+  imported with sources, fails with `DecisionResolutionError`. Missing, conflicting (one id from
+  two different documents), chained (DRD) and non-table decisions fail with
+  the new `DecisionResolutionError`, as does a build of a definition imported
+  with decision sources when no resolver supplies them. So does an invalid table,
+  including one in a subprocess, called process or compensation handler. An import without
+  `decision_sources` asks the active resolver, and validates what it returns.
+  A single `dmn_xml` document can't replace a decision that a call-activity
+  child or parent registered from decision sources; that fails with
+  `DecisionResolutionError` too. The same document may be shared between the
+  two paths in either order, including a document with several decisions.
+  Once any process in a workflow uses decision sources, every parent and called
+  process must supply the decisions it calls, through its own sources or its own
+  DMN. One that supplies neither now fails to start with
+  `DecisionResolutionError`, where its Business Rule Tasks did nothing before.
+  A re-import keeps a definition on decision sources unless it passes
+  `source_dmn_xml`. Without decision sources, every definition runs
+  exactly as before, including the single `source_dmn_xml` document and the
+  no-op engine when a definition has no DMN.
 - Added the opt-in `commit_attempt` option to `RetryFailedTaskCommand` and
   `retry_failed_task`. It commits the attempt and its lifecycle event before the
   task runs, so a rollback or crash after an external call cannot restore the
@@ -134,10 +163,13 @@ and what each version part means.
 
 ### Fixed
 
+- A Business Rule Task whose `calledDecisionId` has surrounding whitespace, for
+  example from a pretty-printed BPMN file, now finds its decision. Before, it
+  failed to start with "No DMN Diagram available" naming a decision that the
+  DMN does define.
 - Timer Start definitions with external Call Activities now import and schedule
   without resolving child processes. Scheduled timer occurrences accept a
   tenant-aware Call Activity resolver and roll back partial starts on failure.
-
 - BPMN files with one executable pool next to black-box or non-executable pools
   import as single-process definitions again. Before, import required a Receive
   Task or a correlated message in the executable pool. Message events, Receive

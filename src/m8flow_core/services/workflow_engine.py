@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from SpiffWorkflow.bpmn.parser.util import full_tag
@@ -42,6 +43,7 @@ from sqlalchemy.orm import Session
 
 from m8flow_core.errors import (
     CallActivityResolutionError,
+    DecisionResolutionError,
     ServiceTaskExecutionError,
     ValidationError,
 )
@@ -82,6 +84,15 @@ from m8flow_core.services.data_stores import (
     PersistentDataStore,
     bind_data_store_specs,
 )
+from m8flow_core.services.decision_parser import (
+    DefinitionDecisions,
+    add_decision_sources,
+    add_single_dmn,
+    check_decision_ownership,
+    reachable_process_ids,
+    registered_decision_ids,
+)
+from m8flow_core.services.decision_sources import DecisionSource
 from m8flow_core.services.error_escalation_runtime import (
     install_scoped_error_escalation_throw,
 )
@@ -221,8 +232,14 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
             _adapt_timer_cycle_literals(spec)
         return spec
 
-    def get_engine(self, decision_ref: str, node: object) -> Any:
-        if not self._use_noop_dmn_engine:
+    def get_engine(self, decision_ref: str | None, node: object) -> Any:
+        # A pretty-printed calledDecisionId carries surrounding whitespace that
+        # Spiff keeps; called_decision_ids() and the host both strip it. A task
+        # with no calledDecisionId has no reference at all.
+        decision_ref = (decision_ref or "").strip()
+        if not self._use_noop_dmn_engine or decision_ref in registered_decision_ids(
+            self
+        ):
             return super().get_engine(decision_ref, node)
         return _NoopDMNEngine(decision_ref)
 
@@ -275,23 +292,24 @@ def _parse_signal_specs(
     dmn_xml: str | bytes | None,
     bpmn_process_id: str | None,
     collaboration: Mapping[str, Any] | None = None,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Discover signal event specs without constructing an executable workflow."""
     parser = _MetadataBpmnParser(
         validator=None,
-        use_noop_dmn_engine=dmn_xml is None,
+        use_noop_dmn_engine=dmn_xml is None and decision_sources is None,
         manage_external_messages=collaboration is None,
     )
     selected_process_id = _add_bpmn_and_select_process(
         parser, _coerce_xml_bytes(bpmn_xml), bpmn_process_id, collaboration
     )
-    if dmn_xml is not None:
+    if decision_sources is not None:
+        add_decision_sources(parser, decision_sources)
+    elif dmn_xml is not None:
         parser.add_dmn_str(_coerce_xml_bytes(dmn_xml), filename="runtime-workflow.dmn")
-    spec = parser.get_spec(selected_process_id)
+    spec, all_specs = _parse_process_specs(parser, selected_process_id)
     subprocess_specs = {
-        name: child
-        for name, child in parser.get_subprocess_specs(selected_process_id).items()
-        if child is not None
+        name: child for name, child in all_specs.items() if child is not None
     }
     adapt_signal_definitions(spec, subprocess_specs)
     adapt_event_gateway_specs(spec, subprocess_specs)
@@ -493,6 +511,34 @@ class _RuntimeServiceTaskScriptEngine(PythonScriptEngine):
             ) from exc
 
 
+@contextmanager
+def _unwrap_core_parse_errors() -> Iterator[None]:
+    """Raise a core error that Spiff wrapped while parsing as itself.
+
+    Spiff parses embedded subprocesses, called processes and decision tables only
+    when their specs are requested, and wraps any error in its own
+    ``ValidationException``. Request specs inside this, so a core error reaches
+    the caller wherever it happens. Spiff's own errors are kept.
+    """
+    try:
+        yield
+    except SpiffValidationException as exc:
+        cause: BaseException | None = exc.__cause__ or exc.__context__
+        while cause is not None:
+            if isinstance(
+                cause, (CallActivityResolutionError, DecisionResolutionError)
+            ):
+                raise cause from exc
+            cause = cause.__cause__ or cause.__context__
+        raise
+
+
+def _parse_process_specs(parser: Any, process_id: str) -> tuple[Any, dict[str, Any]]:
+    """Parse a process and everything it runs; core errors stay core errors."""
+    with _unwrap_core_parse_errors():
+        return parser.get_spec(process_id), parser.get_subprocess_specs(process_id)
+
+
 def _build_workflow(
     *,
     bpmn_xml: str | bytes,
@@ -503,14 +549,17 @@ def _build_workflow(
     call_activity_resolver: CallActivityResolver | None = None,
     call_activity_context: CallActivityContext | None = None,
     collaboration: Mapping[str, Any] | None = None,
+    decision_sources: Mapping[str, DecisionSource] | None = None,
     resolve_call_activities: bool = True,
 ) -> BpmnWorkflow:
+    # With decision sources the stored single DMN is not loaded and every
+    # Business Rule Task gets a real engine; without them nothing changes.
     parser_type = (
         _RuntimeSpiffBpmnParser if resolve_call_activities else _MetadataBpmnParser
     )
     parser = parser_type(
         validator=None,
-        use_noop_dmn_engine=dmn_xml is None,
+        use_noop_dmn_engine=dmn_xml is None and decision_sources is None,
         manage_external_messages=collaboration is None,
     )
     source = _coerce_xml_bytes(bpmn_xml)
@@ -518,31 +567,36 @@ def _build_workflow(
         parser, source, bpmn_process_id, collaboration
     )
 
+    decision_owners: dict[str, DefinitionDecisions] = {}
     called_process_sources = (
         _load_called_process_definitions(
             parser,
             root_process_id=selected_process_id,
             resolver=call_activity_resolver,
             context=call_activity_context,
+            decision_owners=decision_owners,
         )
         if resolve_call_activities
         else {}
     )
-    if dmn_xml is not None:
-        parser.add_dmn_str(
+    supplied: dict[str, bytes] = {}
+    if decision_sources is not None:
+        supplied = add_decision_sources(parser, decision_sources)
+    elif dmn_xml is not None:
+        supplied = add_single_dmn(
+            parser,
             _coerce_xml_bytes(dmn_xml),
             filename="runtime-workflow.dmn",
         )
-    try:
-        spec = parser.get_spec(selected_process_id)
-    except SpiffValidationException as exc:
-        cause: BaseException | None = exc.__context__
-        while cause is not None:
-            if isinstance(cause, CallActivityResolutionError):
-                raise cause from exc
-            cause = cause.__cause__ or cause.__context__
-        raise
-    subprocess_specs = parser.get_subprocess_specs(selected_process_id)
+    check_decision_ownership(
+        parser,
+        reachable_process_ids(
+            parser, [selected_process_id, *parser.compensation_handlers.values()]
+        ),
+        decision_owners,
+        DefinitionDecisions("runtime workflow", decision_sources is not None, supplied),
+    )
+    spec, subprocess_specs = _parse_process_specs(parser, selected_process_id)
     if not resolve_call_activities:
         subprocess_specs = {
             name: child for name, child in subprocess_specs.items() if child is not None
@@ -551,7 +605,8 @@ def _build_workflow(
     for called_process_id, child_source_xml in called_process_sources.items():
         child_retry_limits = manual_retry_task_limits(child_source_xml)
         retry_limits_by_scope[called_process_id] = child_retry_limits
-        for scope_name in parser.get_subprocess_specs(called_process_id):
+        _, called_specs = _parse_process_specs(parser, called_process_id)
+        for scope_name in called_specs:
             retry_limits_by_scope[scope_name] = child_retry_limits
     if collaboration:
         _bind_collaboration_events(
@@ -598,8 +653,7 @@ def _build_workflow(
         comp = CompensationCoordinator(workflow, _WORKFLOW_SERIALIZER)
         comp.state["bindings"] = parser.compensation_bindings
         for handler_id, process_id in parser.compensation_handlers.items():
-            handler_spec = parser.get_spec(process_id)
-            handler_subs = parser.get_subprocess_specs(process_id)
+            handler_spec, handler_subs = _parse_process_specs(parser, process_id)
             adapt_signal_definitions(handler_spec, handler_subs)
             adapt_event_gateway_specs(handler_spec, handler_subs)
             comp.state["templates"][handler_id] = {
@@ -697,8 +751,13 @@ def _load_called_process_definitions(
     root_process_id: str,
     resolver: CallActivityResolver | None,
     context: CallActivityContext | None,
+    decision_owners: dict[str, DefinitionDecisions],
 ) -> dict[str, str | bytes]:
-    """Resolve recursive external call references into Spiff's parser."""
+    """Resolve recursive external call references into Spiff's parser.
+
+    Records in ``decision_owners`` which definition supplies the decisions of
+    each process it loads, including the other processes in the same file.
+    """
     pending = [root_process_id]
     inspected: set[str] = set()
     called_process_sources: dict[str, str | bytes] = {}
@@ -781,6 +840,7 @@ def _load_called_process_definitions(
                         f"match calledElement {called_element!r}"
                     )
                 called_process_sources[called_element] = definition.bpmn_xml
+                loaded_before = set(parser.process_parsers)
                 try:
                     parser.add_bpmn_str(
                         _coerce_xml_bytes(definition.bpmn_xml),
@@ -796,12 +856,25 @@ def _load_called_process_definitions(
                             f"Resolved BPMN does not contain executable process "
                             f"{definition.process_id!r}"
                         )
-                    if definition.dmn_xml is not None:
-                        parser.add_dmn_str(
+                    supplied: dict[str, bytes] = {}
+                    if definition.decision_sources is not None:
+                        supplied = add_decision_sources(
+                            parser, definition.decision_sources
+                        )
+                    elif definition.dmn_xml is not None:
+                        supplied = add_single_dmn(
+                            parser,
                             _coerce_xml_bytes(definition.dmn_xml),
                             filename=f"called-process-{called_element}.dmn",
                         )
-                except CallActivityResolutionError:
+                    owner = DefinitionDecisions(
+                        f"called process {called_element!r}",
+                        definition.decision_sources is not None,
+                        supplied,
+                    )
+                    for loaded_id in set(parser.process_parsers) - loaded_before:
+                        decision_owners[loaded_id] = owner
+                except (CallActivityResolutionError, DecisionResolutionError):
                     raise
                 except Exception as exc:
                     raise CallActivityResolutionError(

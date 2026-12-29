@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" xmlns:dmndi="https://www.omg.org/spec/DMN/20191111/DMNDI/" xmlns:dc="http://www.omg.org/spec/DMN/20180521/DC/" id="Definitions_dmn2_risk" name="Order risk" namespace="http://m8flow.org/dmn-testing">
+  <decision id="dmn2_risk" name="Order risk">
+    <decisionTable id="DecisionTable_dmn2_risk" hitPolicy="FIRST">
+      <input id="in_customer" label="Customer type"><inputExpression id="in_customer_expr" typeRef="string"><text>customer_type</text></inputExpression></input><input id="in_amount" label="Order amount"><inputExpression id="in_amount_expr" typeRef="number"><text>amount</text></inputExpression></input>
+      <output id="out_risk" label="Risk level" name="risk_level" typeRef="string" /><output id="out_review" label="Needs review" name="needs_review" typeRef="boolean" />
+      <rule id="Rule_dmn2_risk_1"><description>10000 or more is always high risk</description><inputEntry id="R1_in1"><text></text></inputEntry><inputEntry id="R1_in2"><text>&gt;= 10000</text></inputEntry><outputEntry id="R1_out1"><text>"high"</text></outputEntry><outputEntry id="R1_out2"><text>True</text></outputEntry></rule>
+      <rule id="Rule_dmn2_risk_2"><description>new customer, 2000 or more: medium</description><inputEntry id="R2_in1"><text>"new"</text></inputEntry><inputEntry id="R2_in2"><text>&gt;= 2000</text></inputEntry><outputEntry id="R2_out1"><text>"medium"</text></outputEntry><outputEntry id="R2_out2"><text>True</text></outputEntry></rule>
+      <rule id="Rule_dmn2_risk_3"><description>everything else: low</description><inputEntry id="R3_in1"><text></text></inputEntry><inputEntry id="R3_in2"><text></text></inputEntry><outputEntry id="R3_out1"><text>"low"</text></outputEntry><outputEntry id="R3_out2"><text>False</text></outputEntry></rule>
+    </decisionTable>
+  </decision>
+  <dmndi:DMNDI><dmndi:DMNDiagram><dmndi:DMNShape dmnElementRef="dmn2_risk"><dc:Bounds height="80" width="180" x="160" y="100" /></dmndi:DMNShape></dmndi:DMNDiagram></dmndi:DMNDI>
+</definitions>

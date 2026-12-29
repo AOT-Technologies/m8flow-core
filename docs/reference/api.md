@@ -269,6 +269,7 @@ It takes the following fields:
 | `created_at` | `datetime \| None` | No | |
 | `updated_at` | `datetime \| None` | No | |
 | `activate_signal_starts` | `bool` | No | Default `True`. A host that reconciles its own deployments can pass `False` to defer activation |
+| `decision_sources` | `Mapping[str, DecisionSource] \| None` | No | Decision id to source, for definitions whose Business Rule Tasks use more than one DMN document or more than one decision per document. When given, `source_dmn_xml` isn't loaded for validation. See [Decision sources](#decision-sources) |
 
 Returns `BpmnProcessDefinitionModel`. Importing a definition with a timer start
 event also creates or refreshes its scheduler jobs.
@@ -391,7 +392,9 @@ containing the current `tenant_id`, the exact `called_element`, and the parent
 process instance and definition IDs. It returns one `CallActivityDefinition`,
 `None` when no matching definition exists in that tenant, or a sequence of
 definitions. A sequence with more than one entry is reported as ambiguous.
-Each definition contains `process_id`, `bpmn_xml`, and optional `dmn_xml`;
+Each definition contains `process_id`, `bpmn_xml`, optional `dmn_xml`, and
+optional `decision_sources` (which replaces `dmn_xml` for that child; see
+[Decision sources](#decision-sources));
 `process_id` must exactly match `calledElement` and be an executable process in
 the returned BPMN. The host must scope its lookup by `context.tenant_id`.
 Resolving a called process that uses compensation raises
@@ -453,6 +456,87 @@ belong to the parent instance and use the parent definition's lane assignment
 properties; separate child instance IDs and child-specific assignment
 properties aren't modeled.
 
+### Decision sources
+
+By default a definition carries one DMN document, `source_dmn_xml`, and
+SpiffWorkflow registers the first decision in it. A host that needs more
+supplies *decision sources*: a mapping from each decision id to a
+`DecisionSource(decision_id, dmn_xml, file_name=None, origin="model",
+scope_key=None, library_version=None, version_tag=None)`. `dmn_xml` is the whole
+document holding the decision; several sources can share one document. Core
+uses only `decision_id`, `dmn_xml` and `file_name`; the other fields are for the
+host's own records.
+
+Sources reach a workflow build in two ways:
+
+1. **At import**, as `ImportBpmnProcessDefinitionCommand.decision_sources`.
+   Import then parses every process fully, so a missing decision or a broken
+   decision table fails the import instead of the first start. Sources passed
+   here aren't stored. When an import passes no `decision_sources` and its BPMN
+   calls decisions, core asks the active resolver (with `process_definition_id`
+   and `bpmn_identifier` set to `None`) and treats what it returns the same way.
+2. **Later builds** (starts, timer, signal and conditional starts, collaboration
+   participants) ask the active `DecisionSourceResolver`. It receives a
+   `DecisionResolutionContext` with `tenant_id`, `process_definition_id`,
+   `process_model_identifier`, `bpmn_identifier`, `bpmn_version_control_type`,
+   `bpmn_version_control_identifier`, `called_decision_ids`, `bpmn_xml` and
+   `session` (the definition's own session, not scoped to a tenant, so the
+   resolver reads in the same transaction), and returns the
+   mapping, or `None` to keep the single-document path. A definition imported
+   with `decision_sources` can't take that path: if no resolver is installed, or
+   the resolver returns `None`, its builds fail with `DecisionResolutionError`
+   instead of running its Business Rule Tasks as no-ops. A re-import without
+   decision sources keeps this. To return it to the single-document path,
+   re-import it with `source_dmn_xml`, with no resolver installed. Core doesn't ask the resolver for a BPMN that calls no
+   decisions. Install it once with
+   `set_default_decision_source_resolver(resolver)` (pass `None` to remove it),
+   or for one block with `decision_source_resolver_scope(resolver)`;
+   `decision_source_resolver_scope(None)` turns the default off inside the
+   block. Every process that starts or advances workflows must install it.
+   `context.session` is the definition's SQLAlchemy session and isn't scoped
+   to a tenant: filter the resolver's queries by `context.tenant_id`.
+
+With sources, `source_dmn_xml` isn't loaded and every Business Rule Task gets a
+real engine. As soon as any process in a build uses sources, every process that
+can run must get each decision it calls from its own definition: from its
+`decision_sources`, or from its own single DMN. A parent never runs a called
+process's table, or the other way round, and a process that calls a decision but
+supplies neither fails instead of doing nothing. Other processes in the same
+BPMN file that are never called aren't checked by a build; an import checks the
+whole file. These fail
+with `DecisionResolutionError`: a called decision without a source, a decision
+id defined twice in one document, a decision id
+registered from two different documents (including between a parent and a
+called process; the same document shared by several processes is registered
+once), a decision that isn't in its document, a decision that requires other decisions (DRD), and
+a decision that isn't a decision table. Exceptions raised by the resolver are
+wrapped in `DecisionResolutionError`.
+
+Decision tables are copied into the instance state when it starts, as before.
+A running instance never changes when its sources change; only instances
+started afterwards see new sources. `called_decision_ids(bpmn_xml)` returns the
+decision ids a BPMN document calls.
+
+```python
+def resolve_decisions(context: api.DecisionResolutionContext):
+    files = repository.release_dmn_files(
+        tenant_id=context.tenant_id,
+        model=context.process_model_identifier,
+        release=context.bpmn_version_control_identifier,
+    )
+    if files is None:
+        return None  # keep the single-DMN path
+    return {
+        decision_id: api.DecisionSource(decision_id, xml, file_name=name)
+        for name, xml in files.items()
+        for decision_id in decision_ids_in(xml)
+        if decision_id in context.called_decision_ids
+    }
+
+
+api.set_default_decision_source_resolver(resolve_decisions)
+```
+
 ### `InitializeProcessInstanceWorkflowCommand`
 
 Starts the workflow runtime for a process instance that already exists.
@@ -471,6 +555,17 @@ It takes the following fields:
 | `started_at` | `datetime \| None` | No |
 | `dmn_xml` | `str \| bytes \| None` | No |
 | `call_activity_resolver` | `CallActivityResolver \| None` | No |
+| `decision_sources` | `Mapping[str, DecisionSource] \| None` | No |
+
+With neither `dmn_xml` nor `decision_sources`, an instance that belongs to a
+stored definition gets that definition's sources the same way as any other
+start: from the active resolver, failing if the definition was imported with
+sources and none are found.
+
+A `dmn_xml` you pass is always the one used, and the resolver isn't asked for
+the instance's own definition. If that definition was imported with decision
+sources, or you pass `decision_sources` too, the command fails with
+`DecisionResolutionError` instead of ignoring one of them.
 
 Returns `ProcessInstanceModel`.
 
@@ -478,6 +573,9 @@ Raises:
 
 - `NotFoundError` if the process instance doesn't exist.
 - `InvalidStateError` if the instance is terminal or already initialized.
+- `DecisionResolutionError` if a decision source is missing, conflicting or
+  invalid, the definition needs decision sources and none are supplied, or
+  `dmn_xml` is passed where decision sources apply.
 - `ValidationError` if the BPMN or DMN fails to parse or validate, or a start
   condition fails to evaluate.
 - `StartConditionNotMetError` if every start event of the process is conditional
