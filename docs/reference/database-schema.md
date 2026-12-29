@@ -105,7 +105,9 @@ The `process_instance_business_key` migration adds the nullable, 255-character
 `process_instance.business_key`. The partial unique index
 `uq_process_instance_active_business_key` covers tenant, process model
 identifier, and key, for rows that have a key and whose status isn't
-`complete`, `terminated`, or `cancelled`. Existing instances have a null key.
+`complete`, `terminated`, or `cancelled`. The trigger
+`process_instance_business_key_fixed` refuses an update that changes a key.
+Existing instances have a null key.
 See [Business keys](api.md#business-keys).
 
 ### Correlation expression persistence

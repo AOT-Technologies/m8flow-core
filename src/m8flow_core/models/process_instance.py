@@ -10,12 +10,14 @@ from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
     String,
     and_,
+    event,
     inspect,
     text,
 )
@@ -245,3 +247,41 @@ class ProcessInstanceModel(M8fTenantScopedMixin, TenantScoped, Base):
             return None
         value = json_data.data.get(WORKFLOW_STATE_JSON_DATA_KEY)
         return value if isinstance(value, str) else None
+
+
+# The database also refuses a changed key, for updates that bypass the model. The
+# migration that adds the column repeats these statements.
+_POSTGRESQL_FUNCTION = """
+CREATE OR REPLACE FUNCTION process_instance_business_key_fixed() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'A business key cannot be changed after the instance is created'
+        USING ERRCODE = 'integrity_constraint_violation';
+END
+$$ LANGUAGE plpgsql
+"""
+_POSTGRESQL_TRIGGER = """
+CREATE TRIGGER process_instance_business_key_fixed
+BEFORE UPDATE OF business_key ON process_instance FOR EACH ROW
+WHEN (OLD.business_key IS DISTINCT FROM NEW.business_key)
+EXECUTE FUNCTION process_instance_business_key_fixed()
+"""
+_SQLITE_TRIGGER = """
+CREATE TRIGGER process_instance_business_key_fixed
+BEFORE UPDATE OF business_key ON process_instance
+WHEN OLD.business_key IS NOT NEW.business_key
+BEGIN
+    SELECT RAISE(
+        ABORT, 'A business key cannot be changed after the instance is created'
+    );
+END
+"""
+for _dialect, _statement in (
+    ("postgresql", _POSTGRESQL_FUNCTION),
+    ("postgresql", _POSTGRESQL_TRIGGER),
+    ("sqlite", _SQLITE_TRIGGER),
+):
+    event.listen(
+        ProcessInstanceModel.__table__,
+        "after_create",
+        DDL(_statement).execute_if(dialect=_dialect),
+    )

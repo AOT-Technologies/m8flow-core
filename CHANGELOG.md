@@ -72,7 +72,8 @@ and what each version part means.
   `DuplicateBusinessKeyError`, which names the holding instance. The key is free
   again once that instance is `complete`, `terminated`, or `cancelled`. Scripts,
   conditions, and service task parameters read it as `business_key`. Added
-  `normalize_business_key`. Keys need PostgreSQL or SQLite. Adds the
+  `normalize_business_key`. A key can't be changed later, and a database trigger
+  enforces that. Keys need PostgreSQL or SQLite. Adds the
   `process_instance_business_key` migration; existing instances have no key. See
   [Business keys](docs/reference/api.md#business-keys).
 - Error event subprocesses catch errors raised by task code: a script's

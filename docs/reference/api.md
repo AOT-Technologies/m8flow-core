@@ -639,7 +639,9 @@ from `ProcessInstanceModel.business_key`. Without one, nothing changes.
   database index enforces this, so of several starts at the same moment one
   succeeds. A start can wait briefly for another transaction that is using the
   same key.
-- The key can't be changed after the instance is created.
+- The key can't be changed after the instance is created. Setting it on the
+  model raises `InvalidStateError`, and a database trigger refuses any other
+  update.
 - Most starts save the instance before its first task runs. If your transaction
   rolls back or your application stops during the start, that instance stays in
   `not_started` or `error` and holds the key until you terminate it.

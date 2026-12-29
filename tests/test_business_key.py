@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -133,6 +133,24 @@ def test_key_cannot_be_added_later(session, actor) -> None:
 
     with pytest.raises(api.InvalidStateError, match="cannot be changed"):
         instance.business_key = "ORD-1"
+
+
+@pytest.mark.parametrize(
+    "before, after", [("ORD-1", "ORD-2"), ("ORD-1", None), (None, "ORD-1")]
+)
+def test_database_refuses_a_changed_key(session, actor, before, after) -> None:
+    instance = row(session, actor, key=before)
+    changed = update(ProcessInstanceModel).where(ProcessInstanceModel.id == instance.id)
+
+    with (
+        pytest.raises(IntegrityError, match="cannot be changed"),
+        session.begin_nested(),
+    ):
+        session.execute(changed.values(business_key=after))
+
+    session.execute(changed.values(business_key=before, status="complete"))
+    session.refresh(instance)
+    assert (instance.business_key, instance.status) == (before, "complete")
 
 
 def order(code: str = "pass") -> str:
