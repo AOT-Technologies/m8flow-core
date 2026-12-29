@@ -759,6 +759,263 @@ def test_single_dmns_still_replace_each_other_as_before() -> None:
     assert "dmn2_risk" in parser.dmn_parsers
 
 
+# ------------------------------------------- each process uses its own decisions
+
+
+def _supply(kind: str, dmn: str = RISK_DMN) -> dict:
+    if kind == "sources":
+        return {"decision_sources": {"dmn2_risk": api.DecisionSource("dmn2_risk", dmn)}}
+    return {"dmn_xml": dmn} if kind == "dmn" else {}
+
+
+def _bpmn(*processes: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"'
+        f' xmlns:spiffworkflow="{SPIFF_NS}" id="d">'
+        f"{''.join(processes)}</bpmn:definitions>"
+    )
+
+
+def _process(process_id: str, *steps: tuple[str, str], nested: bool = False) -> str:
+    """start -> steps -> end; ids are unique per process. A step is
+    ("rule", decision id) or ("call", process id)."""
+    start, end = f"{process_id}_start", f"{process_id}_end"
+    chain, nodes = [start], []
+    for index, (kind, target) in enumerate(steps):
+        node_id = f"{process_id}_{index}"
+        chain.append(node_id)
+        nodes.append(
+            _brt(node_id, target)
+            if kind == "rule"
+            else f'<bpmn:callActivity id="{node_id}" calledElement="{target}"/>'
+        )
+    chain.append(end)
+    flows = "".join(_flow(a, b) for a, b in zip(chain, chain[1:], strict=False))
+    body = (
+        f'<bpmn:startEvent id="{start}"/>{"".join(nodes)}'
+        f'<bpmn:endEvent id="{end}"/>{flows}'
+    )
+    if nested:
+        sub = f"{process_id}_sub"
+        body = (
+            f'<bpmn:startEvent id="{sub}_start"/><bpmn:subProcess id="{sub}">{body}'
+            f'</bpmn:subProcess><bpmn:endEvent id="{sub}_end"/>'
+            f"{_flow(f'{sub}_start', sub)}{_flow(sub, f'{sub}_end')}"
+        )
+    return f'<bpmn:process id="{process_id}" isExecutable="true">{body}</bpmn:process>'
+
+
+RULE = ("rule", "dmn2_risk")
+UNRELATED = _process("unrelated", ("rule", "dmn2_unrelated"))
+
+
+def _run(root: str, children: dict[str, tuple[str, dict]] | None = None, **supply):
+    """Build and run ``root``; return the ids of the tasks whose table ran."""
+    children = children or {}
+
+    def resolve(context):
+        bpmn, child_supply = children[context.called_element]
+        return api.CallActivityDefinition(context.called_element, bpmn, **child_supply)
+
+    workflow = _build_workflow(
+        bpmn_xml=root,
+        dmn_xml=supply.get("dmn_xml"),
+        decision_sources=supply.get("decision_sources"),
+        bpmn_process_id="root",
+        call_activity_resolver=resolve,
+        call_activity_context=_call_context(),
+    )
+    for task in workflow.get_tasks():
+        task.data.update(amount=12000, customer_type="regular")
+    ran = {}
+
+    def before(task):
+        if type(task.task_spec).__name__ == "BusinessRuleTask":
+            task.data.pop("risk_level", None)
+
+    def after(task):
+        if type(task.task_spec).__name__ == "BusinessRuleTask":
+            ran[task.task_spec.bpmn_id] = task.data.get("risk_level")
+
+    workflow.do_engine_steps(will_complete_task=before, did_complete_task=after)
+    assert workflow.completed
+    return ran
+
+
+@pytest.mark.parametrize("child", ["none", "dmn", "sources"])
+@pytest.mark.parametrize("parent", ["none", "dmn", "sources"])
+def test_parent_and_child_calling_one_decision_id(parent: str, child: str) -> None:
+    """Every pairing of what the two supply, for the same decision id."""
+    root = _bpmn(_process("root", RULE, ("call", "child")))
+    children = {"child": (_bpmn(_process("child", RULE)), _supply(child))}
+    if "sources" in (parent, child) and "none" in (parent, child):
+        label = "runtime workflow" if parent == "none" else "called process 'child'"
+        with pytest.raises(
+            api.DecisionResolutionError,
+            match=f"No decision source for 'dmn2_risk' \\({label}\\)",
+        ):
+            _run(root, children, **_supply(parent))
+        return
+    # Without sources the parent's DMN decides for the whole build, as before.
+    expected = None if parent == "none" else "high"
+    assert _run(root, children, **_supply(parent)) == {
+        "root_0": expected,
+        "child_0": expected,
+    }
+
+
+@pytest.mark.parametrize(
+    ("parent", "child"),
+    [("sources", "sources"), ("sources", "dmn"), ("dmn", "sources")],
+)
+def test_parent_and_child_with_different_documents_fail(parent, child) -> None:
+    root = _bpmn(_process("root", RULE, ("call", "child")))
+    children = {
+        "child": (_bpmn(_process("child", RULE)), _supply(child, OTHER_RISK_DMN))
+    }
+    with pytest.raises(api.DecisionResolutionError, match="more than once"):
+        _run(root, children, **_supply(parent))
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["plain", "in-subprocess"])
+@pytest.mark.parametrize("bare", ["one", "two"])
+def test_sibling_without_sources_never_runs_the_other_ones_table(bare, nested) -> None:
+    root = _bpmn(_process("root", ("call", "one"), ("call", "two"), nested=nested))
+    children = {
+        name: (
+            _bpmn(_process(name, RULE, nested=nested)),
+            _supply("none" if name == bare else "sources"),
+        )
+        for name in ("one", "two")
+    }
+    with pytest.raises(
+        api.DecisionResolutionError, match=f"\\(called process '{bare}'\\)"
+    ):
+        _run(root, children)
+
+
+def test_grandchild_without_sources_never_runs_the_parents_table() -> None:
+    root = _bpmn(_process("root", RULE, ("call", "child")))
+    children = {
+        "child": (_bpmn(_process("child", ("call", "grandchild"))), {}),
+        "grandchild": (_bpmn(_process("grandchild", RULE)), {}),
+    }
+    with pytest.raises(
+        api.DecisionResolutionError, match="called process 'grandchild'"
+    ):
+        _run(root, children, **_supply("sources"))
+
+
+def test_child_single_dmn_runs_beside_a_sibling_with_sources() -> None:
+    root = _bpmn(_process("root", ("call", "one"), ("call", "two")))
+    discount = {
+        "decision_sources": {
+            "dmn2_discount": api.DecisionSource("dmn2_discount", DISCOUNT_DMN)
+        }
+    }
+    children = {
+        "one": (_bpmn(_process("one", RULE)), _supply("dmn")),
+        "two": (_bpmn(_process("two")), discount),
+    }
+    assert _run(root, children) == {"one_0": "high"}
+
+
+def test_single_dmns_cannot_replace_each_other_in_a_build_with_sources() -> None:
+    root = _bpmn(_process("root", *(("call", n) for n in ("one", "two", "three"))))
+    children = {
+        "one": (_bpmn(_process("one", RULE)), _supply("dmn")),
+        "two": (_bpmn(_process("two", RULE)), _supply("dmn", OTHER_RISK_DMN)),
+        "three": (_bpmn(_process("three")), {"decision_sources": {}}),
+    }
+    with pytest.raises(api.DecisionResolutionError, match="more than once"):
+        _run(root, children)
+
+
+def test_processes_that_call_no_decision_need_no_sources() -> None:
+    root = _bpmn(_process("root", ("call", "bare"), ("call", "child")))
+    children = {
+        "bare": (_bpmn(_process("bare")), {}),
+        "child": (_bpmn(_process("child", RULE)), _supply("sources")),
+    }
+    assert _run(root, children) == {"child_0": "high"}
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["plain", "in-subprocess"])
+def test_unrelated_process_in_a_file_needs_no_source(nested: bool) -> None:
+    root = _bpmn(_process("root", RULE, ("call", "child"), nested=nested), UNRELATED)
+    child = _bpmn(
+        _process("child", RULE, nested=nested),
+        UNRELATED.replace("unrelated", "other"),
+    )
+    ran = _run(root, {"child": (child, _supply("sources"))}, **_supply("sources"))
+    assert ran == {"root_0": "high", "child_0": "high"}
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["plain", "in-subprocess"])
+def test_same_file_process_a_child_calls_is_still_checked(nested: bool) -> None:
+    """Its decision must come from the child's file, not the parent's sources."""
+    root = _bpmn(_process("root", RULE, ("call", "child")))
+    child = _bpmn(
+        _process("child", ("call", "helper"), nested=nested), _process("helper", RULE)
+    )
+    ran = _run(root, {"child": (child, _supply("sources"))}, **_supply("sources"))
+    assert ran == {"root_0": "high", "helper_0": "high"}
+    with pytest.raises(api.DecisionResolutionError, match="called process 'child'"):
+        _run(root, {"child": (child, {})}, **_supply("sources"))
+
+
+def test_same_file_process_the_root_calls_is_still_checked() -> None:
+    root = _bpmn(
+        _process("root", ("call", "helper")),
+        _process("helper", ("rule", "dmn2_unrelated")),
+    )
+    with pytest.raises(api.DecisionResolutionError, match="'dmn2_unrelated'"):
+        _run(root, **_supply("sources"))
+
+
+def test_processes_calling_each_other_are_checked_once() -> None:
+    from m8flow_core.services.decision_parser import reachable_process_ids
+
+    parser = _RuntimeSpiffBpmnParser(validator=None, use_noop_dmn_engine=False)
+    parser.add_bpmn_str(
+        _bpmn(
+            _process("root", ("call", "child"), ("call", "absent")),
+            _process("child", ("call", "root")),
+            UNRELATED,
+        ).encode()
+    )
+    assert reachable_process_ids(parser, ["root"]) == ["root", "child"]
+
+
+def test_decision_in_a_compensation_handler_is_still_checked() -> None:
+    handler = _brt("undo", "dmn2_unrelated").replace(
+        'id="undo"', 'id="undo" isForCompensation="true"'
+    )
+    root = _bpmn(
+        _process("root", RULE).replace(
+            "</bpmn:process>",
+            '<bpmn:boundaryEvent id="comp" attachedToRef="root_0" '
+            'cancelActivity="false"><bpmn:compensateEventDefinition/>'
+            f"</bpmn:boundaryEvent>{handler}"
+            '<bpmn:association id="a" sourceRef="comp" targetRef="undo"/>'
+            "</bpmn:process>",
+        )
+    )
+    with pytest.raises(
+        api.DecisionResolutionError, match="No decision source for 'dmn2_unrelated'"
+    ):
+        _run(root, **_supply("sources"))
+
+
+def test_rule_task_without_a_decision_id_keeps_the_no_op_engine() -> None:
+    root = _bpmn(_process("root", RULE)).replace(
+        "<spiffworkflow:calledDecisionId>dmn2_risk</spiffworkflow:calledDecisionId>",
+        "",
+    )
+    assert _run(root) == {"root_0": None}
+
+
 # ------------------------------------------------------- import, start, resolver
 
 

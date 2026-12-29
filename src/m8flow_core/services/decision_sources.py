@@ -140,9 +140,14 @@ def called_decision_ids(bpmn_xml: str | bytes | None) -> frozenset[str]:
         )
     except etree.XMLSyntaxError:
         return frozenset()
+    return decision_ids_in(root)
+
+
+def decision_ids_in(node: Any) -> frozenset[str]:
+    """Decision ids named by ``calledDecisionId`` inside one parsed element."""
     return frozenset(
         text
-        for element in root.iter()
+        for element in node.iter()
         if isinstance(element.tag, str)
         and etree.QName(element).localname == "calledDecisionId"
         and (text := (element.text or "").strip())
@@ -315,6 +320,7 @@ __all__ = [
     "active_decision_source_resolver",
     "attach_import_decision_sources",
     "called_decision_ids",
+    "decision_ids_in",
     "decision_source_resolver_scope",
     "decision_sources_for_definition",
     "normalize_decision_sources",

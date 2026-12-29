@@ -84,15 +84,14 @@ from m8flow_core.services.data_stores import (
     bind_data_store_specs,
 )
 from m8flow_core.services.decision_parser import (
+    DefinitionDecisions,
     add_decision_sources,
     add_single_dmn,
+    check_decision_ownership,
+    reachable_process_ids,
     registered_decision_ids,
-    require_called_decisions,
 )
-from m8flow_core.services.decision_sources import (
-    DecisionSource,
-    called_decision_ids,
-)
+from m8flow_core.services.decision_sources import DecisionSource
 from m8flow_core.services.error_escalation_runtime import (
     install_scoped_error_escalation_throw,
 )
@@ -232,10 +231,11 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
             _adapt_timer_cycle_literals(spec)
         return spec
 
-    def get_engine(self, decision_ref: str, node: object) -> Any:
+    def get_engine(self, decision_ref: str | None, node: object) -> Any:
         # A pretty-printed calledDecisionId carries surrounding whitespace that
-        # Spiff keeps; called_decision_ids() and the host both strip it.
-        decision_ref = decision_ref.strip()
+        # Spiff keeps; called_decision_ids() and the host both strip it. A task
+        # with no calledDecisionId has no reference at all.
+        decision_ref = (decision_ref or "").strip()
         if not self._use_noop_dmn_engine or decision_ref in registered_decision_ids(
             self
         ):
@@ -540,29 +540,35 @@ def _build_workflow(
         parser, source, bpmn_process_id, collaboration
     )
 
+    decision_owners: dict[str, DefinitionDecisions] = {}
     called_process_sources = (
         _load_called_process_definitions(
             parser,
             root_process_id=selected_process_id,
             resolver=call_activity_resolver,
             context=call_activity_context,
+            decision_owners=decision_owners,
         )
         if resolve_call_activities
         else {}
     )
+    supplied: dict[str, bytes] = {}
     if decision_sources is not None:
-        add_decision_sources(parser, decision_sources)
-        require_called_decisions(
-            decision_sources,
-            called_decision_ids(source),
-            context="runtime workflow",
-        )
+        supplied = add_decision_sources(parser, decision_sources)
     elif dmn_xml is not None:
-        add_single_dmn(
+        supplied = add_single_dmn(
             parser,
             _coerce_xml_bytes(dmn_xml),
             filename="runtime-workflow.dmn",
         )
+    check_decision_ownership(
+        parser,
+        reachable_process_ids(
+            parser, [selected_process_id, *parser.compensation_handlers.values()]
+        ),
+        decision_owners,
+        DefinitionDecisions("runtime workflow", decision_sources is not None, supplied),
+    )
     try:
         spec = parser.get_spec(selected_process_id)
     except SpiffValidationException as exc:
@@ -729,8 +735,13 @@ def _load_called_process_definitions(
     root_process_id: str,
     resolver: CallActivityResolver | None,
     context: CallActivityContext | None,
+    decision_owners: dict[str, DefinitionDecisions],
 ) -> dict[str, str | bytes]:
-    """Resolve recursive external call references into Spiff's parser."""
+    """Resolve recursive external call references into Spiff's parser.
+
+    Records in ``decision_owners`` which definition supplies the decisions of
+    each process it loads, including the other processes in the same file.
+    """
     pending = [root_process_id]
     inspected: set[str] = set()
     called_process_sources: dict[str, str | bytes] = {}
@@ -813,6 +824,7 @@ def _load_called_process_definitions(
                         f"match calledElement {called_element!r}"
                     )
                 called_process_sources[called_element] = definition.bpmn_xml
+                loaded_before = set(parser.process_parsers)
                 try:
                     parser.add_bpmn_str(
                         _coerce_xml_bytes(definition.bpmn_xml),
@@ -828,19 +840,24 @@ def _load_called_process_definitions(
                             f"Resolved BPMN does not contain executable process "
                             f"{definition.process_id!r}"
                         )
+                    supplied: dict[str, bytes] = {}
                     if definition.decision_sources is not None:
-                        add_decision_sources(parser, definition.decision_sources)
-                        require_called_decisions(
-                            definition.decision_sources,
-                            called_decision_ids(definition.bpmn_xml),
-                            context=f"called process {called_element!r}",
+                        supplied = add_decision_sources(
+                            parser, definition.decision_sources
                         )
                     elif definition.dmn_xml is not None:
-                        add_single_dmn(
+                        supplied = add_single_dmn(
                             parser,
                             _coerce_xml_bytes(definition.dmn_xml),
                             filename=f"called-process-{called_element}.dmn",
                         )
+                    owner = DefinitionDecisions(
+                        f"called process {called_element!r}",
+                        definition.decision_sources is not None,
+                        supplied,
+                    )
+                    for loaded_id in set(parser.process_parsers) - loaded_before:
+                        decision_owners[loaded_id] = owner
                 except (CallActivityResolutionError, DecisionResolutionError):
                     raise
                 except Exception as exc:

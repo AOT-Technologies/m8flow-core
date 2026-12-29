@@ -100,6 +100,10 @@ and what each version part means.
   child or parent registered from decision sources; that fails with
   `DecisionResolutionError` too. The same document may be shared between the
   two paths in either order, including a document with several decisions.
+  Once any process in a workflow uses decision sources, every parent and called
+  process must supply the decisions it calls, through its own sources or its own
+  DMN. One that supplies neither now fails to start with
+  `DecisionResolutionError`, where its Business Rule Tasks did nothing before.
   A re-import keeps a definition on decision sources unless it passes
   `source_dmn_xml`. Without decision sources, every definition runs
   exactly as before, including the single `source_dmn_xml` document and the

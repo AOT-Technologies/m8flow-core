@@ -480,7 +480,7 @@ Sources reach a workflow build in two ways:
    `DecisionResolutionContext` with `tenant_id`, `process_definition_id`,
    `process_model_identifier`, `bpmn_identifier`, `bpmn_version_control_type`,
    `bpmn_version_control_identifier`, `called_decision_ids`, `bpmn_xml` and
-   `session` (the definition's own session, already scoped to the tenant, so the
+   `session` (the definition's own session, not scoped to a tenant, so the
    resolver reads in the same transaction), and returns the
    mapping, or `None` to keep the single-document path. A definition imported
    with `decision_sources` can't take that path: if no resolver is installed, or
@@ -497,8 +497,13 @@ Sources reach a workflow build in two ways:
    to a tenant: filter the resolver's queries by `context.tenant_id`.
 
 With sources, `source_dmn_xml` isn't loaded and every Business Rule Task gets a
-real engine. Each called decision must have a source of its own process: a
-parent never runs a called process's table, or the other way round. These fail
+real engine. As soon as any process in a build uses sources, every process that
+can run must get each decision it calls from its own definition: from its
+`decision_sources`, or from its own single DMN. A parent never runs a called
+process's table, or the other way round, and a process that calls a decision but
+supplies neither fails instead of doing nothing. Other processes in the same
+BPMN file that are never called aren't checked by a build; an import checks the
+whole file. These fail
 with `DecisionResolutionError`: a called decision without a source, a decision
 id defined twice in one document, a decision id
 registered from two different documents (including between a parent and a

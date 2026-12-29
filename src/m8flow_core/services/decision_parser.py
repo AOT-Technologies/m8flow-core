@@ -17,7 +17,8 @@ specs are the standard ``BusinessRuleTask`` with a ``DMNEngine``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from lxml import etree
@@ -27,12 +28,26 @@ from SpiffWorkflow.dmn.specs.model import Decision
 from m8flow_core.errors import DecisionResolutionError
 from m8flow_core.services.decision_sources import (
     DecisionSource,
+    decision_ids_in,
     normalize_decision_sources,
 )
 
 _REGISTERED_IDS_ATTRIBUTE = "_m8f_decision_ids"
 _REGISTERED_DOCUMENTS_ATTRIBUTE = "_m8f_decision_documents"
 _UNSUPPORTED_DECISION_CHILDREN = frozenset({"informationRequirement"})
+
+
+@dataclass(frozen=True, slots=True)
+class DefinitionDecisions:
+    """The decisions one definition in a build supplies for its own processes.
+
+    ``documents`` maps each decision id to the DMN document that defines it.
+    It is empty for a definition with neither decision sources nor a DMN.
+    """
+
+    label: str
+    uses_sources: bool = False
+    documents: Mapping[str, bytes] = field(default_factory=dict)
 
 
 class SingleDecisionDmnParser(DMNParser):
@@ -88,7 +103,7 @@ def registered_decision_ids(parser: Any) -> set[str]:
 
 def add_decision_sources(
     parser: Any, sources: Mapping[str, DecisionSource] | None
-) -> None:
+) -> dict[str, bytes]:
     """Register every decision in ``sources`` on ``parser``.
 
     With ``sources=None`` this does nothing. The same decision from the same
@@ -96,11 +111,12 @@ def add_decision_sources(
     children, is registered once. A decision id already registered from a
     different document (or through the single-DMN path) is an error, as is a
     decision that is missing from its document or is not a plain decision
-    table.
+    table. Returns the document of each decision in ``sources``.
     """
     normalized = normalize_decision_sources(sources)
     if not normalized:
-        return
+        return {}
+    supplied: dict[str, bytes] = {}
     documents: dict[tuple[str | None, bytes], tuple[Any, dict[str, str]]] = {}
     registered = registered_decision_ids(parser)
     documents_by_id: dict[str, bytes] = getattr(
@@ -113,6 +129,7 @@ def add_decision_sources(
             if isinstance(source.dmn_xml, str)
             else bytes(source.dmn_xml)
         )
+        supplied[decision_id] = xml
         key = (source.file_name, xml)
         if key not in documents:
             documents[key] = _parse_document(parser, xml, source.file_name)
@@ -141,20 +158,27 @@ def add_decision_sources(
         parser.dmn_parsers_by_name[dmn_parser.get_name()] = dmn_parser
         registered.add(decision_id)
         documents_by_id[decision_id] = xml
+    return supplied
 
 
-def add_single_dmn(parser: Any, dmn_xml: bytes, *, filename: str) -> None:
+def add_single_dmn(parser: Any, dmn_xml: bytes, *, filename: str) -> dict[str, bytes]:
     """Load a whole DMN document the single-DMN way, without replacing sources.
 
     Spiff's ``add_dmn_str`` silently replaces a decision id that is already
     registered. A decision registered by :func:`add_decision_sources`, for
     example by a call-activity child, must not be replaced by a different
     document; the same document is allowed. The document is recorded, so
-    decision sources that supply it later share it, in either order.
+    decision sources that supply it later share it, in either order. Returns
+    the document of the decision it defines.
     """
     registered = registered_decision_ids(parser)
     before = dict(parser.dmn_parsers)
     parser.add_dmn_str(dmn_xml, filename=filename)
+    supplied = {
+        decision_id: dmn_xml
+        for decision_id, dmn_parser in parser.dmn_parsers.items()
+        if dmn_parser is not before.get(decision_id)
+    }
     documents_by_id: dict[str, bytes] = getattr(
         parser, _REGISTERED_DOCUMENTS_ATTRIBUTE, {}
     )
@@ -180,6 +204,7 @@ def add_single_dmn(parser: Any, dmn_xml: bytes, *, filename: str) -> None:
     for decision_id, dmn_parser in parser.dmn_parsers.items():
         if dmn_parser is not before.get(decision_id):
             documents_by_id[decision_id] = dmn_xml
+    return supplied
 
 
 def require_called_decisions(
@@ -190,15 +215,71 @@ def require_called_decisions(
 ) -> None:
     """Fail clearly when a called decision is missing from ``sources``.
 
-    Checked against the process's own sources, not the shared parser: a
-    call-activity child's decision must never stand in for one its parent
-    lacks.
+    An import uses this for the whole document. A workflow build uses
+    :func:`check_decision_ownership`, which covers only what can run.
     """
     missing = sorted(set(called) - set(normalize_decision_sources(sources) or {}))
     if missing:
         raise DecisionResolutionError(
             f"No decision source for {', '.join(repr(m) for m in missing)} ({context})"
         )
+
+
+def reachable_process_ids(parser: Any, roots: Iterable[str]) -> list[str]:
+    """``roots`` and every loaded process they call, directly or not.
+
+    Calls inside embedded subprocesses count. A called process that is not
+    loaded is skipped: metadata builds leave external calls unresolved.
+    """
+    pending = list(roots)
+    reached: list[str] = []
+    while pending:
+        process_id = pending.pop()
+        process_parser = parser.get_process_parser(process_id)
+        if process_parser is None or process_id in reached:
+            continue
+        reached.append(process_id)
+        pending.extend(process_parser.called_element_ids())
+    return reached
+
+
+def check_decision_ownership(
+    parser: Any,
+    process_ids: Iterable[str],
+    owners: Mapping[str, DefinitionDecisions],
+    default_owner: DefinitionDecisions,
+) -> None:
+    """Fail unless every process gets each decision from its own definition.
+
+    All definitions in a build share one parser, which finds a decision by id
+    alone, so one process could run a table that belongs to another. Once any
+    definition uses decision sources, every process in ``process_ids`` is
+    checked, including those with a single DMN or no DMN at all. Without
+    sources nothing is checked and nothing changes.
+    """
+    if not any(o.uses_sources for o in (default_owner, *owners.values())):
+        return
+    missing: dict[str, set[str]] = {}
+    documents: dict[str, bytes] = {}
+    for process_id in process_ids:
+        owner = owners.get(process_id, default_owner)
+        for decision_id in decision_ids_in(parser.get_process_parser(process_id).node):
+            document = owner.documents.get(decision_id)
+            if document is None:
+                missing.setdefault(owner.label, set()).add(decision_id)
+            elif documents.setdefault(decision_id, document) != document:
+                raise DecisionResolutionError(
+                    f"Decision id {decision_id!r} ({owner.label}) is defined more "
+                    "than once, in different DMN documents"
+                )
+    if missing:
+        label, decision_ids = min(missing.items())
+        raise DecisionResolutionError(
+            f"No decision source for {', '.join(map(repr, sorted(decision_ids)))} "
+            f"({label})"
+        )
+    # A definition's single DMN must run too, even if the parent has no DMN.
+    registered_decision_ids(parser).update(documents)
 
 
 def _parse_document(
@@ -256,9 +337,12 @@ def _in_file(file_name: str | None) -> str:
 
 
 __all__ = [
+    "DefinitionDecisions",
     "SingleDecisionDmnParser",
     "add_decision_sources",
     "add_single_dmn",
+    "check_decision_ownership",
+    "reachable_process_ids",
     "registered_decision_ids",
     "require_called_decisions",
 ]

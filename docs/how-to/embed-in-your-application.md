@@ -326,7 +326,10 @@ defining it.
 
 Decisions inside embedded and event subprocesses resolve the same way. A
 call-activity child takes its own sources through
-`CallActivityDefinition.decision_sources`. Processes in one workflow can
+`CallActivityDefinition.decision_sources`. Once one process in a workflow uses
+decision sources, every parent and child that calls a decision must supply it
+through its own sources or its own DMN, or the start fails with
+`api.DecisionResolutionError`. Processes in one workflow can
 share a decision when they supply the same DMN document for it; the same
 decision id from a different document fails with `api.DecisionResolutionError`.
 Running
