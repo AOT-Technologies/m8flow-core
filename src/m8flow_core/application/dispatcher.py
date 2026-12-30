@@ -206,6 +206,7 @@ def execute_command(
                 process_version=command.process_version,
                 created_at=command.created_at,
                 updated_at=command.updated_at,
+                business_key=command.business_key,
             )
         if isinstance(command, ImportBpmnProcessDefinitionCommand):
             return import_bpmn_process_definition(
@@ -241,6 +242,7 @@ def execute_command(
                 call_activity_resolver=command.call_activity_resolver,
                 collaboration_correlation_key=command.collaboration_correlation_key,
                 bpmn_process_id=command.bpmn_process_id,
+                business_key=command.business_key,
             )
         if isinstance(command, InitializeProcessInstanceWorkflowCommand):
             return initialize_process_instance_workflow(

@@ -7,15 +7,25 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from m8flow_core.errors import InvalidStateError, NotFoundError
+from m8flow_core.errors import (
+    DuplicateBusinessKeyError,
+    InvalidStateError,
+    NotFoundError,
+    ValidationError,
+)
 from m8flow_core.models.bpmn_process import BpmnProcessModel
 from m8flow_core.models.bpmn_process_definition import BpmnProcessDefinitionModel
 from m8flow_core.models.process_instance import (
+    HOLDS_BUSINESS_KEY,
+    KEY_RELEASING_STATUSES,
     ProcessInstanceModel,
     ProcessInstanceStatus,
 )
@@ -56,6 +66,65 @@ from m8flow_core.services.work_items import (
 )
 
 
+def normalize_business_key(value: object) -> str | None:
+    """Return the trimmed key, or ``None`` when no key was given."""
+    if value is None:
+        return None
+    key = value.strip() if isinstance(value, str) else ""
+    if (
+        not 1 <= len(key) <= 255
+        or "\x00" in key
+        # A lone surrogate from a JSON escape cannot be stored as text.
+        or any("\ud800" <= character <= "\udfff" for character in key)
+    ):
+        raise ValidationError(
+            "A business key must be text with 1 to 255 valid characters"
+        )
+    return key
+
+
+def find_business_key_holder(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_model_identifier: str,
+    business_key: str,
+) -> tuple[int, str] | None:
+    """Return the ID and status of the unfinished instance with this key."""
+    holder = session.execute(
+        select(ProcessInstanceModel.id, ProcessInstanceModel.status).where(
+            ProcessInstanceModel.m8f_tenant_id == tenant_id,
+            ProcessInstanceModel.process_model_identifier == process_model_identifier,
+            ProcessInstanceModel.business_key == business_key,
+            ProcessInstanceModel.status.not_in(KEY_RELEASING_STATUSES),
+        )
+    ).first()
+    return None if holder is None else (holder.id, holder.status)
+
+
+def require_free_business_key(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_model_identifier: str,
+    business_key: str,
+) -> None:
+    """Raise ``DuplicateBusinessKeyError`` if this session sees a holder."""
+    holder = find_business_key_holder(
+        session,
+        tenant_id=tenant_id,
+        process_model_identifier=process_model_identifier,
+        business_key=business_key,
+    )
+    if holder is not None:
+        raise DuplicateBusinessKeyError(
+            process_model_identifier=process_model_identifier,
+            business_key=business_key,
+            process_instance_id=holder[0],
+            status=holder[1],
+        )
+
+
 def create_process_instance(
     session: Session,
     *,
@@ -69,7 +138,9 @@ def create_process_instance(
     process_version: int = 1,
     created_at: datetime | None = None,
     updated_at: datetime | None = None,
+    business_key: str | None = None,
 ) -> ProcessInstanceModel:
+    business_key = normalize_business_key(business_key)
     ensure_user_belongs_to_tenant(
         session,
         tenant_id=tenant_id,
@@ -98,21 +169,68 @@ def create_process_instance(
         )
 
     occurred_at = _resolve_timestamp(created_at)
-    process_instance = ProcessInstanceModel(
-        m8f_tenant_id=tenant_id,
-        process_model_identifier=process_model_identifier,
-        process_model_display_name=process_model_display_name,
-        summary=summary,
-        process_initiator_id=process_initiator_id,
-        bpmn_process_definition_id=bpmn_process_definition_id,
-        bpmn_process_id=bpmn_process_id,
-        status=ProcessInstanceStatus.not_started.value,
-        created_at=occurred_at,
-        updated_at=(updated_at if updated_at is not None else occurred_at),
-    )
+    values = {
+        "m8f_tenant_id": tenant_id,
+        "process_model_identifier": process_model_identifier,
+        "process_model_display_name": process_model_display_name,
+        "summary": summary,
+        "process_initiator_id": process_initiator_id,
+        "bpmn_process_definition_id": bpmn_process_definition_id,
+        "bpmn_process_id": bpmn_process_id,
+        "status": ProcessInstanceStatus.not_started.value,
+        "created_at": occurred_at,
+        "updated_at": updated_at if updated_at is not None else occurred_at,
+    }
+    if business_key is not None:
+        return _insert_with_business_key(session, business_key, values)
+    process_instance = ProcessInstanceModel(**values)
     session.add(process_instance)
     session.flush()
     return process_instance
+
+
+def _insert_with_business_key(
+    session: Session, business_key: str, values: dict[str, Any]
+) -> ProcessInstanceModel:
+    """Insert the instance unless an unfinished one already has the key.
+
+    The unique index decides, so simultaneous starts cannot both succeed. The
+    conflict is skipped without a savepoint: on SQLite, releasing the outermost
+    savepoint would commit the instance before the caller does.
+    """
+    dialect = session.get_bind().dialect.name
+    if dialect not in {"postgresql", "sqlite"}:
+        raise ValidationError("A business key needs PostgreSQL or SQLite")
+    dialect_insert = postgresql_insert if dialect == "postgresql" else sqlite_insert
+    model = ProcessInstanceModel
+    statement = (
+        dialect_insert(model)
+        .values(**values, business_key=business_key)
+        .on_conflict_do_nothing(
+            index_elements=[
+                model.m8f_tenant_id,
+                model.process_model_identifier,
+                model.business_key,
+            ],
+            index_where=HOLDS_BUSINESS_KEY,
+        )
+        .returning(model)
+    )
+    session.flush()
+    for _ in range(3):
+        process_instance = session.scalar(statement)
+        if process_instance is not None:
+            return process_instance
+        require_free_business_key(
+            session,
+            tenant_id=values["m8f_tenant_id"],
+            process_model_identifier=values["process_model_identifier"],
+            business_key=business_key,
+        )
+        # The other instance finished after the insert, so its key is free now.
+    raise InvalidStateError(
+        f"Business key {business_key} is in use; try starting the process again"
+    )
 
 
 def get_process_instance(

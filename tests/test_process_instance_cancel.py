@@ -1141,8 +1141,9 @@ def test_timer_that_fires_during_a_command_does_not_deadlock(
     assert timer_error is (api.ServiceTaskExecutionError if pay_fails else None)
     with Session(postgres) as session:
         final = status(session, instance_id)
-        if pay_fails and kind == "plain":
+        if pay_fails and kind == "plain" and command != "terminate":
             # The failure was saved on its own, so the command came too late.
+            # Only terminate still accepts an instance in error.
             assert (command_error, final) == (api.InvalidStateError, "error")
             return
         if pay_fails and command == "complete":
@@ -1311,7 +1312,7 @@ def test_failed_service_task_undo_is_kept_and_retried_once(engine):
 
 
 @pytest.mark.parametrize("undo_failed", [False, True])
-def test_errored_instance_cannot_be_terminated(session, operator, undo_failed):
+def test_errored_instance_can_be_terminated(session, operator, undo_failed):
     if undo_failed:
         instance_id = start(
             session, operator, "loan-disbursement-failing-undo", gateway_outage="yes"
@@ -1323,6 +1324,36 @@ def test_errored_instance_cannot_be_terminated(session, operator, undo_failed):
         api.execute_command(
             session, api.ErrorProcessInstanceCommand(TENANT, instance_id, operator)
         )
+
+    assert status(session, instance_id) == "error"
+    undone = undo_order(session, instance_id)
+
+    api.execute_command(
+        session, api.TerminateProcessInstanceCommand(TENANT, instance_id, operator)
+    )
+
+    assert status(session, instance_id) == "terminated"
+    assert open_task_ids(session, instance_id) == []
+    assert undo_order(session, instance_id) == undone
+    events = api.execute_query(
+        session, api.GetProcessInstanceEventsQuery(TENANT, instance_id)
+    )
+    assert [
+        event.user_id
+        for event in events
+        if event.event_type == "process_instance_terminated"
+    ] == [operator]
+    with pytest.raises(api.InvalidStateError):
+        api.execute_command(
+            session, api.RetryProcessInstanceCommand(TENANT, instance_id, operator)
+        )
+
+
+@pytest.mark.parametrize("ending", ["complete", "cancelled"])
+def test_finished_instance_cannot_be_terminated(session, operator, ending):
+    instance_id = start(session, operator, "account-opening-cancel")
+    session.get_one(ProcessInstanceModel, instance_id).status = ending
+    session.flush()
 
     with pytest.raises(api.InvalidStateError, match="Cannot terminate"):
         api.execute_command(

@@ -19,7 +19,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from m8flow_core.db import build_engine
 from m8flow_core.models import (
@@ -53,7 +53,8 @@ TASK_ASSIGNMENT_REVISION = "task_assignment"
 TASK_RETRY_REVISION = "task_retry_attempts"
 RETRY_MERGE_REVISION = "m8f_merge_retry_heads"
 ASSIGNMENT_RETRY_MERGE_REVISION = "merge_task_assignment_retry"
-HEAD_REVISION = "task_search_variables"
+TASK_SEARCH_REVISION = "task_search_variables"
+HEAD_REVISION = "process_instance_business_key"
 
 POSTGRES_URL = os.getenv("M8FLOW_POSTGRES_UPGRADE_DATABASE_URL", "")
 
@@ -140,7 +141,8 @@ def test_runtime_migrations_have_one_head_after_the_immutable_baseline() -> None
 
     assert all(len(revision.revision) <= 32 for revision in revisions)
     assert {revision.revision: revision.down_revision for revision in revisions} == {
-        HEAD_REVISION: ASSIGNMENT_RETRY_MERGE_REVISION,
+        HEAD_REVISION: TASK_SEARCH_REVISION,
+        TASK_SEARCH_REVISION: ASSIGNMENT_RETRY_MERGE_REVISION,
         ASSIGNMENT_RETRY_MERGE_REVISION: (
             TASK_ASSIGNMENT_REVISION,
             RETRY_MERGE_REVISION,
@@ -192,6 +194,7 @@ _DATABASES = [
         TASK_ASSIGNMENT_REVISION,
         RETRY_MERGE_REVISION,
         ASSIGNMENT_RETRY_MERGE_REVISION,
+        TASK_SEARCH_REVISION,
     ),
 )
 def test_upgrade_from_existing_revision_matches_models_and_downgrade_removes_tables(
@@ -471,10 +474,14 @@ def test_instance_constraints_reject_cross_tenant_references(
             )
 
         if model is BpmnProcessModel:
+            # This older schema has no business key column to load yet.
+            older = [defer(ProcessInstanceModel.business_key)]
             with Session(engine) as session:
-                valid = session.get_one(ProcessInstanceModel, valid_id)
+                valid = session.get_one(ProcessInstanceModel, valid_id, options=older)
                 assert valid.workflow_state_json == "order-state"
-                invalid = session.get_one(ProcessInstanceModel, invalid_id)
+                invalid = session.get_one(
+                    ProcessInstanceModel, invalid_id, options=older
+                )
                 assert invalid.bpmn_process is None
                 assert invalid.workflow_state_json is None
 

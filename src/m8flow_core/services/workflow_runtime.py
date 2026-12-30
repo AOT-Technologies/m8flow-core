@@ -37,8 +37,9 @@ from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.spiff.specs.event_definitions import MessageEventDefinition
 from SpiffWorkflow.task import Task
 from SpiffWorkflow.util.task import TaskFilter, TaskState
-from sqlalchemy import String, delete, exists, select
+from sqlalchemy import String, delete, exists, select, text
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, object_session
 
 from m8flow_core.errors import (
@@ -46,6 +47,7 @@ from m8flow_core.errors import (
     DataStoreConflictError,
     DataStoreExecutionError,
     DecisionResolutionError,
+    DuplicateBusinessKeyError,
     InvalidStateError,
     NotFoundError,
     ServiceTaskExecutionError,
@@ -84,6 +86,7 @@ from m8flow_core.models.work_item import WorkItemModel
 from m8flow_core.services import cron_timers
 from m8flow_core.services.authorization import (
     PROCESS_START_COMMAND,
+    _get_or_create,
     require_command_authorization,
 )
 from m8flow_core.services.call_activities import (
@@ -145,7 +148,10 @@ from m8flow_core.services.process_instances import (
     as_utc,
     create_process_instance,
     error_process_instance,
+    find_business_key_holder,
+    normalize_business_key,
     record_process_instance_event,
+    require_free_business_key,
     upsert_process_instance_metadata,
 )
 from m8flow_core.services.scheduler_jobs import (
@@ -363,7 +369,9 @@ def initialize_process_instance_from_definition(
     call_activity_resolver: CallActivityResolver | None = None,
     collaboration_correlation_key: str | None = None,
     start_data: Mapping[str, Any] | None = None,
+    business_key: str | None = None,
 ) -> ProcessInstanceModel:
+    business_key = normalize_business_key(business_key)
     start_data = json_values("start_data", start_data)
     stored_start_data = submitted_metadata(submission_metadata, start_data)
     # Metadata is shortened, so the workflow takes the values themselves.
@@ -393,6 +401,15 @@ def initialize_process_instance_from_definition(
             requested_bpmn_process_id=bpmn_process_id,
         ),
     )
+    if business_key is not None:
+        # The unique index decides, but the insert below needs a write lock that
+        # SQLite can't give while the caller's own transaction is writing.
+        require_free_business_key(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=process_model_identifier,
+            business_key=business_key,
+        )
     if process_definition.collaboration_metadata is not None:
         lock_collaboration_definition(session, process_definition)
         with session.begin_nested():
@@ -408,6 +425,7 @@ def initialize_process_instance_from_definition(
                 process_version=process_version,
                 started_at=started_at,
                 call_activity_resolver=call_activity_resolver,
+                business_key=business_key,
             )
     if collaboration_correlation_key is not None:
         raise ValidationError("A correlation key requires a collaboration definition")
@@ -419,6 +437,7 @@ def initialize_process_instance_from_definition(
         _require_source_bpmn_xml(process_definition),
         bpmn_process_id=bpmn_process_id,
         start_data=start_data,
+        business_key=business_key,
     )
     process_instance, selected_process_id = _prepare_process_instance_from_definition(
         session,
@@ -431,6 +450,7 @@ def initialize_process_instance_from_definition(
         process_version=process_version,
         started_at=started_at,
         bpmn_process_id=bpmn_process_id,
+        business_key=business_key,
     )
 
     return initialize_process_instance_workflow(
@@ -641,6 +661,7 @@ def _start_collaboration_participant(
     message_payload: dict[str, Any] | None = None,
     conditional_data: Mapping[str, Any] | None = None,
     start_data: Mapping[str, Any] | None = None,
+    business_key: str | None = None,
 ) -> ProcessInstanceModel:
     tenant_id = process_definition.m8f_tenant_id
     if collaboration_correlation_key is None:
@@ -668,6 +689,7 @@ def _start_collaboration_participant(
         process_version=process_version,
         started_at=occurred_at,
         bpmn_process_id=bpmn_process_id,
+        business_key=business_key,
     )
     process_instance.collaboration_correlation_key = collaboration_correlation_key
     workflow = _build_workflow(
@@ -801,15 +823,17 @@ def _settle_conditional_starts(workflow: BpmnWorkflow) -> bool:
     if workflow.task_tree.state == TaskState.READY:
         workflow.task_tree.run()
     environment = workflow.script_engine.environment
+    business_key = getattr(workflow.script_engine, "business_key", None)
     any_holds = False
     for task in workflow.get_tasks(state=TaskState.NOT_FINISHED_MASK):
         if task.workflow is not workflow or not isinstance(task.task_spec, StartEvent):
             continue
         expression = task.task_spec.event_definition.expression
+        data = dict(task.data)
+        if business_key is not None:
+            data["business_key"] = business_key
         try:
-            holds = environment.evaluate(
-                expression, dict(task.data), dict(workflow.data)
-            )
+            holds = environment.evaluate(expression, data, dict(workflow.data))
         except NameError:
             holds = False
         except Exception as exc:
@@ -1272,6 +1296,7 @@ def _prepare_process_instance_from_definition(
     process_version: int,
     started_at: datetime | None,
     bpmn_process_id: str | None,
+    business_key: str | None = None,
 ) -> tuple[ProcessInstanceModel, str]:
     # Publications, receipts and signal instances share the caller's transaction.
     source = process_definition.source_bpmn_xml or ""
@@ -1296,6 +1321,7 @@ def _prepare_process_instance_from_definition(
             process_version=process_version,
             started_at=started_at,
             bpmn_process_id=bpmn_process_id,
+            business_key=business_key,
         )
     autonomous_baseline = _prepare_process_instance_baseline_in_independent_session(
         session,
@@ -1308,6 +1334,7 @@ def _prepare_process_instance_from_definition(
         process_version=process_version,
         started_at=started_at,
         bpmn_process_id=bpmn_process_id,
+        business_key=business_key,
     )
     if autonomous_baseline is not None:
         process_instance_id, selected_process_id = autonomous_baseline
@@ -1329,6 +1356,7 @@ def _prepare_process_instance_from_definition(
         process_version=process_version,
         started_at=started_at,
         bpmn_process_id=bpmn_process_id,
+        business_key=business_key,
     )
 
 
@@ -1344,6 +1372,7 @@ def _prepare_process_instance_baseline_in_independent_session(
     process_version: int,
     started_at: datetime | None,
     bpmn_process_id: str | None,
+    business_key: str | None = None,
 ) -> tuple[int, str] | None:
     if "compensateEventDefinition" in (process_definition.source_bpmn_xml or ""):
         return None
@@ -1372,20 +1401,57 @@ def _prepare_process_instance_baseline_in_independent_session(
             autonomous_session.rollback()
             return None
 
-        process_instance, selected_process_id = (
-            _prepare_process_instance_from_definition_in_session(
+        if business_key is not None:
+            # A start can still fall back to the caller's session below. Commit
+            # the rows it shares with other starts first: if only the caller's
+            # open transaction held them, the next start would wait for it here
+            # forever, and the caller for that start.
+            _ensure_shared_start_rows(
                 autonomous_session,
                 tenant_id=tenant_id,
                 process_definition=autonomous_process_definition,
                 process_model_identifier=process_model_identifier,
-                process_initiator_id=process_initiator_id,
-                submission_metadata=submission_metadata,
-                summary=summary,
-                process_version=process_version,
-                started_at=started_at,
-                bpmn_process_id=bpmn_process_id,
+                process_identifier=_select_process_identifier(
+                    _require_source_bpmn_xml(autonomous_process_definition),
+                    bpmn_process_id=bpmn_process_id,
+                ),
+                occurred_at=_resolve_timestamp(started_at),
             )
-        )
+            autonomous_session.commit()
+            # The caller's open transaction may have ended this holder, and this
+            # session would wait for it. The caller's own session decides.
+            if find_business_key_holder(
+                autonomous_session,
+                tenant_id=tenant_id,
+                process_model_identifier=process_model_identifier,
+                business_key=business_key,
+            ):
+                return None
+            if engine.dialect.name == "postgresql":
+                # The caller may also have used and freed the key without
+                # committing. That is invisible here, so don't wait for long.
+                autonomous_session.execute(text("SET LOCAL lock_timeout = '1s'"))
+
+        try:
+            process_instance, selected_process_id = (
+                _prepare_process_instance_from_definition_in_session(
+                    autonomous_session,
+                    tenant_id=tenant_id,
+                    process_definition=autonomous_process_definition,
+                    process_model_identifier=process_model_identifier,
+                    process_initiator_id=process_initiator_id,
+                    submission_metadata=submission_metadata,
+                    summary=summary,
+                    process_version=process_version,
+                    started_at=started_at,
+                    bpmn_process_id=bpmn_process_id,
+                    business_key=business_key,
+                )
+            )
+        except OperationalError as exc:
+            if business_key is None or getattr(exc.orig, "sqlstate", None) != "55P03":
+                raise
+            return None  # Lock timeout: the caller's session can wait safely.
         autonomous_session.commit()
         return process_instance.id, selected_process_id
     finally:
@@ -1404,6 +1470,7 @@ def _prepare_process_instance_from_definition_in_session(
     process_version: int,
     started_at: datetime | None,
     bpmn_process_id: str | None,
+    business_key: str | None = None,
 ) -> tuple[ProcessInstanceModel, str]:
     source_bpmn_xml = _require_source_bpmn_xml(process_definition)
 
@@ -1426,21 +1493,28 @@ def _prepare_process_instance_from_definition_in_session(
         process_definition=process_definition,
         process_identifier=selected_process_id,
     )
-    process_instance = create_process_instance(
-        session,
-        tenant_id=tenant_id,
-        process_model_identifier=process_model_identifier,
-        process_model_display_name=(
-            process_definition.bpmn_name or process_model_identifier
-        ),
-        process_initiator_id=process_initiator_id,
-        bpmn_process_definition_id=process_definition.id,
-        bpmn_process_id=bpmn_process.id,
-        summary=summary,
-        process_version=process_version,
-        created_at=started_at,
-        updated_at=started_at,
-    )
+    try:
+        process_instance = create_process_instance(
+            session,
+            tenant_id=tenant_id,
+            process_model_identifier=process_model_identifier,
+            process_model_display_name=(
+                process_definition.bpmn_name or process_model_identifier
+            ),
+            process_initiator_id=process_initiator_id,
+            bpmn_process_definition_id=process_definition.id,
+            bpmn_process_id=bpmn_process.id,
+            summary=summary,
+            process_version=process_version,
+            created_at=started_at,
+            updated_at=started_at,
+            business_key=business_key,
+        )
+    except DuplicateBusinessKeyError:
+        # The caller may still commit, and a refused start must leave nothing.
+        session.delete(bpmn_process)
+        session.flush()
+        raise
     # Keep the inserted ORM row attached through a caller rollback. A lazy
     # reload after the flush can leave a second identity for a rolled-back row.
     process_instance.bpmn_process = bpmn_process
@@ -1476,6 +1550,17 @@ def _prepare_process_instance_from_definition_in_session(
     return process_instance, selected_process_id
 
 
+def _require_not_ended(
+    session: Session, process_instance: ProcessInstanceModel
+) -> None:
+    from m8flow_core.services.signal_registry import ended_by_another_transaction
+
+    if ended_by_another_transaction(session, process_instance):
+        raise InvalidStateError(
+            f"Process instance {process_instance.id} was ended while it was running"
+        )
+
+
 def _finalize_initialized_process_instance_workflow(
     session: Session,
     *,
@@ -1484,6 +1569,7 @@ def _finalize_initialized_process_instance_workflow(
     workflow: BpmnWorkflow,
     occurred_at: datetime,
 ) -> ProcessInstanceModel:
+    _require_not_ended(session, process_instance)
     _persist_workflow_state(
         session,
         process_instance,
@@ -1633,6 +1719,7 @@ def retry_errored_service_task_workflow_if_needed(
         occurred_at=timestamp,
         autonomous_failure_state_persistence=True,
     )
+    _require_not_ended(session, process_instance)
     _persist_workflow_state(
         session,
         process_instance,
@@ -2172,6 +2259,12 @@ def _transition_process_instance_to_error_for_failed_workflow_task(
     failed_task_guid: str | None = None,
     recovery_only: bool = False,
 ) -> None:
+    from m8flow_core.services.signal_registry import ended_by_another_transaction
+
+    if ended_by_another_transaction(
+        session, process_instance, lock_jobs=not recovery_only
+    ):
+        return  # Nothing to save. The caller still raises the failure itself.
     errored_tasks = _errored_service_tasks(workflow)
     if has_data_stores(workflow) or coordinator(workflow) is not None:
         errored_tasks = runtime_tasks(workflow, state=TaskState.ERROR)
@@ -2291,6 +2384,56 @@ def _load_process_definition(
     return process_definition
 
 
+def _ensure_shared_start_rows(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_definition: BpmnProcessDefinitionModel,
+    process_model_identifier: str,
+    process_identifier: str,
+    occurred_at: datetime,
+) -> None:
+    """Write the rows that every start of a definition shares."""
+    _ensure_process_payload(
+        session,
+        tenant_id=tenant_id,
+        process_definition=process_definition,
+        process_identifier=process_identifier,
+    )
+    _ensure_bpmn_version_snapshot(
+        session,
+        tenant_id=tenant_id,
+        process_model_identifier=process_model_identifier,
+        bpmn_xml_text=process_definition.source_bpmn_xml,
+        occurred_at=occurred_at,
+    )
+
+
+def _ensure_process_payload(
+    session: Session,
+    *,
+    tenant_id: str,
+    process_definition: BpmnProcessDefinitionModel,
+    process_identifier: str,
+) -> str:
+    # Every start of a definition shares this payload, so simultaneous first
+    # starts must not collide on its content hash.
+    payload_hash, payload = JsonDataModel.hash_payload(
+        {
+            "bpmn_process_definition_id": process_definition.id,
+            "process_identifier": process_identifier,
+        }
+    )
+    _get_or_create(
+        session,
+        JsonDataModel,
+        lookup={"m8f_tenant_id": tenant_id, "hash": payload_hash},
+        values={"m8f_tenant_id": tenant_id, "hash": payload_hash, "data": payload},
+        conflict_columns=("m8f_tenant_id", "hash"),
+    )
+    return payload_hash
+
+
 def _resolve_or_create_bpmn_process(
     session: Session,
     *,
@@ -2298,6 +2441,12 @@ def _resolve_or_create_bpmn_process(
     process_definition: BpmnProcessDefinitionModel,
     process_identifier: str,
 ) -> BpmnProcessModel:
+    payload_hash = _ensure_process_payload(
+        session,
+        tenant_id=tenant_id,
+        process_definition=process_definition,
+        process_identifier=process_identifier,
+    )
     # A stored definition can be reused across many process instances, but each
     # instance needs its own runtime BPMN process row and workflow-state blob.
     bpmn_process = BpmnProcessModel(
@@ -2307,14 +2456,7 @@ def _resolve_or_create_bpmn_process(
         top_level_process_id=None,
         direct_parent_process_id=None,
         properties_json={"root": process_identifier},
-        json_data_hash=JsonDataModel.create_or_update_from_payload(
-            session,
-            tenant_id,
-            {
-                "bpmn_process_definition_id": process_definition.id,
-                "process_identifier": process_identifier,
-            },
-        ),
+        json_data_hash=payload_hash,
         started_at=None,
         ended_at=None,
     )
@@ -2391,6 +2533,7 @@ def _require_start_condition(
     *,
     bpmn_process_id: str | None,
     start_data: Mapping[str, Any],
+    business_key: str | None,
 ) -> None:
     """Refuse to start a conditional-only process whose conditions are all false.
 
@@ -2424,6 +2567,8 @@ def _require_start_condition(
     if not conditions:
         return
     data = dict(start_data)
+    if business_key is not None:
+        data["business_key"] = business_key
     environment = _script_environment()
     holds = False
     # Every condition is evaluated, so a broken one is reported even when

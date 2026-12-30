@@ -315,10 +315,12 @@ def _evaluate(
     so the instance errors instead of waiting forever.
     """
     current = _current_data(scope)
+    data = deepcopy(current)
+    business_key = getattr(scope.script_engine, "business_key", None)
+    if business_key is not None:
+        data["business_key"] = business_key
     try:
-        holds = scope.script_engine.environment.evaluate(
-            condition.expression, deepcopy(current)
-        )
+        holds = scope.script_engine.environment.evaluate(condition.expression, data)
     except NameError:
         return None
     except Exception as exc:

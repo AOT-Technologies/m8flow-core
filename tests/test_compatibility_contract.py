@@ -99,6 +99,7 @@ EXPECTED_COMMAND_FIELDS = {
         "process_version",
         "created_at",
         "updated_at",
+        "business_key",
     ],
     ImportBpmnProcessDefinitionCommand: [
         "tenant_id",
@@ -128,6 +129,7 @@ EXPECTED_COMMAND_FIELDS = {
         "call_activity_resolver",
         "collaboration_correlation_key",
         "start_data",
+        "business_key",
     ],
     InitializeProcessInstanceWorkflowCommand: [
         "tenant_id",
@@ -206,6 +208,7 @@ def test_public_result_models_retain_response_attributes() -> None:
         "created_at",
         "workflow_engine_version",
         "collaboration_correlation_key",
+        "business_key",
     }.issubset(ProcessInstanceModel.__mapper__.attrs.keys())
     assert {
         "id",

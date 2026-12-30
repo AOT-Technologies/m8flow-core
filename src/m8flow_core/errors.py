@@ -45,6 +45,31 @@ class TaskRetryLimitExceededError(InvalidStateError):
     """The selected task run has exhausted its manual retry allowance."""
 
 
+class DuplicateBusinessKeyError(InvalidStateError):
+    """An unfinished instance of the process model already has the business key.
+
+    ``process_instance_id`` and ``status`` describe that instance. Nothing was
+    created.
+    """
+
+    def __init__(
+        self,
+        *,
+        process_model_identifier: str,
+        business_key: str,
+        process_instance_id: int,
+        status: str,
+    ) -> None:
+        super().__init__(
+            f"An active instance of {process_model_identifier} already has "
+            f"business key {business_key}"
+        )
+        self.process_model_identifier = process_model_identifier
+        self.business_key = business_key
+        self.process_instance_id = process_instance_id
+        self.status = status
+
+
 class AmbiguousMessageCorrelationError(InvalidStateError):
     """More than one waiting catch matches the message."""
 
@@ -131,6 +156,7 @@ __all__ = [
     "CallActivityResolutionError",
     "CompensationExecutionError",
     "DecisionResolutionError",
+    "DuplicateBusinessKeyError",
     "InvalidStateError",
     "MessageDeliveryConflictError",
     "NonRetryableTaskError",

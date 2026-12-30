@@ -63,9 +63,14 @@ def terminate_process_instance(
     )
     if process_instance.status == ProcessInstanceStatus.terminated.value:
         return process_instance
-    if process_instance.has_terminal_status():
+    # An errored instance can still be retried, so it isn't finished yet.
+    # Terminating it gives that up and frees its business key.
+    if (
+        process_instance.has_terminal_status()
+        and process_instance.status != ProcessInstanceStatus.error.value
+    ):
         raise InvalidStateError(
-            "Cannot terminate a completed, errored or cancelled process instance"
+            "Cannot terminate a completed or cancelled process instance"
         )
 
     occurred_at = _resolve_timestamp(terminated_at)

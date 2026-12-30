@@ -111,6 +111,7 @@ class CreateProcessInstanceCommand:
     process_version: int = 1
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    business_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +145,7 @@ class InitializeProcessInstanceFromDefinitionCommand:
     call_activity_resolver: CallActivityResolver | None = None
     collaboration_correlation_key: str | None = None
     start_data: dict[str, Any] | None = None
+    business_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
