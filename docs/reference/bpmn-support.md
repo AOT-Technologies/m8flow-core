@@ -65,6 +65,7 @@ The following elements are supported:
 | Manual retry extension | Failed Service Tasks and Script Tasks can be retried in the same instance. `m8flow:manualRetries` in `extensionElements` sets a non-negative per-task limit; when absent, the limit is three additional attempts. See [Retry one failed task](../how-to/retry-failed-task.md). |
 | Exclusive gateway | Split and merge |
 | Parallel gateway | Split and join |
+| Complex gateway | Continues once when its `activationCondition` holds, such as after two of three parallel reviews. See [Complex gateways](#complex-gateways). |
 | Exclusive event-based gateway | Races a signal against another signal, a timer, or a modeled message flow from another pool in the same collaboration diagram. The runtime consumes one event and cancels the competing branches. At most one timer catch branch per gateway. |
 | Lane and lane set | Drive task assignment, together with `lane_owners` and `initiator_lanes` |
 | Timer start event | `timeDate`, an ISO 8601 recurring `timeCycle` such as `R3/PT20S`, or a Camunda-style six-field cron `timeCycle` with an optional year field. Cron supports lists, ranges, steps, month and weekday names, `?`, day-of-month `L`, `W`, and `LW`, and weekday `#`; weekday `L` is rejected. Cron schedules use UTC; each firing creates a new process instance. |
@@ -96,6 +97,31 @@ event one inline `messageEventDefinition` with the same `messageRef`.
 A flow's optional `messageRef` must agree with
 the events. Other valid flow shapes, including flows attached to a pool
 boundary, are preserved as metadata.
+
+## Complex gateways
+
+- The `activationCondition` is a Python expression over the merged data of the
+  branches that have arrived, checked each time a branch arrives. It can use
+  `activationCount`, the number of branches that have arrived:
+  `activationCount >= 2` continues after any two. Process data named
+  `activationCount` isn't visible to the condition. Set variables that a branch
+  may not have written yet, for example to `None`, before the split.
+- When the condition holds, the gateway merges the arrived branches and continues
+  once. The other branches stay open, and so do their user tasks. A branch that
+  arrives later ends at the gateway without continuing the process again, and the
+  instance completes only after every branch has ended.
+- What a late branch changed is passed to the work still open behind the gateway
+  and to the final process data. A value that this work has already changed
+  itself is kept.
+- In a loop, the gateway starts a new round only after the open branches of the
+  previous round have arrived or can no longer arrive.
+- If the condition is false and no other branch can still arrive, the instance
+  goes into `error`. The same happens when the condition can't be evaluated.
+- Outgoing flows without a condition are always taken; flows with a condition are
+  taken when it holds. The default flow is taken when nothing else is.
+- Import raises `ValidationError` when a complex gateway that joins several flows
+  has no `activationCondition`, or when the condition isn't valid Python. A
+  gateway with one incoming flow needs no condition.
 
 ## Exclusive event-based gateway acceptance criteria
 

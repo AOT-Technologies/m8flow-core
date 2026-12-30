@@ -77,6 +77,12 @@ from m8flow_core.services.compensation_runtime import (
     CompensationCoordinator,
     connector_compensation_metadata,
 )
+from m8flow_core.services.complex_gateway_runtime import (
+    ComplexGateway,
+    ComplexGatewayParser,
+    configure_complex_gateway_serializer,
+    validate_complex_gateway_source,
+)
 from m8flow_core.services.cron_timers import (
     CronCycleTimerEventDefinition,
     is_cron_expression,
@@ -159,6 +165,7 @@ configure_signal_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_multi_instance_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_value_version_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_event_gateway_serializer(_WORKFLOW_SERIALIZER.registry)
+configure_complex_gateway_serializer(_WORKFLOW_SERIALIZER.registry)
 
 
 class _NoopDMNEngine:
@@ -200,6 +207,7 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
             MappedCallActivityParser,
             MappedCallActivity,
         ),
+        full_tag("complexGateway"): (ComplexGatewayParser, ComplexGateway),
     }
 
     def __init__(
@@ -216,6 +224,7 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
 
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
         validate_event_gateway_source(bpmn_str)
+        validate_complex_gateway_source(bpmn_str)
         bpmn_str = resolve_signal_event_references(bpmn_str)
         if self._manage_external_messages and (
             b"messageEventDefinition" in bpmn_str or b"receiveTask" in bpmn_str
