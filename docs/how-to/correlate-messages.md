@@ -52,6 +52,20 @@ to expose the entire incoming payload to subsequent steps. See the original
 fixtures. Instantiating Receive Tasks and Receive Tasks after an event-based
 gateway are unsupported. Messages are not buffered before the task waits.
 
+## Wait for a message or another event
+
+In a single-process definition, an exclusive event-based gateway can wait for an
+external message next to a timer, a signal, or another message. Model each
+branch as an Intermediate Catch Event and declare correlation for the message
+as described above. Deliver the message with `CorrelateMessageCommand`.
+
+The first event consumed selects its branch and cancels the others. A later
+message for the same activation raises `NotFoundError`. If the process loops
+back to the gateway, it waits for a new message. If two branches wait for the
+same message name and key, delivery raises `AmbiguousMessageCorrelationError`.
+See the original
+[message and timer fixture](../../tests/fixtures/event_gateway/row63-event-gateway-message-timer.bpmn).
+
 ## Deliver from an application
 
 ```python
@@ -147,6 +161,8 @@ pending. An unkeyed receiver retains the existing group-and-route behavior.
 An exclusive event-based gateway can receive these messages through a modeled
 Message Flow. The scheduler applies the bindings to the gateway's waiting
 activation, and that activation is eligible only while its race is unresolved.
+`CorrelateMessageCommand` doesn't deliver to a gateway branch that a Message
+Flow feeds.
 
 Internal throws evaluate `spiffworkflow:messagePayload` once (default `{}`).
 The queued job persists that JSON object and the evaluated correlation digest;

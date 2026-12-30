@@ -9,11 +9,10 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from uuid import UUID
+from typing import Any
 
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.util.event import BpmnEvent
-from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
@@ -43,6 +42,7 @@ from m8flow_core.services.message_registry import (
     _key_digest,
     event_subprocess_subscription_id,
     message_event_starts,
+    message_waits,
     scope_data,
     seed_handler_data,
 )
@@ -269,7 +269,16 @@ def _deliver(
             process_definition_id=instance.bpmn_process_definition_id,
         ),
     )
-    task = workflow.event_manager.tasks.get(UUID(task_guid))
+    task: Any
+    event: Any
+    task, event = next(
+        (
+            (task, event)
+            for guid, task, event in message_waits(workflow)
+            if guid == task_guid
+        ),
+        (None, None),
+    )
     event_start = None
     if task is None:
         event_start = next(
@@ -285,7 +294,6 @@ def _deliver(
         event = start_spec.event_definition
         data = scope_data(scope)
     else:
-        event = getattr(getattr(task, "task_spec", None), "event_definition", None)
         data = task.data if task is not None else {}
     digest = (
         _key_digest(command.payload, event.property_paths)
@@ -293,8 +301,7 @@ def _deliver(
         else None
     )
     if (
-        (event_start is None and (task is None or task.state != TaskState.WAITING))
-        or not isinstance(event, RuntimeMessageDefinition)
+        not isinstance(event, RuntimeMessageDefinition)
         or event.name != command.message_name
         or digest is None
         or _key_digest(data, event.binding_paths) != digest

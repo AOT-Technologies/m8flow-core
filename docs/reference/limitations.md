@@ -196,11 +196,12 @@ multiple timer branches on the same gateway are rejected. This limit does not
 apply across separate gateways or to independent timer catches.
 
 Exclusive event-based gateways cover signal races with another signal, a timer,
-or a message flow from another pool in the same BPMN diagram. External message
-correlation and Receive Tasks behind these gateways, parallel/instantiating
-gateways, and Multiple/Parallel Multiple events outside the supported
-top-level signal starts and event subprocess starts remain outside the
-supported contract. Queued event publication timestamps do not override
+or a message flow from another pool in the same BPMN diagram. In a
+single-process definition they also cover external messages racing a timer, a
+signal, or another message. Receive Tasks behind these gateways,
+parallel/instantiating gateways, and Multiple/Parallel Multiple events outside
+the supported top-level signal starts and event subprocess starts remain
+outside the supported contract. Queued event publication timestamps do not override
 runtime consumption order.
 An overdue timer has no priority over a signal published after its deadline:
 if timer processing is delayed and the runtime consumes that signal first,

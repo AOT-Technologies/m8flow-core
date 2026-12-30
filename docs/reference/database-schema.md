@@ -84,7 +84,9 @@ The library defines the following tables:
 | `message_subscription` | `m8f_tenant_id`, `process_instance_id`, `task_guid`, `process_definition_id`, `message_name`, `property_paths`, `correlation_digest` |
 | `message_delivery_receipt` | `m8f_tenant_id`, `delivery_id`, `request_digest`, `process_instance_id`, `task_guid`, `outcome`, `delivered_at` |
 
-A subscription identifies a waiting task within a tenant and instance.
+A subscription identifies a waiting task within a tenant and instance. An
+event-based gateway has one subscription per external message branch, each with
+its own `task_guid`.
 `property_paths` holds the message retrieval paths by BPMN property ID.
 `correlation_digest` indexes the canonical, typed key. The subscription
 references its instance and definition through tenant-qualified foreign keys.

@@ -66,7 +66,7 @@ The following elements are supported:
 | Exclusive gateway | Split and merge |
 | Parallel gateway | Split and join |
 | Complex gateway | Continues once when its `activationCondition` holds, such as after two of three parallel reviews. See [Complex gateways](#complex-gateways). |
-| Exclusive event-based gateway | Races a signal against another signal, a timer, or a modeled message flow from another pool in the same collaboration diagram. The runtime consumes one event and cancels the competing branches. At most one timer catch branch per gateway. |
+| Exclusive event-based gateway | Races a signal against another signal, a timer, or a modeled message flow from another pool in the same collaboration diagram. In a single-process definition, also races [an external message](../how-to/correlate-messages.md#wait-for-a-message-or-another-event) against a timer, a signal, or another message. The runtime consumes one event and cancels the competing branches. At most one timer catch branch per gateway. |
 | Lane and lane set | Drive task assignment, together with `lane_owners` and `initiator_lanes` |
 | Timer start event | `timeDate`, an ISO 8601 recurring `timeCycle` such as `R3/PT20S`, or a Camunda-style six-field cron `timeCycle` with an optional year field. Cron supports lists, ranges, steps, month and weekday names, `?`, day-of-month `L`, `W`, and `LW`, and weekday `#`; weekday `L` is rejected. Cron schedules use UTC; each firing creates a new process instance. |
 | Conditional start event | Placed directly in a process or pool. Starts an instance when its condition over the process model's facts turns from false to true, per key. Options `key`, `singleActive`, and `holdFor` on `m8flow:conditionalStart`. See [Start processes when a condition becomes true](../how-to/start-processes-on-conditions.md). |
@@ -151,8 +151,12 @@ boundary, are preserved as metadata.
   concurrently in one instance. Resolving one gateway preserves another
   gateway's pending timer and signal subscription across restarts. Independent
   timer catches remain supported.
-- External delivery through `CorrelateMessageCommand` and Receive Tasks are
-  outside the supported gateway branch types.
+- In a single-process definition, `CorrelateMessageCommand` delivers to a message
+  catch after the gateway and selects its branch. The message's correlation key
+  must match. A message that loses the race raises `NotFoundError`.
+- Receive Tasks are outside the supported gateway branch types. With several
+  executable pools, a message catch after the gateway needs a modeled message
+  flow.
 
 ## Task assignment
 

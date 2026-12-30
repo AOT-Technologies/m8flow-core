@@ -102,6 +102,8 @@ manager and admin roles grant it.
 Dispatch with `execute_command` to receive a `MessageDeliveryReceiptModel`.
 Committed receipts expose `delivery_id`, `process_instance_id`, `task_guid`,
 `delivered_at` in UTC, and `outcome` (`delivered` or `workflow_error`).
+For a message caught after an event-based gateway, `task_guid` identifies the
+gateway's message branch, not a runtime task.
 Errors include `ValidationError` for malformed inputs, `NotFoundError` for
 zero matches, `AmbiguousMessageCorrelationError` for multiple matches, and
 `MessageDeliveryConflictError` for reusing a committed ID with changed inputs.
@@ -204,8 +206,12 @@ delivery cannot change the winner. Losing signal
 subscriptions are retired and the gateway timer job is removed. Late events
 cannot reopen that gateway activation after a restart. Signal delivery is
 tenant-scoped. Publication time does not arbitrate queued deliveries against
-timers. External `CorrelateMessageCommand` delivery and Receive Tasks after an
-event-based gateway are outside this support.
+timers.
+
+In a single-process definition, a message catch after the gateway receives
+external `CorrelateMessageCommand` delivery, racing a timer, a signal, or
+another message. With several executable pools, the catch needs a modeled
+Message Flow. Receive Tasks after an event-based gateway are rejected.
 
 The runner serializes overlapping calls for a tenant through the caller's
 transaction before selecting a bounded batch of due candidates. All
