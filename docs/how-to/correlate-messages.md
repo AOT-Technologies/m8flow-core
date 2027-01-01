@@ -28,6 +28,47 @@ Pass initial context through process submission metadata or set it inside
 the workflow before the catch. A catch can optionally use Spiff's
 `messageVariable` to expose the delivered JSON object to the continuing path.
 
+## Message events without a correlation key
+
+In a single-process definition, an Intermediate Message Catch Event, a Message
+Boundary Event, and a message event subprocess start can leave out the
+correlation key. The sender then names the process instance, as in Camunda 7.
+Pass its ID as `process_instance_id`:
+
+```python
+api.CorrelateMessageCommand(
+    tenant_id=tenant_id,
+    message_name="Certificat Reçu",
+    user_id=integration_user_id,
+    delivery_id="sa2-cert-A102-001",
+    payload={"certificateNo": "C-889"},
+    process_instance_id=32,
+)
+```
+
+The message name alone never selects such an event, even when only one instance
+waits. For a wait inside a called process, pass the parent instance's ID.
+
+An event has no key when no retrieval expression references its message. If one
+does, the key, subscription and bindings must be complete, or the import fails.
+Every message event needs a `messageRef`.
+
+Exactly one wait in the instance may match. These models are ambiguous and need
+a change:
+
+- Parallel branches, or an event subprocess start and a catch, that wait for the
+  same message at the same time. Use different message names.
+- A multi-instance activity whose iterations wait for the same message. Model a
+  correlation key that tells the iterations apart.
+
+Each new delivery ID starts a non-interrupting boundary or event subprocess
+again. Each pass of a loop waits for its own message.
+
+The whole payload goes into the `spiffworkflow:messageVariable` of the event or
+its message. **Without a `messageVariable`, the event continues and the payload
+is discarded.** Camunda sets the payload's fields as process variables, so add a
+`messageVariable` to migrated models that read them.
+
 ## Receive Tasks
 
 A non-instantiating `receiveTask` can use the same correlation declarations as
@@ -76,6 +117,21 @@ sender, message name, or target filters for that ID raises
 `MessageDeliveryConflictError`. A request with no match or with multiple
 matches leaves the ID available. Optional definition and instance IDs narrow
 the same tenant-scoped lookup.
+
+A failed request raises one of these errors and changes nothing:
+
+| Situation | Error |
+|---|---|
+| Malformed name, ID, payload, or selector | `ValidationError` |
+| Only events without a correlation key wait for the message, and `process_instance_id` is missing | `ValidationError` |
+| `process_instance_id` is unknown or belongs to another tenant | `NotFoundError` |
+| `process_definition_id` or `collaboration_correlation_key` doesn't match the instance | `NotFoundError` |
+| The instance waits for the message with other key values | `NotFoundError` |
+| No wait matches and `process_instance_id` is missing | `NotFoundError` |
+| The named instance is suspended, in error, or no longer active | `InvalidStateError` |
+| The named instance isn't waiting for the message: not yet, or no longer | `InvalidStateError` |
+| More than one wait matches | `AmbiguousMessageCorrelationError` |
+| The delivery ID was used with different inputs | `MessageDeliveryConflictError` |
 
 Commit before acknowledging delivery to the sender. Rolling back restores
 the waiting task and releases the delivery ID. A receipt with outcome
@@ -167,8 +223,9 @@ example, two receivers in `order-group` can wait for different order IDs. The
 order ID in the payload selects the matching wait. Even when you specify the
 instance directly, its bound property values must match the payload.
 
-If no wait matches, the command raises `NotFoundError`. If more than one wait
-matches, it raises `AmbiguousMessageCorrelationError`. Both outcomes leave the
+If no wait matches, the command raises `NotFoundError`, or `InvalidStateError`
+when you name an instance that isn't waiting for the message. If more than one
+wait matches, it raises `AmbiguousMessageCorrelationError`. All of them leave the
 waits and delivery ID available for a retry.
 
 ## Python retrieval and binding expressions

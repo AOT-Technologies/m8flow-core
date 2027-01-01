@@ -14,13 +14,15 @@ from uuid import UUID
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.util.event import BpmnEvent
 from SpiffWorkflow.util.task import TaskState
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import ColumnElement, and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from m8flow_core.application.commands import CorrelateMessageCommand
 from m8flow_core.errors import (
     AmbiguousMessageCorrelationError,
+    BpmnCoreError,
     CompensationExecutionError,
+    InvalidStateError,
     MessageDeliveryConflictError,
     NotFoundError,
     ServiceTaskExecutionError,
@@ -38,6 +40,7 @@ from m8flow_core.services.authorization import (
     require_command_authorization,
 )
 from m8flow_core.services.message_registry import (
+    BY_INSTANCE_DIGEST,
     _canonical_json,
     _digest,
     _key_digest,
@@ -54,6 +57,72 @@ from m8flow_core.services.signal_runtime import (
 from m8flow_core.services.tenant_users import ensure_user_belongs_to_tenant
 
 _ELIGIBLE_STATUSES = ("running", "waiting", "user_input_required")
+
+
+def _no_match(
+    session: Session,
+    command: CorrelateMessageCommand,
+    conditions: list[ColumnElement[bool]],
+) -> BpmnCoreError:
+    """Explain why no wait matches, without revealing another tenant's instances."""
+    subscription = MessageSubscriptionModel
+    waiting = (
+        select(subscription.task_guid)
+        .join(
+            ProcessInstanceModel,
+            and_(
+                ProcessInstanceModel.m8f_tenant_id == subscription.m8f_tenant_id,
+                ProcessInstanceModel.id == subscription.process_instance_id,
+            ),
+        )
+        .where(*conditions)
+        .limit(1)
+    )
+    not_found = NotFoundError("No waiting message subscription matches")
+    if command.process_instance_id is None:
+        by_instance = subscription.correlation_digest == BY_INSTANCE_DIGEST
+        if session.scalar(waiting.where(by_instance)) is not None:
+            return ValidationError("This message needs processInstanceId")
+        return not_found
+    instance = session.execute(
+        select(
+            ProcessInstanceModel.status,
+            ProcessInstanceModel.bpmn_process_definition_id,
+            ProcessInstanceModel.collaboration_correlation_key,
+        ).where(
+            ProcessInstanceModel.m8f_tenant_id == command.tenant_id,
+            ProcessInstanceModel.id == command.process_instance_id,
+        )
+    ).one_or_none()
+    if (
+        instance is None
+        or command.process_definition_id
+        not in (None, instance.bpmn_process_definition_id)
+        or command.collaboration_correlation_key
+        not in (None, instance.collaboration_correlation_key)
+        # The instance waits for this message, but with other key values.
+        or session.scalar(waiting) is not None
+    ):
+        return not_found
+    prefix = f"Process instance {command.process_instance_id}"
+    if instance.status in ("suspended", "error"):
+        state = "in error" if instance.status == "error" else "suspended"
+        return InvalidStateError(f"{prefix} is {state}")
+    if instance.status in ("complete", "terminated", "cancelled"):
+        return InvalidStateError(f"{prefix} is not active")
+    return InvalidStateError(
+        f"{prefix} is not waiting for message {command.message_name!r}"
+    )
+
+
+def _no_longer_waiting(command: CorrelateMessageCommand) -> BpmnCoreError:
+    """The wait was consumed between the lookup and the instance lock."""
+    if command.process_instance_id is None:
+        return NotFoundError("The matching message subscription is no longer waiting")
+    return InvalidStateError(
+        f"Process instance {command.process_instance_id} is not waiting "
+        f"for message {command.message_name!r}"
+    )
 
 
 def _matching_subscription(
@@ -103,8 +172,10 @@ def _matching_subscription(
                     subscription.correlation_digest == digest,
                 )
             )
+    if command.process_instance_id is not None:
+        keys.append(subscription.correlation_digest == BY_INSTANCE_DIGEST)
     if not keys:
-        raise NotFoundError("No waiting message subscription matches")
+        raise _no_match(session, command, conditions)
     rows = session.execute(
         select(subscription.process_instance_id, subscription.task_guid)
         .join(instance, ownership)
@@ -116,7 +187,7 @@ def _matching_subscription(
             "More than one waiting message subscription matches"
         )
     if not rows:
-        raise NotFoundError("No waiting message subscription matches")
+        raise _no_match(session, command, conditions)
     return rows[0].process_instance_id, rows[0].task_guid
 
 
@@ -229,14 +300,11 @@ def correlate_message(
         if instance is not None:
             lock_collaboration_instance(session, instance)
             lock_process_instance(session, instance)
-        if (
-            instance is None
-            or instance.status not in _ELIGIBLE_STATUSES
-            or _matching_subscription(session, command) != (instance_id, task_guid)
+        if instance is None or _matching_subscription(session, command) != (
+            instance_id,
+            task_guid,
         ):
-            raise NotFoundError(
-                "The matching message subscription is no longer waiting"
-            )
+            raise _no_longer_waiting(command)
         receipt.outcome = _deliver(session, instance, task_guid, command, timestamp)
         receipt.process_instance_id = instance_id
         receipt.task_guid = task_guid
@@ -259,7 +327,7 @@ def _deliver(
         raise NotFoundError("No waiting message subscription matches")
     state = instance.workflow_state_json
     if state is None:
-        raise NotFoundError("The matching message subscription is no longer waiting")
+        raise _no_longer_waiting(command)
     workflow = runtime._restore_workflow(
         state,
         data_store_session=session,
@@ -299,7 +367,7 @@ def _deliver(
         or digest is None
         or _key_digest(data, event.binding_paths) != digest
     ):
-        raise NotFoundError("The matching message subscription is no longer waiting")
+        raise _no_longer_waiting(command)
     if event_start is not None:
         scope, name, start_spec = event_start
         task = trigger_event_subprocess(
@@ -310,9 +378,7 @@ def _deliver(
             start_spec.extensions.get("m8f_interrupting", True),
         )
         if task is None:
-            raise NotFoundError(
-                "The matching message subscription is no longer waiting"
-            )
+            raise _no_longer_waiting(command)
         # The handler starts from the scope's current data, including values
         # entered after the instance started.
         seed_handler_data(task, data)

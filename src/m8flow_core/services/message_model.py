@@ -51,6 +51,11 @@ def _ref(node: etree._Element, value: str | None) -> str:
     return identifier
 
 
+def _label(node: etree._Element) -> str:
+    """Name a modeler sees on the element, or its ID when it has no name."""
+    return " ".join((node.get("name") or "").split()) or node.get("id") or ""
+
+
 def _path(node: etree._Element, tag: str) -> CorrelationExpression:
     expressions = node.findall(BPMN + tag)
     if len(expressions) != 1:
@@ -247,9 +252,11 @@ def compile_message_catches(
         ):
             continue
         if catch is None or (not is_receive and catch.tag not in _CATCH_TAGS):
+            label = _label(catch) if catch is not None else ""
             raise ValidationError(
-                "Message events are supported only as Intermediate Catch Events, "
-                "Boundary Events and event subprocess Start Events"
+                f"Message event '{label}' is not supported. Message events are "
+                "supported only as Intermediate Catch Events, Boundary Events "
+                "and event subprocess Start Events"
             )
         container = catch.getparent()
         is_esp_start = catch.tag == BPMN + "startEvent"
@@ -320,6 +327,10 @@ def compile_message_catches(
         process_id, catch_id = scope.get("id"), catch.get("id")
         if not process_id or not catch_id or (process_id, catch_id) in catches:
             raise ValidationError("Message catches require unique BPMN IDs")
+        if not is_receive and not (event.get("messageRef") or "").strip():
+            raise ValidationError(
+                f"Message event '{_label(catch)}' has no message; select one"
+            )
         message_ref = _ref(event, event.get("messageRef"))
         message = messages.get(message_ref)
         if message is None:
@@ -339,10 +350,12 @@ def compile_message_catches(
                     f"Message catch {catch_id!r} requires retrievals for all "
                     f"properties of BPMN correlation key {key_id!r}"
                 )
-        if not keys and (is_receive or collaboration):
-            if is_receive and message_ref in correlated_messages:
+        if not keys:
+            # No key is fine; a key that is only partly declared is a mistake.
+            if not collaboration and message_ref in correlated_messages:
+                kind = "Receive task" if is_receive else "Message catch"
                 raise ValidationError(
-                    f"Receive task {catch_id!r} requires complete "
+                    f"{kind} {catch_id!r} requires complete "
                     "correlation declarations, including a subscription with "
                     "bindings for the message's correlation key"
                 )

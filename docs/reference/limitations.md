@@ -137,7 +137,8 @@ accept synchronous external delivery by a modeled correlation key. Collaboration
 waits also require a group selector or explicit instance ID. In a single-process
 definition, a non-instantiating Receive Task can receive external delivery with
 or without a modeled key. Uncorrelated delivery requires exactly one waiting
-task. Instantiating Receive Tasks and Receive Tasks after event-based gateways
+task. Message events there can also leave out the key; the sender must then name
+the process instance. Instantiating Receive Tasks and Receive Tasks after event-based gateways
 are unsupported. See
 [Correlate external BPMN messages](../how-to/correlate-messages.md).
 

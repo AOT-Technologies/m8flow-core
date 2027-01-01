@@ -79,6 +79,11 @@ correlated waits for other messages in the same process. The task-level
 `spiffworkflow:messageVariable` receives the complete payload. Instantiating
 Receive Tasks and Receive Tasks after event-based gateways are rejected.
 
+A message event without a correlation key in a single-process definition is
+delivered by instance: `process_instance_id` is required, and the message name
+alone raises `ValidationError`. This covers Intermediate Message Catch Events,
+Message Boundary Events, and message event subprocess starts.
+
 `process_definition_id` limits matching to one definition and
 `process_instance_id` limits matching to one instance. Callers can supply both
 filters. Delivery requires exactly one eligible task after filtering.
@@ -103,7 +108,9 @@ Dispatch with `execute_command` to receive a `MessageDeliveryReceiptModel`.
 Committed receipts expose `delivery_id`, `process_instance_id`, `task_guid`,
 `delivered_at` in UTC, and `outcome` (`delivered` or `workflow_error`).
 Errors include `ValidationError` for malformed inputs, `NotFoundError` for
-zero matches, `AmbiguousMessageCorrelationError` for multiple matches, and
+zero matches, `InvalidStateError` when the instance named by
+`process_instance_id` is suspended, in error, ended, or not waiting for the
+message, `AmbiguousMessageCorrelationError` for multiple matches, and
 `MessageDeliveryConflictError` for reusing a committed ID with changed inputs.
 The two conflict errors inherit from `InvalidStateError`.
 
@@ -124,7 +131,8 @@ External delivery to a collaboration wait uses two steps:
    the named message. This property match is required even for an explicit
    instance ID.
 
-Exactly one matching wait is required. Zero matches raise `NotFoundError`.
+Exactly one matching wait is required. Zero matches raise `NotFoundError`, or
+`InvalidStateError` when the named instance isn't waiting for the message.
 Multiple matches raise `AmbiguousMessageCorrelationError`. In either case,
 the command leaves the waits and delivery ID available for a retry. The group
 selector participates in delivery-ID conflict detection. Requests without it

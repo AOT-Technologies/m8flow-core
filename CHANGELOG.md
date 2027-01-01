@@ -18,6 +18,12 @@ and what each version part means.
 
 ### Changed
 
+- **Behavior change:** `CorrelateMessageCommand` with a `process_instance_id`
+  now raises `InvalidStateError` instead of `NotFoundError` when that instance
+  is suspended, in error, ended, or not waiting for the message. An unknown
+  instance, another tenant's instance, and a wrong definition, group, or key
+  value still raise `NotFoundError`. This also applies to Receive Tasks, keyed
+  catches, and collaborations.
 - **Behavior change:** Users named in `lane_owners` no longer join the tenant's
   lane group, at import or when a task runs. They own the tasks they are named
   for and stop receiving every later task in that lane. Existing group
@@ -65,6 +71,12 @@ and what each version part means.
 
 ### Added
 
+- Single-process definitions now accept Intermediate Message Catch Events,
+  Message Boundary Events, and message event subprocess starts without a
+  correlation key. Deliver to them with `process_instance_id`; the message name
+  alone raises `ValidationError`. No schema migration is required. A message
+  event without a `messageRef` or in an unsupported place is now rejected with
+  its name.
 - Added an optional `business_key` to `CreateProcessInstanceCommand` and
   `InitializeProcessInstanceFromDefinitionCommand`, stored on
   `ProcessInstanceModel.business_key`. While an instance holds a key, starting

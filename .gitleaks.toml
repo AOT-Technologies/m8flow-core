@@ -66,3 +66,11 @@ paths = [
 ]
 regexTarget = "secret"
 regexes = ['''^CorrelationKey_row47$''']
+
+[[allowlists]]
+description = "BPMN attribute name in an earlier revision of the keyless message catch tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^tests/test_keyless_message_catches\.py$''']
+regexTarget = "secret"
+regexes = ['''^correlationKeyRef=$''']
