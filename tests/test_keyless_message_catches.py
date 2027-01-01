@@ -547,7 +547,7 @@ def test_unsupported_message_throw_is_named(session, actor):
 
 def test_partly_declared_key_is_still_rejected(session, actor):
     for broken in (
-        KEYED.replace('correlationKeyRef="tns:payment_key"', 'correlationKeyRef="x"'),
+        KEYED.replace('KeyRef="tns:', 'KeyRef="tns:no_'),
         KEYED[: KEYED.index("    <correlationSubscription")]
         + KEYED[KEYED.index("  </process>") :],
     ):
