@@ -112,6 +112,7 @@ from m8flow_core.services.compensation_runtime import (
     runtime_task,
     runtime_tasks,
 )
+from m8flow_core.services.complex_gateway_runtime import ComplexGateway
 from m8flow_core.services.data_stores import has_data_stores, refresh_data_store_task
 from m8flow_core.services.decision_parser import add_decision_sources
 from m8flow_core.services.decision_sources import (
@@ -1672,13 +1673,18 @@ def retry_errored_service_task_workflow_if_needed(
     compensation_retry = comp is not None and comp.retry(unapplied)
     managed_messages = has_managed_messages(workflow)
     persistent_data = has_data_stores(workflow)
+    failed_gateways = [
+        task
+        for task in runtime_tasks(workflow, state=TaskState.ERROR)
+        if isinstance(task.task_spec, ComplexGateway)
+    ]
     failed_tasks = (
         runtime_tasks(workflow, state=TaskState.ERROR)
         if managed_messages or persistent_data
         else _errored_service_tasks(workflow)
     )
-    failed_task_ids = [task.id for task in failed_tasks]
-    if not failed_task_ids and not compensation_retry:
+    failed_task_ids = [task.id for task in failed_tasks if task not in failed_gateways]
+    if not failed_task_ids and not failed_gateways and not compensation_retry:
         return process_instance
 
     if coordinator(workflow):
@@ -1710,6 +1716,8 @@ def retry_errored_service_task_workflow_if_needed(
             runtime_task(workflow, task_id).data.update(repair)
             if persistent_data:
                 refresh_data_store_task(runtime_task(workflow, task_id))
+    for task in failed_gateways:
+        task.task_spec.retry(task, unapplied)
 
     _run_workflow_with_service_task_failure_handling(
         session,

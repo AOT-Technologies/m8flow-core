@@ -855,7 +855,8 @@ matching command permission before it checks the state transition:
 | `TerminateProcessInstanceCommand` | `process.terminate` | Non-terminal or `error` → `terminated` | `complete` and `cancelled` instances |
 | `CancelProcessInstanceCommand` | `process.cancel` | Active → `cancelling` → `cancelled` | `suspended`, `complete`, `error` and `terminated` instances |
 
-`RetryProcessInstanceCommand` reruns failed Service Tasks and resumes failed
+`RetryProcessInstanceCommand` reruns failed Service Tasks and failed
+[complex gateways](bpmn-support.md#complex-gateways), and resumes failed
 compensation. Its optional `compensation_only: bool = False` field limits the
 retry to failed compensation: with `True`, an instance with no failed
 compensation handler raises `InvalidStateError` and nothing changes. For an isolated failed Script Task in a workflow without Data

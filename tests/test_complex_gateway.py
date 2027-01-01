@@ -473,16 +473,160 @@ def retry(session, actor, instance) -> None:
     )
 
 
-def test_the_next_branch_recovers_a_condition_that_failed(session, actor):
+def fail(session, actor, instance, name: str, match: str, **values) -> None:
+    session.commit()
+    with pytest.raises(WorkflowTaskException, match=match):
+        finish(session, actor, name, task_data=values)
+    session.commit()
+    assert instance.status == "error"
+
+
+def in_subprocess(xml: str) -> str:
+    start_tag, end_tag = '<startEvent id="start"/>', '<endEvent id="end"/>'
+    head, rest = xml.split(start_tag)
+    body, tail = rest.split(end_tag)
+    return (
+        f'{head}<startEvent id="outer"/>{flow("outer", "sub")}<subProcess id="sub">'
+        f"{start_tag}{body}{end_tag}</subProcess>"
+        f'{flow("sub", "outer_end")}<endEvent id="outer_end"/>{tail}'
+    )
+
+
+def with_compensation(xml: str) -> str:
+    return xml.replace(
+        '<endEvent id="end"/>',
+        '<endEvent id="end"/>'
+        '<boundaryEvent id="undo" attachedToRef="next"><compensateEventDefinition/>'
+        '</boundaryEvent><scriptTask id="undone" isForCompensation="true">'
+        "<script>undone = True</script></scriptTask>"
+        '<association id="undo_link" associationDirection="One" sourceRef="undo" '
+        'targetRef="undone"/>',
+    )
+
+
+def with_message(xml: str) -> str:
+    """Add a message catch that is never reached; it changes how a retry runs."""
+    process = re.search(r"<process [^>]*>", xml).group()
+    process_id = re.search(r' id="([^"]+)"', process).group(1)
+    return (
+        xml.replace(
+            process,
+            f'<collaboration id="talk"><participant id="pool" '
+            f'processRef="{process_id}"/>'
+            '<correlationKey id="order_key" name="Order"><correlationPropertyRef>order'
+            "</correlationPropertyRef></correlationKey></collaboration>"
+            '<message id="paid" name="Paid"/>'
+            '<correlationProperty id="order" name="Order">'
+            '<correlationPropertyRetrievalExpression messageRef="paid">'
+            "<messagePath>order</messagePath></correlationPropertyRetrievalExpression>"
+            f"</correlationProperty>{process}",
+        )
+        .replace(
+            flow("next", "end"),
+            flow("next", "choose")
+            + '<exclusiveGateway id="choose" default="choose_end"/>'
+            + conditional("choose", "wait", "False")
+            + '<sequenceFlow id="choose_end" sourceRef="choose" targetRef="end"/>'
+            + '<intermediateCatchEvent id="wait">'
+            + '<messageEventDefinition messageRef="paid"/></intermediateCatchEvent>'
+            + flow("wait", "end"),
+        )
+        .replace(
+            "</process>",
+            '<correlationSubscription correlationKeyRef="order_key">'
+            '<correlationPropertyBinding correlationPropertyRef="order">'
+            "<dataPath>runs</dataPath></correlationPropertyBinding>"
+            "</correlationSubscription></process>",
+        )
+    )
+
+
+@pytest.mark.parametrize("wrap", [str, in_subprocess, with_compensation, with_message])
+@pytest.mark.parametrize(
+    ("condition", "before", "error"),
+    [
+        ("[a, b, c].count('yes') &gt;= 2", "a = b = c = None", "no branch is left"),
+        ("activationCount == 3 and b == 'yes'", "b = None", "no branch is left"),
+        ("activationCount == 3 and extra &gt; 1", "a = 1", "extra"),
+    ],
+)
+def test_retry_with_a_corrected_value_continues_after_the_last_branch(
+    session, actor, wrap, condition, before, error
+):
+    instance = start(session, actor, wrap(reviews(condition, before=before)))
+    finish(session, actor, "a", task_data={"a": "yes"})
+    finish(session, actor, "b", task_data={"b": "no"})
+    fail(session, actor, instance, "c", error, c="no")
+    upsert(session, actor, instance, "b", "yes")
+    upsert(session, actor, instance, "extra", "2")
+    retry(session, actor, instance)
+    reload(session)
+    assert instance.status == "complete"
+    assert completed(instance, "next") == 1
+    assert data(instance)["b"] == "yes"
+
+
+def test_retry_without_a_correction_fails_again_and_can_be_repeated(session, actor):
+    instance = start(session, actor, reviews("allowed == 'yes'", before="allowed = 0"))
+    finish(session, actor, "a")
+    finish(session, actor, "b")
+    fail(session, actor, instance, "c", "no branch is left")
+    for _ in range(2):
+        with pytest.raises(WorkflowTaskException, match="no branch is left"):
+            retry(session, actor, instance)
+        # As after any failed retry: the failure was saved on its own.
+        session.rollback()
+        assert instance.status == "error"
+    upsert(session, actor, instance, "allowed", "yes")
+    retry(session, actor, instance)
+    assert instance.status == "complete"
+    assert completed(instance, "next") == 1
+
+
+def test_retry_after_no_outgoing_flow_could_be_taken(session, actor):
+    after = (
+        conditional("join", "next", "route == 'go'")
+        + script("next", "runs = globals().get('runs', 0) + 1")
+        + flow("next", "end")
+    )
+    instance = start(session, actor, reviews(before="route = None", after=after))
+    finish(session, actor, "a")
+    fail(session, actor, instance, "b", "No conditions satisfied")
+    upsert(session, actor, instance, "route", "go")
+    retry(session, actor, instance)
+    assert completed(instance, "next") == 1
+    assert pending(session, actor) == {"c"}
+    finish(session, actor, "c")
+    assert instance.status == "complete"
+    assert completed(instance, "next") == 1
+
+
+def test_retry_of_a_corrected_condition_continues_before_the_next_branch(
+    session, actor
+):
     instance = start(session, actor, reviews("needed &lt;= activationCount"))
-    session.commit()
-    with pytest.raises(WorkflowTaskException, match="needed"):
-        finish(session, actor, "a")
-    session.commit()
+    fail(session, actor, instance, "a", "needed")
     upsert(session, actor, instance, "needed", "1")
     retry(session, actor, instance)
-    assert completed(instance, "next") == 0
+    assert completed(instance, "next") == 1
     finish(session, actor, "b")
+    finish(session, actor, "c")
+    assert instance.status == "complete"
+    assert completed(instance, "next") == 1
+
+
+@pytest.mark.parametrize("wrap", [str, with_message])
+@pytest.mark.parametrize("correct", [False, True])
+def test_retry_waits_for_a_branch_that_can_still_arrive(session, actor, wrap, correct):
+    instance = start(session, actor, wrap(reviews("needed &lt;= activationCount")))
+    fail(session, actor, instance, "a", "needed")
+    if correct:
+        upsert(session, actor, instance, "needed", "2")
+    retry(session, actor, instance)
+    assert instance.status == "user_input_required"
+    assert completed(instance, "next") == 0
+    assert pending(session, actor) == {"b", "c"}
+    finish(session, actor, "b", task_data={"needed": 2})
     assert completed(instance, "next") == 1
     finish(session, actor, "c")
     assert instance.status == "complete"

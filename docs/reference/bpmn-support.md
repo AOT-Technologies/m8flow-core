@@ -117,6 +117,10 @@ boundary, are preserved as metadata.
   previous round have arrived or can no longer arrive.
 - If the condition is false and no other branch can still arrive, the instance
   goes into `error`. The same happens when the condition can't be evaluated.
+- `RetryProcessInstanceCommand` evaluates a failed gateway again. To correct a
+  value that the condition uses, upsert it as metadata first. If the condition
+  still can't be evaluated but another branch can arrive, the instance continues,
+  and the gateway decides when that branch arrives.
 - Outgoing flows without a condition are always taken; flows with a condition are
   taken when it holds. The default flow is taken when nothing else is.
 - Import raises `ValidationError` when a complex gateway that joins several flows

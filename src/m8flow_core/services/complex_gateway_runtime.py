@@ -16,7 +16,7 @@ an outgoing flow.
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from typing import Any
 
@@ -118,7 +118,7 @@ class ComplexGateway(InclusiveGateway):
 
     def _run_hook(self, my_task: Any) -> bool:
         if my_task.internal_data.get(_ACTIVATION) != str(my_task.id):
-            # Either the update could not decide, or this is a retry of that.
+            # The update, or a retry, could not decide.
             if not self._activate(my_task):
                 raise WorkflowTaskException(
                     f"Complex gateway {self.name!r} is not activated yet", task=my_task
@@ -135,6 +135,33 @@ class ComplexGateway(InclusiveGateway):
                 child, mask=TaskState.FUTURE | TaskState.PREDICTED_MASK
             )
         return True
+
+    def retry(
+        self,
+        my_task: Any,
+        unapplied: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+    ) -> None:
+        """Decide again for a failed gateway, with the values corrected since."""
+        if my_task.internal_data.get(_ACTIVATION) == str(my_task.id):
+            # The condition held, but no outgoing flow could be taken.
+            my_task.data.update(unapplied(my_task.data))
+            my_task._set_state(TaskState.READY)
+            return
+        # The gateway takes its data from the arrived branches, not from itself.
+        branch = my_task.parent.data
+        branch.update(unapplied(branch))
+        try:
+            ready = self._activate(my_task)
+        except WorkflowTaskException:
+            arrived = {
+                self._flow(task)
+                for task in self._arrived(my_task.workflow)
+                if self._used_by(task) is None
+            }
+            if self._can_receive(my_task, arrived):
+                return  # the next branch to arrive decides again
+            ready = True  # running the task reports the problem again
+        my_task._set_state(TaskState.READY if ready else TaskState.WAITING)
 
     def _activate(self, my_task: Any) -> bool:
         """Use the arrived branches if the condition holds for them."""
