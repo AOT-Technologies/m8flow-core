@@ -15,6 +15,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
+from SpiffWorkflow.spiff.specs.defaults import ReceiveTask
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import delete
 from sqlalchemy.orm import Session
@@ -50,6 +51,11 @@ def _key_digest(data: Mapping[str, Any], paths: CorrelationPaths) -> str | None:
             return None
         values[prop] = value
     return _digest(values)
+
+
+# Stored instead of a key digest for a message event without a correlation key.
+# No payload hashes to it, so only a lookup that names the instance finds the wait.
+BY_INSTANCE_DIGEST = _digest("m8flow:by-process-instance")
 
 
 def event_subprocess_subscription_id(scope: Any, start_spec: Any) -> str:
@@ -177,7 +183,7 @@ def sync_instance_messages(
             or task.state != TaskState.WAITING
         ):
             continue
-        _subscribe(session, instance, str(task.id), event, task.data)
+        _subscribe(session, instance, str(task.id), event, task.data, task.task_spec)
     for scope, _, start in message_event_starts(workflow):
         _subscribe(
             session,
@@ -185,6 +191,7 @@ def sync_instance_messages(
             event_subprocess_subscription_id(scope, start),
             start.event_definition,
             scope_data(scope),
+            start,
         )
     session.flush()
 
@@ -195,8 +202,15 @@ def _subscribe(
     task_guid: str,
     event: RuntimeMessageDefinition,
     data: Mapping[str, Any],
+    task_spec: Any,
 ) -> None:
     digest = _key_digest(data, event.binding_paths)
+    if (
+        not event.binding_paths
+        and not isinstance(task_spec, ReceiveTask)
+        and instance.collaboration_correlation_key is None
+    ):
+        digest = BY_INSTANCE_DIGEST
     if digest is not None:
         session.add(
             MessageSubscriptionModel(
