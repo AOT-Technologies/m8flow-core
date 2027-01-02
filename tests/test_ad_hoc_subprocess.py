@@ -21,6 +21,7 @@ from m8flow_core.models.scheduler_job import SchedulerJobModel
 from m8flow_core.models.tenant import M8flowTenantModel
 from m8flow_core.models.user import UserModel
 from m8flow_core.models.work_item import WorkItemModel
+from m8flow_core.services import process_definitions
 from m8flow_core.services.authorization import ROLE_ADMIN, ensure_v1_role
 from m8flow_core.services.call_activities import CallActivityDefinition
 from m8flow_core.services.workflow_engine import (
@@ -285,25 +286,31 @@ def test_condition_may_span_lines_and_read_the_business_key(session: Session) ->
     assert run.offered() == ["after"]
 
 
-def test_condition_error_after_a_submission_names_the_subprocess(
-    session: Session,
+def test_condition_that_fails_is_not_met_and_loses_no_submission(
+    session: Session, caplog: pytest.LogCaptureFixture
 ) -> None:
-    run = _Run(session, _process(_ad_hoc(_user("a") + _user("b"), "done &gt; 1")))
-    with pytest.raises(Exception, match="completion condition of ad-hoc.*'adhoc'"):
-        run.complete("a", {"done": "text"})
-
-
-def test_condition_error_after_a_script_puts_the_instance_in_error(
-    session: Session,
-) -> None:
-    body = _user("a") + _script("s", "late = 1")
     source = _process(
-        _ad_hoc(_user("gate") + body + _flow("gate", "s"), "late &gt; 'x'")
+        _ad_hoc(_user("a") + _user("b") + _user("c"), "amount &gt; 1"),
+        prep="amount = None",
+        check=_expect("(amount, note) == (5, 'kept')"),
     )
     run = _Run(session, source)
-    with pytest.raises(Exception, match="completion condition of ad-hoc.*'adhoc'"):
-        run.complete("gate")
-    assert run.status() == "error"
+    run.complete("a", {"note": "kept"})
+    assert run.status() == "user_input_required"
+    assert run.offered() == ["b", "c"]
+    assert "'adhoc'" in caplog.text
+    assert "TypeError" in caplog.text
+    run.complete("b", {"amount": 5})
+    assert run.offered() == ["after"]
+
+
+def test_subprocess_ends_if_the_condition_fails_after_its_last_step(
+    session: Session,
+) -> None:
+    body = _user("gate") + _script("s", "late = 1") + _flow("gate", "s")
+    run = _Run(session, _process(_ad_hoc(body, "late &gt; 'x'")))
+    run.complete("gate")
+    assert run.offered() == ["after"]
 
 
 def test_scripts_run_once_and_see_each_others_values(session: Session) -> None:
@@ -328,6 +335,44 @@ def test_script_can_meet_the_condition_and_cancel_an_open_task(
     run = _Run(
         session, _process(_ad_hoc(_user("a") + _script("s", "done = 1"), "done == 1"))
     )
+    assert run.offered() == ["after"]
+
+
+def test_deleted_variable_does_not_come_back(session: Session) -> None:
+    body = _user("gate") + _script("drop", "del tmp") + _flow("gate", "drop")
+    nested = (
+        '<bpmn:subProcess id="slow"><bpmn:startEvent id="ns"/>'
+        + _user("inner")
+        + '<bpmn:endEvent id="ne"/>'
+        + _flow("ns", "inner")
+        + _flow("inner", "ne")
+        + "</bpmn:subProcess>"
+    )
+    run = _Run(
+        session,
+        _process(
+            _ad_hoc(body + _user("a") + nested),
+            prep="tmp = 1; kept = 2",
+            check=_expect("'tmp' not in globals() and (kept, new) == (2, 3)"),
+        ),
+    )
+    run.complete("gate")
+    run.complete("a", {"new": 3})
+    run.complete("inner")
+    assert run.offered() == ["after"]
+
+
+def test_declared_outputs_remove_nothing(session: Session) -> None:
+    """A step that returns only its declared outputs did not delete the rest."""
+    step = (
+        '<bpmn:userTask id="a"><bpmn:ioSpecification><bpmn:dataOutput id="out"/>'
+        "</bpmn:ioSpecification></bpmn:userTask>"
+    )
+    source = _process(
+        _ad_hoc(step), prep="kept = 2", check=_expect("(kept, out) == (2, 1)")
+    )
+    run = _Run(session, source)
+    run.complete("a", {"out": 1})
     assert run.offered() == ["after"]
 
 
@@ -637,6 +682,24 @@ def test_suspended_instance_keeps_its_offers_after_resume(session: Session) -> N
         ('<bpmn:startEvent id="s"/>' + _user("a"), None, "", "start or end events"),
         ('<bpmn:endEvent id="e"/>' + _user("a"), None, "", "start or end events"),
         (_user("a"), "done ==", "", "completionCondition"),
+        pytest.param(
+            _user("a"), "-" * 200_000 + "1", "", "completionCondition", id="nested"
+        ),
+        pytest.param(
+            _user("a"), "a" + ".b" * 100_000, "", "completionCondition", id="chained"
+        ),
+        (
+            _user("a") + _user("b") + _flow("a", "b") + _flow("b", "a"),
+            None,
+            "",
+            "can never start: 'a', 'b'",
+        ),
+        (
+            _user("c") + _user("a") + _flow("a", "a"),
+            None,
+            "",
+            "can never start: 'a'",
+        ),
         (
             _user("a")
             + '<bpmn:subProcess id="h" triggeredByEvent=" 1 ">'
@@ -684,3 +747,145 @@ def test_spec_stored_by_an_earlier_release_is_connected() -> None:
     restored = registry.restore(stored)
 
     assert sorted(spec.name for spec in restored.start.outputs) == ["a", "vote"]
+
+
+def _optional(ad_hoc: str, go: bool) -> str:
+    """The ad-hoc subprocess on a branch that is taken only if ``go``."""
+    return _DEFINITIONS.format(
+        process='<bpmn:process id="main" isExecutable="true">'
+        '<bpmn:startEvent id="begin"/>'
+        + _user("first")
+        + '<bpmn:exclusiveGateway id="g" default="f_g_after"/>'
+        + ad_hoc
+        + _user("after")
+        + '<bpmn:endEvent id="finish"/>'
+        + _flow("begin", "first")
+        + _flow("first", "g")
+        + '<bpmn:sequenceFlow id="go" sourceRef="g" targetRef="adhoc">'
+        f"<bpmn:conditionExpression>{go}</bpmn:conditionExpression>"
+        "</bpmn:sequenceFlow>"
+        + _flow("g", "after")
+        + _flow("adhoc", "after")
+        + _flow("after", "finish")
+        + "</bpmn:process>"
+    )
+
+
+_UNSUPPORTED = {
+    "sequential": _ad_hoc(_user("a"), attrs='ordering="Sequential"'),
+    "condition": _ad_hoc(_user("a"), "done =="),
+}
+
+
+@pytest.mark.parametrize("kind", list(_UNSUPPORTED))
+def test_stored_model_with_an_unsupported_form_fails_only_when_reached(
+    session: Session, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    with monkeypatch.context() as earlier_release:
+        earlier_release.setattr(
+            process_definitions, "validate_ad_hoc_bpmn", lambda _source: None
+        )
+        run = _Run(session, _optional(_UNSUPPORTED[kind], go=False))
+    run.complete("first")
+    assert run.offered() == ["after"]
+
+
+def test_reaching_an_unsupported_form_keeps_the_submission(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        process_definitions, "validate_ad_hoc_bpmn", lambda _source: None
+    )
+    run = _Run(session, _optional(_UNSUPPORTED["sequential"], go=True))
+    with pytest.raises(Exception, match="'adhoc' must offer"):
+        run.complete("first")
+    assert run.status() == "error"
+    assert run.outcomes() == {"first": "COMPLETED"}
+
+
+def test_stored_source_can_be_imported_again_under_another_version(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _optional(_UNSUPPORTED["sequential"], go=False)
+    with monkeypatch.context() as earlier_release:
+        earlier_release.setattr(
+            process_definitions, "validate_ad_hoc_bpmn", lambda _source: None
+        )
+        run = _Run(session, source)
+    ids: dict[str, Any] = {
+        "tenant_id": "adhoc",
+        "bpmn_identifier": "adhoc",
+        "user_id": run.user.id,
+    }
+    api.execute_command(
+        session,
+        api.ImportBpmnProcessDefinitionCommand(
+            **ids, source_bpmn_xml=source, process_xml_digest="release-1"
+        ),
+    )
+    with pytest.raises(api.ValidationError, match="'adhoc' must offer"):
+        api.execute_command(
+            session,
+            api.ImportBpmnProcessDefinitionCommand(
+                **ids, source_bpmn_xml=source.replace("after", "later")
+            ),
+        )
+
+
+def _as_earlier_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Store states like Spiff's own converter, which lost both settings."""
+    converters = _WORKFLOW_SERIALIZER.registry.convert_to_dict
+    convert = converters["AdHocSubprocessSpec"]
+
+    def to_dict(spec: Any) -> dict[str, Any]:
+        stored = convert(spec)
+        stored.pop("problem", None)
+        return {**stored, "cancel_remaining": True}
+
+    monkeypatch.setitem(converters, "AdHocSubprocessSpec", to_dict)
+
+
+@pytest.mark.parametrize("attrs", ["", 'cancelRemainingInstances="false"'])
+def test_instance_started_by_an_earlier_release_keeps_the_modeled_setting(
+    session: Session, monkeypatch: pytest.MonkeyPatch, attrs: str
+) -> None:
+    source = _optional(
+        _ad_hoc(_user("a") + _user("b"), "done == 1", attrs=attrs), go=True
+    )
+    with monkeypatch.context() as earlier_release:
+        _as_earlier_release(earlier_release)
+        run = _Run(session, source)
+    run.complete("first")
+    run.complete("a", {"done": 1})
+    assert run.offered() == (["b"] if attrs else ["after"])
+
+
+def test_sequential_instance_started_by_an_earlier_release_is_refused(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as earlier_release:
+        _as_earlier_release(earlier_release)
+        earlier_release.setattr(
+            process_definitions, "validate_ad_hoc_bpmn", lambda _source: None
+        )
+        run = _Run(session, _optional(_UNSUPPORTED["sequential"], go=True))
+    with pytest.raises(Exception, match="'adhoc' must offer"):
+        run.complete("first")
+    assert run.status() == "error"
+
+
+def test_called_process_of_an_earlier_release_is_refused_when_reached(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its source is not stored with the instance, so its settings are unknown."""
+    called = _CALLED.replace('<bpmn:userTask id="inner"></bpmn:userTask>', "{}")
+    with monkeypatch.context() as earlier_release:
+        _as_earlier_release(earlier_release)
+        run = _Run(
+            session,
+            _optional('<bpmn:callActivity id="adhoc" calledElement="called"/>', True),
+            called=called.format(_ad_hoc(_user("a"), name="inner")),
+        )
+    with pytest.raises(Exception, match="'inner' was stored by an earlier release"):
+        run.complete("first")
+    assert run.status() == "error"

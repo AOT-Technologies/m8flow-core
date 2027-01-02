@@ -55,7 +55,7 @@ from m8flow_core.services.ad_hoc_runtime import (
     RuntimeAdHocSubprocess,
     RuntimeAdHocTaskParser,
     configure_ad_hoc_serializer,
-    validate_ad_hoc_bpmn,
+    read_missing_settings,
 )
 from m8flow_core.services.call_activities import (
     CallActivityContext,
@@ -226,8 +226,6 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
 
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
         validate_event_gateway_source(bpmn_str)
-        if b"adHocSubProcess" in bpmn_str:
-            validate_ad_hoc_bpmn(bpmn_str)
         bpmn_str = resolve_signal_event_references(bpmn_str)
         if self._manage_external_messages and (
             b"messageEventDefinition" in bpmn_str or b"receiveTask" in bpmn_str
@@ -963,6 +961,12 @@ def _restore_workflow(
         from m8flow_core.services.task_variable_search import bind_configuration
 
         bind_configuration(
+            workflow,
+            data_store_session,
+            service_task_context.tenant_id,
+            service_task_context.process_definition_id,
+        )
+        read_missing_settings(
             workflow,
             data_store_session,
             service_task_context.tenant_id,
