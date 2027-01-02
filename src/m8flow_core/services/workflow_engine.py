@@ -50,6 +50,13 @@ from m8flow_core.errors import (
 )
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.process_instance_metadata import APPLIED_METADATA_PREFIX
+from m8flow_core.services.ad_hoc_runtime import (
+    RuntimeAdHocParser,
+    RuntimeAdHocSubprocess,
+    RuntimeAdHocTaskParser,
+    configure_ad_hoc_serializer,
+    validate_ad_hoc_bpmn,
+)
 from m8flow_core.services.call_activities import (
     CallActivityContext,
     CallActivityDefinition,
@@ -159,6 +166,7 @@ configure_signal_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_multi_instance_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_value_version_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_event_gateway_serializer(_WORKFLOW_SERIALIZER.registry)
+configure_ad_hoc_serializer(_WORKFLOW_SERIALIZER.registry)
 
 
 class _NoopDMNEngine:
@@ -174,8 +182,10 @@ class _NoopDMNEngine:
 class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
     """Spiff parser that can fall back to a no-op DMN engine for POC runs."""
 
+    AD_HOC_PARSER_CLASS = RuntimeAdHocParser
     OVERRIDE_PARSER_CLASSES = {
         **CompensationBpmnParser.OVERRIDE_PARSER_CLASSES,
+        full_tag("adHocSubProcess"): (RuntimeAdHocTaskParser, RuntimeAdHocSubprocess),
         full_tag("intermediateCatchEvent"): (
             MessageCatchParser,
             CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[
@@ -216,6 +226,8 @@ class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
 
     def add_bpmn_str(self, bpmn_str: bytes, filename: str | None = None) -> None:
         validate_event_gateway_source(bpmn_str)
+        if b"adHocSubProcess" in bpmn_str:
+            validate_ad_hoc_bpmn(bpmn_str)
         bpmn_str = resolve_signal_event_references(bpmn_str)
         if self._manage_external_messages and (
             b"messageEventDefinition" in bpmn_str or b"receiveTask" in bpmn_str

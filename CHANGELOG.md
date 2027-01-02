@@ -65,6 +65,12 @@ and what each version part means.
 
 ### Added
 
+- Ad-hoc subprocesses. All their activities are offered together and can be done
+  in any order; once `completionCondition` holds, the open ones are cancelled and
+  the process continues. Before, an instance failed when it reached one. Forms
+  that aren't supported, such as `ordering="Sequential"`, are refused on import,
+  and `validate_ad_hoc_bpmn` lets hosts check a model earlier. See
+  [BPMN support](docs/reference/bpmn-support.md#supported-elements).
 - Added an optional `business_key` to `CreateProcessInstanceCommand` and
   `InitializeProcessInstanceFromDefinitionCommand`, stored on
   `ProcessInstanceModel.business_key`. While an instance holds a key, starting
