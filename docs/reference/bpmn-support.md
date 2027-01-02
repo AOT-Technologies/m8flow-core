@@ -212,9 +212,12 @@ subprocesses. Inline compensation event subprocesses use the completed parent
 occurrence's data and replace default child compensation. Validation rejects
 mixed event definitions on a compensation start, root-process inline handlers,
 recursive compensation inside inline handlers, and a competing compensation
-handler on the same embedded subprocess. It also rejects other event-subprocess
-combinations, loop or multi-instance characteristics, call activities, and BPMN
-error handling in compensation models. Standard timer date/duration literals
+handler on the same embedded subprocess. Call activities, loops, multi-instance
+activities, error events and event subprocesses run normally elsewhere in the
+model; validation rejects them, by name, only where they are
+[involved in compensation](../how-to/run-compensation.md#use-other-elements-beside-compensation).
+A compensation boundary without a handler is rejected, naming the boundary and
+its activity. Standard timer date/duration literals
 and existing Spiff timer expressions are accepted in compensation models.
 
 ## Collaboration correlation expressions

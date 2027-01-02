@@ -470,8 +470,12 @@ def _validate_bpmn_source(
     Catches malformed XML, missing executable processes, and DMN parse errors at
     import time, instead of letting them surface during workflow execution.
     """
+    # A called process may not be deployed yet, and a model with compensation is
+    # parsed in full below. Without that, single processes are not parsed here.
     parser_class = (
-        _RuntimeSpiffBpmnParser if decision_sources is None else _MetadataBpmnParser
+        _MetadataBpmnParser
+        if decision_sources is not None or participant_ids is None
+        else _RuntimeSpiffBpmnParser
     )
     parser = parser_class(
         validator=None,

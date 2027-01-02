@@ -74,11 +74,35 @@ def event_subprocess(interrupting: bool) -> str:
     )
 
 
+# An undoable task before the user task.
+COMPENSATION = (
+    '<scriptTask id="book"><script>booked = 1</script></scriptTask>'
+    '<boundaryEvent id="undo" attachedToRef="book" cancelActivity="false">'
+    "<compensateEventDefinition/></boundaryEvent>"
+    '<association id="to_undo" sourceRef="undo" targetRef="unbook"/>'
+    '<scriptTask id="unbook" isForCompensation="true"><script>booked = 0</script>'
+    "</scriptTask>"
+    '<sequenceFlow id="to_book" sourceRef="start" targetRef="book"/>'
+)
+
+
+def beside_compensation(xml: str) -> str:
+    return xml.replace(
+        'sourceRef="start" targetRef="work"/>',
+        'sourceRef="book" targetRef="work"/>' + COMPENSATION,
+    )
+
+
 VARIANTS = {
     "boundary-interrupting": (boundary(True), True),
     "boundary-non-interrupting": (boundary(False), False),
     "event-subprocess-interrupting": (event_subprocess(True), True),
     "event-subprocess-non-interrupting": (event_subprocess(False), False),
+    "compensation-interrupting": (beside_compensation(event_subprocess(True)), True),
+    "compensation-non-interrupting": (
+        beside_compensation(event_subprocess(False)),
+        False,
+    ),
 }
 
 

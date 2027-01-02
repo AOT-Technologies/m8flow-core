@@ -178,6 +178,17 @@ and what each version part means.
 
 ### Fixed
 
+- Compensation models can use call activities, loops, multi-instance activities,
+  error events and event subprocesses that compensation doesn't involve. Before,
+  one of these anywhere in the model rejected the import. They are still
+  rejected on the compensation path, and the message now names the element. See
+  [Use other elements beside compensation](docs/how-to/run-compensation.md#use-other-elements-beside-compensation).
+  In these models, a script's `BpmnError` and a connector's coded error now
+  reach their error boundary or error event subprocess, conditional event
+  subprocesses are checked, and a called process keeps its own manual retry
+  limits.
+- A compensation boundary without a handler is rejected with a message naming
+  the boundary and its activity.
 - A Business Rule Task whose `calledDecisionId` has surrounding whitespace, for
   example from a pretty-printed BPMN file, now finds its decision. Before, it
   failed to start with "No DMN Diagram available" naming a decision that the

@@ -198,7 +198,29 @@ instances lack a reliable completion journal. Import the definition and start
 a new instance to run compensation.
 
 Root-process compensation event subprocesses, recursive compensation inside
-inline handlers, other event-subprocess combinations, loop/multi-instance
-characteristics, call activities, nested Transactions inside a cancellable
-Transaction, and automatic compensation from BPMN errors are outside this release. Compensation models requiring these features
-are rejected at import.
+inline handlers, nested Transactions inside a cancellable Transaction, and
+automatic compensation from BPMN errors are outside this release. Compensation
+models requiring these features are rejected at import.
+
+## Use other elements beside compensation
+
+A model with compensation can also use call activities, loops, multi-instance
+activities, error events and event subprocesses, as long as compensation doesn't
+have to handle them. The import is rejected, with a message naming the element,
+when one of them is involved in compensation:
+
+| Element | Rejected when |
+|---|---|
+| Call activity | It has a compensation boundary, a throw's `activityRef` names it, or it is a handler |
+| Loop or multi-instance activity | The same, or it contains a compensation boundary, throw, handler or Cancel End |
+| Event subprocess | It contains any of those. A compensation event subprocess has [its own rules](#use-a-compensation-event-subprocess) |
+| Any of these, or an error event | It is inside a compensation handler, or inside a Transaction that has a Cancel Boundary Event |
+
+- A call activity without a handler is skipped when its scope is compensated.
+  The called process can't use compensation itself.
+- An error that interrupts a subprocess or Transaction doesn't undo the work
+  already completed in it.
+- A failed handler stops compensation. Error boundaries in the main flow don't
+  catch its error.
+- A compensation boundary needs a handler. Without one, the message names the
+  boundary and the activity it is attached to.
