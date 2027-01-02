@@ -10,10 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
+from SpiffWorkflow.bpmn.specs.defaults import EventBasedGateway
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.util.task import TaskState
 from sqlalchemy import delete
@@ -21,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from m8flow_core.models.messages import MessageSubscriptionModel
 from m8flow_core.models.process_instance import ProcessInstanceModel
+from m8flow_core.services.collaboration_events import CollaborationCatchDefinition
 from m8flow_core.services.correlation_expressions import (
     CorrelationPaths,
     evaluate_expression,
@@ -134,11 +136,50 @@ def seed_handler_data(start_task: Any, data: Mapping[str, Any]) -> None:
         task.data.update(data)
 
 
+def _gateway_messages(task_spec: Any) -> list[tuple[str, RuntimeMessageDefinition]]:
+    """Message branches of an event-based gateway that take external delivery.
+
+    Spiff moves the events of the catches behind a gateway onto the gateway.
+    A catch targeted by a modeled Message Flow is fed by the scheduler instead.
+    """
+    if not isinstance(task_spec, EventBasedGateway):
+        return []
+    return [
+        (output.name, event)
+        for output, event in zip(
+            task_spec.outputs, task_spec.event_definition.event_definitions, strict=True
+        )
+        if isinstance(event, RuntimeMessageDefinition)
+        and not isinstance(event, CollaborationCatchDefinition)
+    ]
+
+
+def message_waits(
+    workflow: BpmnWorkflow,
+) -> Iterator[tuple[str, Any, RuntimeMessageDefinition]]:
+    """Subscription GUID, task and event of every message a task waits for.
+
+    One gateway task can wait for several messages, so each branch gets its own
+    stable GUID. Every activation of a gateway is a new task with new GUIDs.
+    """
+    for task in workflow.event_manager.tasks.values():
+        if task.state != TaskState.WAITING:
+            continue
+        event = getattr(task.task_spec, "event_definition", None)
+        if isinstance(event, RuntimeMessageDefinition):
+            yield str(task.id), task, event
+        elif not task.internal_data.get("seen_events"):
+            for branch, event in _gateway_messages(task.task_spec):
+                name = f"m8flow:message-gateway:{task.id}:{branch}"
+                yield str(uuid5(NAMESPACE_URL, name)), task, event
+
+
 def has_managed_messages(workflow: BpmnWorkflow) -> bool:
     return any(
         isinstance(
             getattr(task_spec, "event_definition", None), RuntimeMessageDefinition
         )
+        or _gateway_messages(task_spec)
         for spec in [workflow.spec, *workflow.subprocess_specs.values()]
         for task_spec in spec.task_specs.values()
     )
@@ -170,14 +211,8 @@ def sync_instance_messages(
         or workflow.completed
     ):
         return
-    for task in workflow.event_manager.tasks.values():
-        event = getattr(task.task_spec, "event_definition", None)
-        if (
-            not isinstance(event, RuntimeMessageDefinition)
-            or task.state != TaskState.WAITING
-        ):
-            continue
-        _subscribe(session, instance, str(task.id), event, task.data)
+    for task_guid, task, event in message_waits(workflow):
+        _subscribe(session, instance, task_guid, event, task.data)
     for scope, _, start in message_event_starts(workflow):
         _subscribe(
             session,

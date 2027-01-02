@@ -284,7 +284,8 @@ def compile_message_catches(
         if is_receive and catch.get("id") in gateway_targets:
             raise ValidationError("Event-based gateways cannot target a Receive Task")
         if (
-            catch.get("id") in gateway_targets
+            collaboration
+            and catch.get("id") in gateway_targets
             and catch.get("id") not in modeled_catches
         ):
             raise ValidationError(

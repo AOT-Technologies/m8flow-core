@@ -76,6 +76,16 @@ and what each version part means.
   enforces that. Keys need PostgreSQL or SQLite. Adds the
   `process_instance_business_key` migration; existing instances have no key. See
   [Business keys](docs/reference/api.md#business-keys).
+- Complex gateways continue once when their `activationCondition` holds, such as
+  after two of three parallel reviews. The condition can use `activationCount`,
+  the number of branches that have arrived. The remaining branches stay open and
+  end at the gateway. Import rejects a joining complex gateway without a valid
+  condition.
+- Exclusive event-based gateways can wait for an external message. In a
+  single-process definition, `CorrelateMessageCommand` delivers to a message
+  catch after the gateway, racing a timer, a signal, or another message. The
+  first event selects its branch and cancels the others. Before, import rejected
+  these models. Receive Tasks after a gateway are still rejected.
 - Error event subprocesses catch errors raised by task code: a script's
   `BpmnError` and a connector's coded failure.
 - Connector proxy timeouts have the error code `ConnectorTimeout`, so error
