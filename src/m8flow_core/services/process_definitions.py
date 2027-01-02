@@ -26,6 +26,7 @@ from m8flow_core.models.process_model_bpmn_version import (
     ProcessModelBpmnVersionModel,
 )
 from m8flow_core.models.tenant import M8flowTenantModel
+from m8flow_core.services.ad_hoc_runtime import validate_ad_hoc_bpmn
 from m8flow_core.services.authorization import (
     PROCESS_DEFINITION_IMPORT_COMMAND,
     require_command_authorization,
@@ -113,6 +114,14 @@ def import_bpmn_process_definition(
         )
     source_bytes = source_bpmn_xml_text.encode("utf-8")
     manual_retry_limits(source_bpmn_xml_text)
+    if "adHocSubProcess" in source_bpmn_xml_text:
+        try:
+            validate_ad_hoc_bpmn(source_bpmn_xml_text)
+        except ValidationError:
+            # A model stored by an earlier release may be imported again under
+            # another version. It fails only if it reaches the subprocess.
+            if not _is_stored_source(session, tenant_id, source_bpmn_xml_text):
+                raise
     collaboration = read_collaboration(source_bytes)
     if (
         collaboration is not None
@@ -456,6 +465,15 @@ def _ensure_bpmn_version_snapshot(
             )
         )
         session.flush()
+
+
+def _is_stored_source(session: Session, tenant_id: str, source: str) -> bool:
+    definitions = session.scalars(
+        select(BpmnProcessDefinitionModel).where(
+            BpmnProcessDefinitionModel.m8f_tenant_id == tenant_id
+        )
+    )
+    return any(definition.source_bpmn_xml == source for definition in definitions)
 
 
 def _validate_bpmn_source(

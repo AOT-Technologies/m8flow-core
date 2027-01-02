@@ -63,6 +63,7 @@ EXPECTED_PUBLIC_API = frozenset(
         "CompensationStatus",
         "GetProcessInstanceCompensationsQuery",
         "get_process_instance_compensations",
+        "validate_ad_hoc_bpmn",
         "validate_compensation_bpmn",
         "DuplicateBusinessKeyError",
         "InvalidStateError",

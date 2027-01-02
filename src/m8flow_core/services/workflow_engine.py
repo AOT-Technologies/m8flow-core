@@ -50,6 +50,13 @@ from m8flow_core.errors import (
 )
 from m8flow_core.models.process_instance import ProcessInstanceModel
 from m8flow_core.models.process_instance_metadata import APPLIED_METADATA_PREFIX
+from m8flow_core.services.ad_hoc_runtime import (
+    RuntimeAdHocParser,
+    RuntimeAdHocSubprocess,
+    RuntimeAdHocTaskParser,
+    configure_ad_hoc_serializer,
+    read_missing_settings,
+)
 from m8flow_core.services.call_activities import (
     CallActivityContext,
     CallActivityDefinition,
@@ -159,6 +166,7 @@ configure_signal_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_multi_instance_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_value_version_serializer(_WORKFLOW_SERIALIZER.registry)
 configure_event_gateway_serializer(_WORKFLOW_SERIALIZER.registry)
+configure_ad_hoc_serializer(_WORKFLOW_SERIALIZER.registry)
 
 
 class _NoopDMNEngine:
@@ -174,8 +182,10 @@ class _NoopDMNEngine:
 class _RuntimeSpiffBpmnParser(CompensationBpmnParser):
     """Spiff parser that can fall back to a no-op DMN engine for POC runs."""
 
+    AD_HOC_PARSER_CLASS = RuntimeAdHocParser
     OVERRIDE_PARSER_CLASSES = {
         **CompensationBpmnParser.OVERRIDE_PARSER_CLASSES,
+        full_tag("adHocSubProcess"): (RuntimeAdHocTaskParser, RuntimeAdHocSubprocess),
         full_tag("intermediateCatchEvent"): (
             MessageCatchParser,
             CompensationBpmnParser.OVERRIDE_PARSER_CLASSES[
@@ -951,6 +961,12 @@ def _restore_workflow(
         from m8flow_core.services.task_variable_search import bind_configuration
 
         bind_configuration(
+            workflow,
+            data_store_session,
+            service_task_context.tenant_id,
+            service_task_context.process_definition_id,
+        )
+        read_missing_settings(
             workflow,
             data_store_session,
             service_task_context.tenant_id,

@@ -114,6 +114,7 @@ from m8flow_core.models.process_instance_event import (
 from m8flow_core.models.signals import SignalDeliveryModel, SignalPublicationModel
 from m8flow_core.services import conditional_starts as _conditional_starts
 from m8flow_core.services import task_search_api as task_variable_search
+from m8flow_core.services.ad_hoc_runtime import validate_ad_hoc_bpmn
 from m8flow_core.services.authorization import (
     MESSAGE_CORRELATE_COMMAND,
     PROCESS_CANCEL_COMMAND,
@@ -473,6 +474,7 @@ __all__ = [
     "CompensationExecutionError",
     "CompensationStatus",
     "get_process_instance_compensations",
+    "validate_ad_hoc_bpmn",
     "validate_compensation_bpmn",
     "ClaimTaskCommand",
     "GetTaskRetryAvailabilityQuery",
