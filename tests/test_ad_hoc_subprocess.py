@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -685,9 +686,6 @@ def test_suspended_instance_keeps_its_offers_after_resume(session: Session) -> N
         pytest.param(
             _user("a"), "-" * 200_000 + "1", "", "completionCondition", id="nested"
         ),
-        pytest.param(
-            _user("a"), "a" + ".b" * 100_000, "", "completionCondition", id="chained"
-        ),
         (
             _user("a") + _user("b") + _flow("a", "b") + _flow("b", "a"),
             None,
@@ -724,6 +722,20 @@ def test_unsupported_forms_are_refused_by_name(
         with pytest.raises(api.ValidationError, match="'adhoc'") as error:
             refuse(source)
         assert message in str(error.value)
+
+
+def test_condition_too_deep_for_python_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The depth Python can read depends on its version and the stack size.
+    def too_deep(*args: object, **kwargs: object) -> None:
+        raise RecursionError
+
+    monkeypatch.setattr(
+        "m8flow_core.services.ad_hoc_runtime.ast", SimpleNamespace(parse=too_deep)
+    )
+    with pytest.raises(api.ValidationError, match="invalid completionCondition"):
+        api.validate_ad_hoc_bpmn(_process(_ad_hoc(_user("a"), "a.b")))
 
 
 def test_validator_accepts_supported_models_and_refuses_broken_xml() -> None:
