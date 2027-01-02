@@ -809,6 +809,11 @@ def _load_called_process_definitions(
                 raise CallActivityResolutionError(
                     f"Call activity in process {process_id!r} has no calledElement"
                 )
+            if called_element in parser.compensation_processes:
+                raise CallActivityResolutionError(
+                    f"Called process {called_element!r} uses compensation, "
+                    "which is unsupported with call activities"
+                )
             if parser.get_process_parser(called_element) is None:
                 if resolver is None:
                     raise CallActivityResolutionError(
@@ -874,6 +879,9 @@ def _load_called_process_definitions(
                     )
                 called_process_sources[called_element] = definition.bpmn_xml
                 loaded_before = set(parser.process_parsers)
+                # Only the called definition counts here, not its caller.
+                caller_has_compensation = parser.has_compensation
+                parser.has_compensation = False
                 try:
                     parser.add_bpmn_str(
                         _coerce_xml_bytes(definition.bpmn_xml),
@@ -884,6 +892,7 @@ def _load_called_process_definitions(
                             f"Called process {called_element!r} uses compensation, "
                             "which is unsupported with call activities"
                         )
+                    parser.has_compensation = caller_has_compensation
                     if definition.process_id not in parser.get_process_ids():
                         raise CallActivityResolutionError(
                             f"Resolved BPMN does not contain executable process "

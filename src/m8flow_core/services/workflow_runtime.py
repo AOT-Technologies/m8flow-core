@@ -1977,16 +1977,13 @@ def _run_workflow_with_service_task_failure_handling(
             workflow, "_m8f_manual_retry_limits_by_scope", {}
         )
         if comp := coordinator(workflow):
-            try:
-                comp.run(
-                    retry_limits=retry_limits,
-                    checkpoint_factory=_serialize_task_retry_checkpoint,
-                )
-            except Exception as exc:
-                # Import rejects error catchers in these models: this only keeps
-                # the details of the failure.
-                _throw_bpmn_error_from_task_code(workflow, exc)
-                raise
+            comp.run(
+                retry_limits=retry_limits,
+                retry_limits_by_scope=retry_limits_by_scope,
+                checkpoint_factory=_serialize_task_retry_checkpoint,
+                catch_error=_throw_bpmn_error_from_task_code,
+                advance_events=advance_event_subprocesses,
+            )
         else:
             _run_all_catching_bpmn_errors(
                 workflow,

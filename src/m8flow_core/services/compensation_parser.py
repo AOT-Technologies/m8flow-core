@@ -41,6 +41,29 @@ ACTIVITIES = {
     "businessRuleTask",
     "subProcess",
 }
+_TRUE = {"true", "1"}
+
+
+def _has_definition(node: Any, nodes: dict[str, Any], name: str) -> bool:
+    """Whether an event uses this definition, inline or by reference."""
+    return node.find(BPMN + name) is not None or any(
+        getattr(nodes.get((ref.text or "").strip().split(":")[-1]), "tag", None)
+        == BPMN + name
+        for ref in node.findall(BPMN + "eventDefinitionRef")
+    )
+
+
+def _label(node: Any) -> str:
+    return repr((node.get("name") or "").strip() or node.get("id"))
+
+
+def _uses_compensation(node: Any) -> bool:
+    return any(
+        child.tag
+        in {BPMN + "compensateEventDefinition", BPMN + "cancelEventDefinition"}
+        or child.get("isForCompensation") in _TRUE
+        for child in node.iter("*")
+    )
 
 
 class CompensationThrow(IntermediateThrowEvent):
@@ -137,6 +160,7 @@ class CompensationBpmnParser(SpiffBpmnParser):
         self.compensation_bindings: dict[str, dict[str, Any]] = {}
         self.compensation_handlers: dict[str, str] = {}
         self.has_compensation = False
+        self.compensation_processes: set[str] = set()
 
     def _add_data_stores(self, bpmn: Any) -> None:
         from m8flow_core.services.data_stores import PersistentDataStore
@@ -243,25 +267,12 @@ class CompensationBpmnParser(SpiffBpmnParser):
                 value = (node.text or "").strip()
                 if value.startswith("P") or (len(value) > 10 and value[4:5] == "-"):
                     node.text = repr(value)
-            if node.tag in {
-                BPMN + name
-                for name in (
-                    "callActivity",
-                    "standardLoopCharacteristics",
-                    "multiInstanceLoopCharacteristics",
-                    "errorEventDefinition",
-                )
-            }:
-                raise ValidationError(
-                    f"Compensation models do not support {node.tag.split('}')[-1]} yet"
-                )
-            if node.tag == BPMN + "subProcess" and node.get("triggeredByEvent") in {
-                "true",
-                "1",
-            }:
-                raise ValidationError(
-                    "Event subprocesses in compensation models are unsupported"
-                )
+        self.compensation_processes.update(
+            process.get("id")
+            for process in root.iter(BPMN + "process")
+            if process.get("id") and _uses_compensation(process)
+        )
+        self._validate_compensation_path(root, nodes)
 
         handlers = [
             node
@@ -280,7 +291,15 @@ class CompensationBpmnParser(SpiffBpmnParser):
                     for a in scope
                     if a.tag == BPMN + "association"
                     and a.get("sourceRef") == boundary.get("id")
+                    # A note on the boundary is not its handler.
+                    and getattr(nodes.get(a.get("targetRef")), "tag", None)
+                    != BPMN + "textAnnotation"
                 ]
+                if source is not None and not associations:
+                    raise ValidationError(
+                        f"Compensation boundary {_label(boundary)} on "
+                        f"{_label(source)} has no handler"
+                    )
                 if (
                     source is None
                     or parents[source] is not scope
@@ -439,6 +458,71 @@ class CompensationBpmnParser(SpiffBpmnParser):
                     break
             parents[handler].remove(handler)
             self.compensation_handlers[handler_id] = helper_id
+
+    def _validate_compensation_path(self, root: Any, nodes: dict[str, Any]) -> None:
+        """Refuse what compensation can't handle yet, only where it is involved.
+
+        That is an activity with a compensation boundary or named by a throw,
+        anything inside a handler or a cancellable Transaction, and a loop or
+        event subprocess around compensation. Elsewhere these elements just run.
+        """
+        compensated: set[str | None] = set()
+        cancellable: set[str | None] = set()
+        for event in root.iter("*"):
+            definition = event.find(BPMN + "compensateEventDefinition")
+            if definition is not None:
+                compensated.update(
+                    (event.get("attachedToRef"), definition.get("activityRef"))
+                )
+            if event.tag == BPMN + "boundaryEvent" and (
+                event.find(BPMN + "cancelEventDefinition") is not None
+            ):
+                cancellable.add(event.get("attachedToRef"))
+        compensated |= cancellable
+        compensated.discard(None)
+
+        for node in root.iter("*"):
+            can_contain = True
+            if node.tag == BPMN + "callActivity":
+                kind, can_contain = "Call activity", False
+            elif node.find(BPMN + "multiInstanceLoopCharacteristics") is not None:
+                kind = "Multi-instance activity"
+            elif node.find(BPMN + "standardLoopCharacteristics") is not None:
+                kind = "Loop activity"
+            elif node.get("triggeredByEvent") in _TRUE:
+                kind = "Event subprocess"
+            elif node.tag != BPMN + "definitions" and _has_definition(
+                node, nodes, "errorEventDefinition"
+            ):
+                kind, can_contain = "Error event", False
+            else:
+                continue
+            subject = f"{kind} {_label(node)}"
+            if node.get("isForCompensation") in _TRUE:
+                raise ValidationError(f"{subject} can't be a compensation handler yet")
+            if node.get("id") in compensated:
+                raise ValidationError(f"{subject} can't be compensated yet")
+            for ancestor in node.iterancestors():
+                if ancestor.get("isForCompensation") in _TRUE:
+                    raise ValidationError(
+                        f"{subject} isn't supported inside compensation handler "
+                        f"{_label(ancestor)} yet"
+                    )
+                if (
+                    ancestor.tag == BPMN + "transaction"
+                    and ancestor.get("id") in cancellable
+                ):
+                    raise ValidationError(
+                        f"{subject} isn't supported inside Transaction "
+                        f"{_label(ancestor)} with a Cancel Boundary Event yet"
+                    )
+            if can_contain and _uses_compensation(node):
+                raise ValidationError(f"{subject} can't contain compensation yet")
+            if node.get("calledElement") in self.compensation_processes:
+                raise ValidationError(
+                    f"{subject} calls process {node.get('calledElement')!r}, which "
+                    "uses compensation; that isn't supported yet"
+                )
 
     def _compile_event_subprocesses(
         self, root: Any, parents: dict[Any, Any]

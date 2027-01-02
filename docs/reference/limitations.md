@@ -179,10 +179,13 @@ The following BPMN features aren't tested in the library:
   throws and end events are supported, as is Transaction cancellation.
   Inline compensation event subprocesses in completed regular embedded
   subprocesses are supported. Root-process inline handlers, recursive throws
-  inside inline handlers, other event-subprocess combinations, loops,
-  multi-instance activities, call activities, nested Transactions inside a cancellable
-  Transaction, or automatic compensation from BPMN errors are rejected. See
-  [Run compensation handlers](../how-to/run-compensation.md).
+  inside inline handlers, nested Transactions inside a cancellable
+  Transaction, or automatic compensation from BPMN errors are rejected. So are
+  call activities, loops, multi-instance activities, error events and event
+  subprocesses that are
+  [involved in compensation](../how-to/run-compensation.md#use-other-elements-beside-compensation);
+  elsewhere in the same model they are supported. A called process can't use
+  compensation.
 - **Other non-interrupting events**, beyond the tested timer and signal forms.
 - **Conversations and Choreographies.** These modeling-only views aren't
   executed: the parser ignores Conversation, Sub-Conversation, Call

@@ -20,6 +20,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from SpiffWorkflow.bpmn.serializer.helpers.encoder import create_encoder
 from SpiffWorkflow.bpmn.specs.defaults import BoundaryEvent
 from SpiffWorkflow.bpmn.specs.event_definitions.simple import CancelEventDefinition
+from SpiffWorkflow.bpmn.specs.mixins.subworkflow_task import CallActivity
 from SpiffWorkflow.bpmn.util import BpmnEvent
 from SpiffWorkflow.bpmn.workflow import BpmnWorkflow
 from SpiffWorkflow.util.task import TaskFilter, TaskState
@@ -82,6 +83,15 @@ def runtime_task(workflow: Any, task_id: UUID) -> Any:
 def runtime_completed(workflow: Any) -> bool:
     comp = coordinator(workflow)
     return workflow.completed and (not comp or not comp.pending)
+
+
+def _in_called_process(workflow: Any) -> bool:
+    """Whether ``workflow`` runs for a call activity, at any depth."""
+    while (parent := workflow.parent_workflow) is not None:
+        if isinstance(parent.tasks[workflow.parent_task_id].task_spec, CallActivity):
+            return True
+        workflow = parent
+    return False
 
 
 def connector_compensation_metadata(task: Any) -> dict[str, Any]:
@@ -178,6 +188,10 @@ class CompensationCoordinator:
         scope["data"] = data
         activity_id = getattr(task.task_spec, "bpmn_id", None)
         binding = self.state["bindings"].get(activity_id)
+        if binding and _in_called_process(workflow):
+            # Bindings name activities of this definition; a called process may
+            # use the same id for its own work.
+            binding = None
         child = workflow.top_workflow.subprocesses.get(task.id)
         child_scope = self.scope(child) if child is not None else None
         if child_scope is not None:
@@ -439,9 +453,18 @@ class CompensationCoordinator:
         self,
         *,
         retry_limits: Mapping[str, int] | None = None,
+        retry_limits_by_scope: Mapping[str, Mapping[str, int]] | None = None,
         checkpoint_factory: Callable[[Any], str] | None = None,
+        catch_error: Callable[[Any, Exception], bool] | None = None,
+        advance_events: Callable[[Any], bool] | None = None,
     ) -> None:
-        """Advance all execution trees cooperatively, stopping at external waits."""
+        """Advance all execution trees cooperatively, stopping at external waits.
+
+        ``catch_error`` gets a failure of the main flow and returns True when an
+        error catcher took it. A failed handler always stops its run instead.
+        ``advance_events`` checks the main flow's event subprocesses once nothing
+        else can run, and returns True when another round is needed.
+        """
         if any(run["status"] == "failed" for run in self.state["runs"].values()):
             return
         while True:
@@ -507,17 +530,25 @@ class CompensationCoordinator:
                         )
                     )
                     progressed = True
-            progressed = (
-                self._step(
-                    self.workflow,
-                    retry_limits=retry_limits,
-                    checkpoint_factory=checkpoint_factory,
+            try:
+                progressed = (
+                    self._step(
+                        self.workflow,
+                        retry_limits=retry_limits,
+                        retry_limits_by_scope=retry_limits_by_scope,
+                        checkpoint_factory=checkpoint_factory,
+                    )
+                    or progressed
                 )
-                or progressed
-            )
+            except Exception as exc:
+                if catch_error is None or not catch_error(self.workflow, exc):
+                    raise
+                progressed = True
             if self.workflow.completed:
                 self.scope(self.workflow)["completed"] = True
-            if not progressed:
+            if not progressed and not (
+                advance_events is not None and advance_events(self.workflow)
+            ):
                 return
 
     def _fail(
@@ -547,6 +578,7 @@ class CompensationCoordinator:
         workflow: Any,
         *,
         retry_limits: Mapping[str, int] | None = None,
+        retry_limits_by_scope: Mapping[str, Mapping[str, int]] | None = None,
         checkpoint_factory: Callable[[Any], str] | None = None,
     ) -> bool:
         workflow.refresh_timers()
@@ -557,10 +589,14 @@ class CompensationCoordinator:
         task.internal_data.pop(MANUAL_RETRY_CHECKPOINT_KEY, None)
         clear_own_error_details(task)
         bpmn_id = getattr(task.task_spec, "bpmn_id", None)
+        # A called process brings its own limits, keyed by its scopes.
+        retry_limits = (retry_limits_by_scope or {}).get(
+            task.workflow.spec.name, retry_limits
+        )
         checkpoint = (
             checkpoint_factory(task)
             if checkpoint_factory is not None
-            and retry_limits is not None
+            and retry_limits
             and isinstance(bpmn_id, str)
             and retry_limits.get(bpmn_id, 0) > 0
             else None
