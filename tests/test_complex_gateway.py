@@ -633,6 +633,55 @@ def test_retry_waits_for_a_branch_that_can_still_arrive(session, actor, wrap, co
     assert completed(instance, "next") == 1
 
 
+@pytest.mark.parametrize("wrap", [str, in_subprocess, with_compensation, with_message])
+@pytest.mark.parametrize("needed", ["2", "3"])
+def test_retry_after_several_branches_failed(session, actor, wrap, needed):
+    instance = start(session, actor, wrap(reviews("needed &lt;= activationCount")))
+    fail(session, actor, instance, "a", "needed")
+    retry(session, actor, instance)
+    fail(session, actor, instance, "b", "needed")
+    upsert(session, actor, instance, "needed", needed)
+    retry(session, actor, instance)
+    reload(session)
+    assert completed(instance, "next") == (1 if needed == "2" else 0)
+    assert pending(session, actor) == {"c"}
+    finish(session, actor, "c")
+    reload(session)
+    assert instance.status == "complete"
+    assert completed(instance, "next") == 1
+
+
+def test_retry_after_a_failed_branch_brought_its_own_wrong_value(session, actor):
+    instance = start(session, actor, reviews("needed &lt;= activationCount"))
+    fail(session, actor, instance, "a", "needed")
+    retry(session, actor, instance)
+    fail(session, actor, instance, "b", "needed", needed="two")
+    upsert(session, actor, instance, "needed", "2")
+    retry(session, actor, instance)
+    assert completed(instance, "next") == 1
+    assert pending(session, actor) == {"c"}
+    finish(session, actor, "c")
+    assert instance.status == "complete"
+    assert completed(instance, "next") == 1
+
+
+def test_retry_after_every_branch_failed(session, actor):
+    instance = start(session, actor, reviews("needed &lt;= activationCount"))
+    fail(session, actor, instance, "a", "needed")
+    retry(session, actor, instance)
+    fail(session, actor, instance, "b", "needed")
+    retry(session, actor, instance)
+    fail(session, actor, instance, "c", "needed")
+    with pytest.raises(WorkflowTaskException, match="needed"):
+        retry(session, actor, instance)
+    session.rollback()
+    assert instance.status == "error"
+    upsert(session, actor, instance, "needed", "3")
+    retry(session, actor, instance)
+    assert instance.status == "complete"
+    assert completed(instance, "next") == 1
+
+
 def test_retry_of_a_failed_step_behind_the_gateway(session, actor):
     after = (
         flow("join", "call")

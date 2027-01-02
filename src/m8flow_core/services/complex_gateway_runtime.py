@@ -19,6 +19,7 @@ import ast
 from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from typing import Any
+from uuid import UUID
 
 from SpiffWorkflow.bpmn.exceptions import WorkflowTaskException
 from SpiffWorkflow.bpmn.parser.task_parsers import ConditionalGatewayParser
@@ -142,6 +143,8 @@ class ComplexGateway(InclusiveGateway):
         unapplied: Callable[[Mapping[str, Any]], Mapping[str, Any]],
     ) -> None:
         """Decide again for a failed gateway, with the values corrected since."""
+        if not my_task.has_state(TaskState.ERROR):
+            return  # another failed branch was retried first and used this one
         if my_task.internal_data.get(_ACTIVATION) == str(my_task.id):
             # The condition held, but no outgoing flow could be taken.
             my_task.data.update(unapplied(my_task.data))
@@ -230,9 +233,7 @@ class ComplexGateway(InclusiveGateway):
         if used_by is None:
             return None
         # A reset can remove the task that used this branch.
-        return next(
-            (t for t in task.workflow.tasks.values() if str(t.id) == used_by), None
-        )
+        return task.workflow.tasks.get(UUID(used_by))
 
     def _used_flows(self, activation: Any) -> set[tuple[str, int]]:
         return {
